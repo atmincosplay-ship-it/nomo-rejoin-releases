@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# V4.81.162 — AUTO LAYOUT GIVES 1-2 CLONES LARGER 2x2 CELLS
+# - Option 13 / Auto layout no longer puts 1-2 installed clones into the same 3x2 grid used
+#   by 3-5 clones. One or two clones now resolve to a 2x2 grid, giving each App-Cloner window
+#   a substantially larger half-screen cell while still leaving spare grid space for Termux Float.
+# - Auto mapping is now: 1-2 -> 2x2, 3-5 -> 3x2, 6-7 -> 4x2, 8-9 -> 5x2,
+#   10-11 -> 4x3, 12-15 -> 5x3. Manual Option 16 templates are unchanged.
+# - Saved detector rectangles continue to follow the exact applied clone cells.
+#
 # V4.81.161 — LIVE WINDOW-RECT PRESS/HOLD DETECTION FALLBACK
 # - Fixes the remaining Hatcher status regression where a visible Security -> Press and hold
 #   could still remain Loading when App-Cloner had moved/resized the floating window away from
@@ -2375,7 +2383,7 @@ _VERIFICATION_FOCUS_INCIDENT = ""
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.161"
+__version__ = "V4.81.162"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -49547,8 +49555,10 @@ _VISUAL_LAYOUT_TEMPLATES = {
 
 
 def _auto_layout_shape_for_count(count):
-    """Pick a grid with at least one spare cell for Termux Float."""
+    """Pick a grid with spare room for Termux Float while keeping small clone sets large."""
     count = max(1, int(count or 1))
+    if count <= 2:
+        return 2, 2
     if count <= 5:
         return 3, 2
     if count <= 7:
