@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# V4.81.163 — Auto 2x2 for three clones. Three-tab Hatcher waits for game
+# state between queued launches, leaving the watchdog active for retries.
+#
 # V4.81.162 — AUTO LAYOUT GIVES 1-2 CLONES LARGER 2x2 CELLS
 # - Option 13 / Auto layout no longer puts 1-2 installed clones into the same 3x2 grid used
 #   by 3-5 clones. One or two clones now resolve to a 2x2 grid, giving each App-Cloner window
@@ -2383,7 +2386,7 @@ _VERIFICATION_FOCUS_INCIDENT = ""
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.162"
+__version__ = "V4.81.163"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -13576,7 +13579,41 @@ class RejoinCore:
     def __init__(self, open_queue, cfg, rt):
         self.open_queue = open_queue
         self.cfg = cfg
+        self.serial_packages = set()
+        self.waiting_package = None
+        self.waiting_since = 0
         self.rt = rt
+
+    def set_hatcher_tabs(self, tabs):
+        packages = {tab["package"] for tab in tabs}
+        self.serial_packages = packages if len(packages) == 3 else set()
+        if self.waiting_package not in self.serial_packages:
+            self.waiting_package = None
+
+    def record_hatcher_open(self, pkg, opened_at):
+        if pkg in self.serial_packages:
+            self.waiting_package = pkg
+            self.waiting_since = int(opened_at)
+
+    def observe_hatcher_game(self, pkg, process_status, state):
+        if pkg != self.waiting_package or process_status != "ALIVE":
+            return
+        if not state_timestamp_valid(state):
+            return
+        ts = int(state["ts"])
+        age = now() - ts
+        if (ts > self.waiting_since
+                and 0 <= age <= int(self.cfg.get("state_stale_seconds", 180))
+                and str(state.get("job_id") or "").strip()
+                and state_is_clean(state)):
+            self.waiting_package = None
+
+    def next_open_index(self):
+        # Keep retries for the loading clone eligible behind queued siblings.
+        if self.waiting_package:
+            return next((i for i, item in enumerate(self.open_queue)
+                         if item["tab"]["package"] == self.waiting_package), None)
+        return 0
 
     def queue(self, tab, target, reason, **kwargs):
         return _queue_open(
@@ -13952,6 +13989,8 @@ class RejoinCore:
             return False
 
         if not self.has_work() or not self.cfg.get("smart_open_queue", True):
+            return False
+        if self.next_open_index() is None:
             return False
         if not wait_seconds(2, self.rt):
             return None
@@ -21812,7 +21851,10 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if not open_queue:
         return True
 
-    item = open_queue.pop(0)
+    index = core.next_open_index()
+    if index is None:
+        return False
+    item = open_queue.pop(index)
     tab = item["tab"]
     pkg = tab["package"]
     rt_tab = core.runtime_tab(pkg)
@@ -22980,6 +23022,9 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
             rt_tab.get("last_open_mode", mode)
             or mode
         ).lower()
+
+        if target == "hatcher":
+            core.record_hatcher_open(pkg, opened_at)
 
         background_hatcher_wait = bool(
             target == "hatcher"
@@ -28595,6 +28640,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             except Exception as exc:
                 log_activity(f"allowlist periodic check failed: {cut(exc, 80)}", "", YELLOW)
         rows = []
+        core.set_hatcher_tabs(tabs)
         report_state_cache = {}
 
         for tab in tabs:
@@ -28632,6 +28678,8 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             )
             if transition.get("dead_confirmed"):
                 alive = False
+            if alive:
+                core.observe_hatcher_game(pkg, process_status, state)
             background_fresh = hatcher_background_fresh_wait_status(
                 tab, rt_tab, state, cfg
             )
@@ -29434,6 +29482,8 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             tag = "OK" if ok else "ERR"
             last_msg = f"[{date_time_text()}] {tag}: {msg}"
         hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
+        if core.waiting_package and core.has_work():
+            print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
         _old_on, _old_sec, _old_max, _old_cd = hatcher_alive_old_state_hard_settings(hcfg, cfg)
         print(col(
             "  Hatcher stable policy: stale/minimized alone does NOT rejoin; "
@@ -49557,7 +49607,7 @@ _VISUAL_LAYOUT_TEMPLATES = {
 def _auto_layout_shape_for_count(count):
     """Pick a grid with spare room for Termux Float while keeping small clone sets large."""
     count = max(1, int(count or 1))
-    if count <= 2:
+    if count <= 3:
         return 2, 2
     if count <= 5:
         return 3, 2
