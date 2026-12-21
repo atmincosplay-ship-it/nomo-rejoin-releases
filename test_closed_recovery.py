@@ -98,3 +98,88 @@ class ClosedRecoveryTests(unittest.TestCase):
             self.core.process()
         self.launch.assert_not_called()
         self.assertEqual(self.observe("DEAD")[0], "Paused")
+
+    def missing_window(self):
+        self.pid.return_value = "ALIVE", ""
+        dump = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n" \
+               "  * Hist #0: ActivityRecord{abc u0 launcher/.Main t1}"
+        query = self.enterContext(patch.object(app, "shell_timeout", return_value=(0, dump)))
+        clock = self.enterContext(patch.object(app.time, "monotonic"))
+        for t in [0, 30, 59, 60]:
+            clock.return_value = t
+            self.core.set_hatcher_tabs([self.tab, {"package": "b"}, {"package": "c"}])
+            self.observe("ALIVE", {"age": 480})
+            self.assertEqual(self.core.has("a"), t == 60)
+        return query, dump
+
+    def test_missing_activity_soft_open(self):
+        self.missing_window()
+        self.assertEqual(self.core.latest("a")["mode"], "soft")
+        with patch.object(self.core, "poll_solver_jobs"), \
+                patch.object(app, "direct_moderation_guard_before_open", return_value=(False, "")), \
+                patch.object(app, "api_precheck_before_rejoin", return_value=(False, "")), \
+                patch.object(app, "manual_login_blocked", return_value=False):
+            self.core.process()
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[0], "a")
+        self.assertTrue(self.launch.call_args.kwargs["soft"])
+        self.assertTrue(self.launch.call_args.kwargs["skip_force_stop"])
+        self.assertEqual(self.core.waiting_package, "a")
+
+    def test_background_activity_or_unknown_cancels(self):
+        query, dump = self.missing_window()
+        query.return_value = (0, dump + "\nHist #1: ActivityRecord{123 u0 a/.Game t2}")
+        self.assertFalse(app._open_closed_hatcher(self.core, self.tab, self.rt, shell=True)[0])
+        for output in ["Permission Denial", "", dump + " timed out"]:
+            query.return_value = (0, output)
+            self.assertFalse(app._hatcher_activity_packages({}))
+        self.launch.assert_not_called()
+
+    def test_fresh_report_cancels_missing_activity(self):
+        self.missing_window()
+        self.read.return_value = self.fresh, None
+        self.assertFalse(app._open_closed_hatcher(self.core, self.tab, self.rt, shell=True)[0])
+        self.launch.assert_not_called()
+        self.assertFalse(self.core.has("a"))
+
+    def test_five_minute_fallback_and_last_second_guard(self):
+        query, dump = self.missing_window()
+        ts = app.now() - 240
+        clock = self.enterContext(patch.object(app, "now", return_value=ts + 240))
+        self.enterContext(patch.object(app, "manual_login_blocked", return_value=False))
+        state = {"age": 240, "ts": ts}
+        self.read.return_value = state, None
+        self.core.cancel("a")
+        self.assertTrue(app._open_closed_hatcher(self.core, self.tab, self.rt, shell=True)[0])
+        self.assertFalse(self.launch.call_args.kwargs["require_stop"])
+        for dt in (10, 40, 60, 70):
+            app.time.monotonic.return_value = 60 + dt
+            clock.return_value = ts + 240 + dt
+            state["age"] = 240 + dt
+            self.observe("ALIVE", state)
+            self.assertEqual(self.core.has("a"), dt == 70)
+        self.assertTrue(app._open_closed_hatcher(self.core, self.tab, self.rt, shell=True)[0])
+        call = self.launch.call_args
+        self.assertEqual(call.args[0], "a")
+        self.assertTrue(call.kwargs["require_stop"])
+        self.assertFalse(call.kwargs["skip_force_stop"])
+        self.assertFalse(call.args[2]["clear_cache_enabled"])
+        guard = call.args[2]["_hatcher_stop_guard"]
+        self.assertTrue(guard())
+        query.return_value = (0, dump + "\nActivityRecord{abc u0 a/.Game t1}")
+        self.assertFalse(guard())
+        query.return_value = (0, dump)
+        self.read.return_value = self.fresh, None
+        self.assertFalse(guard())
+        self.assertEqual(self.rt["automatic_open_attempts"], 2)
+
+    def test_stop_aborts_before_signalling_changed_target(self):
+        with patch.object(app, "_sibling_pid_snapshot", return_value=({}, [])), \
+                patch.object(app, "_sibling_activity_snapshot", return_value=({}, [])), \
+                patch.object(app, "package_pids_checked") as pids, \
+                patch.object(app, "_kill_exact_package_pids") as signal:
+            for current, allowed in [([42], False), ([43], True)]:
+                pids.side_effect = [(True, [42], ""), (True, current, "")]
+                cfg = {"_hatcher_stop_guard": lambda: allowed}
+                self.assertFalse(app.force_stop_package("a", cfg)[0])
+            signal.assert_not_called()

@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# V4.81.170 — Guarded five-minute fallback after failed activity recovery.
+#
+# V4.81.169 — Reopen missing Hatcher activities without stopping live processes.
+#
+# V4.81.168 — Preserve the selected private invite through Hatcher launch.
+#
 # V4.81.167 — Show only installed profiles in the Hatcher / Booster private link picker.
 #
 # V4.81.166 — Removed local verification gestures and their retry/reopen logic.
@@ -2385,7 +2391,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.167"
+__version__ = "V4.81.170"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -6250,6 +6256,9 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         if not pids:
             return finish_success()
 
+        guard = cfg.get("_hatcher_stop_guard")
+        if guard and (not callable(guard) or set(pids) != set(initial) or not guard()):
+            return False, "target changed before stop"
         _kill_exact_package_pids(pkg, pids, "TERM", cfg)
         time.sleep(float(wait_after or 0.8))
 
@@ -6257,6 +6266,8 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         if survivors is None:
             return False, err
         if survivors:
+            if guard and (not set(survivors).issubset(initial) or not guard()):
+                return False, "target changed after TERM"
             _kill_exact_package_pids(pkg, survivors, "KILL", cfg)
             time.sleep(0.6)
 
@@ -10110,11 +10121,7 @@ def set_hatcher_servers(main_cfg=None):
             raw = converted
         else:
             print(col(f"Auto-convert failed: {convert_err}", YELLOW))
-            print(col(
-                "Saving it as a Roblox share route instead. This matches source-style behavior, "
-                "but Option 21 proof cannot fully verify it until Roblox resolves the invite.",
-                YELLOW,
-            ))
+            print(col("Roblox must resolve this invite on launch.", YELLOW))
             raw = roblox_server_share_deep_link(raw) or raw
 
     (
@@ -10150,10 +10157,20 @@ def set_hatcher_servers(main_cfg=None):
     if share_only_route and not (link_code or access_code):
         normalized = roblox_server_share_deep_link(share_browser_link or raw) or raw
 
-    for profile in selected_profiles:
+    if is_roblox_server_share_route(normalized):
+        if not main_cfg.get("private_server_allow_share_only_route", True):
+            print(col("Share invites disabled. No changes saved. Use a direct private link.", RED))
+            pause()
+            return
+        print(col("Unverified invite. Booster needs a direct private link.", YELLOW))
+
+    def assign_link(profile):
         profile["server_link"] = normalized
-        if share_browser_link:
-            profile["private_server_browser_link"] = share_browser_link
+        profile["manual_server_link"] = normalized
+        profile["private_server_browser_link"] = share_browser_link
+
+    for profile in selected_profiles:
+        assign_link(profile)
 
     hcfg["hatchers"] = profiles
     save_hatcher_config(hcfg)
@@ -10169,12 +10186,12 @@ def set_hatcher_servers(main_cfg=None):
         enabled_only=False,
     ):
         if str(profile.get("package") or "") in selected_packages:
-            profile["server_link"] = normalized
+            assign_link(profile)
     save_booster_config(bcfg)
 
     print(
         col(
-            f"Saved authoritative private link for "
+            f"Saved for next launch on "
             f"{len(selected_profiles)} package(s).",
             GREEN,
         )
@@ -12866,6 +12883,12 @@ def is_private_restock_route(value):
     if not raw:
         return False
 
+    if raw.lower().startswith("roblox://navigation/share_links?"):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+        return bool(query.get("code") or query.get("shareCode")) and (
+            query.get("type", [""])[0].lower() == "server"
+        )
+
     lower = raw.lower()
     if any(key in lower for key in ["privateserverlinkcode=", "linkcode=", "accesscode="]):
         return True
@@ -12915,6 +12938,9 @@ def target_link(tab, cfg, target, rt_tab=None, rt=None):
         return tab.get("booster_route_link") or ""
 
     if target == "hatcher":
+        if (is_roblox_server_share_route(tab.get("server_link"))
+                and not cfg.get("private_server_allow_share_only_route", True)):
+            return ""
         # Hatcher and Booster never fall back to Market/public routing.
         private = profile_private_route_or_empty(tab, cfg)
         if private:
@@ -13389,6 +13415,8 @@ class RejoinCore:
     def __init__(self, open_queue, cfg, rt):
         self.open_queue = open_queue
         self.cfg = cfg
+        self.soft_recovery = {}
+        self.missing_activity = {}
         self.closed_only = False
         self.serial_packages = set()
         self.waiting_package = None
@@ -13397,7 +13425,12 @@ class RejoinCore:
 
     def set_hatcher_tabs(self, tabs):
         self.closed_only = True
+        self.activity_snapshot = None
         packages = {tab["package"] for tab in tabs}
+        for pkg in self.soft_recovery.keys() - packages:
+            self.soft_recovery.pop(pkg)
+        for pkg in self.missing_activity.keys() - packages:
+            self.missing_activity.pop(pkg)
         self.serial_packages = packages if len(packages) == 3 else set()
         if self.waiting_package not in self.serial_packages:
             self.waiting_package = None
@@ -14394,6 +14427,35 @@ def _automatic_open_blocked(rt_tab):
     return int(rt_tab.get("automatic_open_attempts", 0)) >= MAX_AUTOMATIC_OPENS
 
 
+def _hatcher_activity_packages(cfg):
+    """Require a readable Android activity stack, including background tasks."""
+    code, output = shell_timeout("dumpsys activity activities", cfg, capture=True, timeout=6)
+    text = str(output or "")
+    if code or "ACTIVITY MANAGER ACTIVITIES" not in text or re.search(
+            r"permission denial|timed out|exception|truncated", text, re.I):
+        return set()
+    return set(re.findall(r"ActivityRecord\{[^}\n]*?\s([\w.]+)/", text))
+
+
+def _missing_activity_ready(core, pkg, final=False):
+    # One dump per watchdog pass for all stale clones, then an independent
+    # Android check at launch. Never carry evidence across watchdog restarts.
+    if final or core.activity_snapshot is None:
+        core.activity_snapshot = _hatcher_activity_packages(core.cfg)
+    packages = core.activity_snapshot
+    if not packages or pkg in packages:
+        core.soft_recovery.pop(pkg, None)
+        core.missing_activity.pop(pkg, None)
+        return False, "activity present" if packages else "activity unknown"
+    t = time.monotonic()
+    start, last = core.missing_activity.get(pkg, (t, t))
+    if t - last > 45:
+        core.soft_recovery.pop(pkg, None)
+        start = t
+    core.missing_activity[pkg] = (start, t)
+    return t - start >= 60, f"no activity {int(t - start)}/60s"
+
+
 def _hatcher_recovery_status(core, tab, process, state, health):
     """Cancel pending work on any contradictory evidence, including UNKNOWN."""
     pkg = tab["package"]
@@ -14405,13 +14467,26 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         and state_timestamp_valid(state) and bool(state.get("job_id")) and not health.get("bad"),
         int(state["ts"]) if state_timestamp_valid(state) else 0,
     )
+    shell = process == "ALIVE" and not fresh
+    if (not shell or not state_timestamp_valid(state)
+            or core.soft_recovery.get(pkg, (None,))[0] != int(state["ts"])):
+        core.soft_recovery.pop(pkg, None)
+    if not shell:
+        core.missing_activity.pop(pkg, None)
     if (health.get("bad") in {"account_banned", "face_lock", "face_lock_candidate",
                               "challenge", "ui_challenge", "stale_press_hold", "manual"}
             or rt_tab.get("manual_login_needed") or rt_tab.get("captcha_ui_visible")
             or rt_tab.get("face_lock_detected") or state_login_challenge_detail(state or {})):
+        core.missing_activity.pop(pkg, None)
+        core.soft_recovery.pop(pkg, None)
         core.cancel(pkg)
         return "Manual", "account needs review; automatic open blocked"
-    if process != "DEAD" or fresh:
+    if shell:
+        ready, note = _missing_activity_ready(core, pkg)
+        if not ready:
+            core.cancel(pkg)
+            return "Stale", note
+    elif process != "DEAD" or fresh:
         core.cancel(pkg)
         if process == "ALIVE" and fresh and state_is_clean(state):
             core.observe_hatcher_game(pkg, process, state)
@@ -14421,8 +14496,6 @@ def _hatcher_recovery_status(core, tab, process, state, health):
             return "Unknown", "process unavailable; no restart"
         if process == "DEAD":
             return "Waiting", "recent heartbeat; no restart"
-        if not fresh:
-            return "Stale", "process alive; check manually"
         return health.get("status") or "Ingame", health.get("note") or "ok"
 
     held, note = recovery_manual_hold_active(rt_tab, cfg, pkg)
@@ -14435,41 +14508,81 @@ def _hatcher_recovery_status(core, tab, process, state, health):
     if not can_open(rt_tab, cfg):
         core.cancel(pkg)
         return "Waiting", "reopen cooldown"
+    if shell and pkg in core.soft_recovery:
+        ts, attempted = core.soft_recovery[pkg]
+        if now() - ts < 300 or time.monotonic() - attempted < 60:
+            core.cancel(pkg)
+            return "Waiting", "soft reopen grace"
+    if core.has(pkg) and bool(core.latest(pkg).get("missing_activity")) != shell:
+        core.cancel(pkg)
     if not core.has(pkg):
-        core.queue(tab, "hatcher", "closed; recheck before open", skip_if_alive=True,
-                   metadata={"confirmed_closed_only": True})
+        reason = "activity missing" if shell else "closed; recheck before open"
+        if shell and pkg in core.soft_recovery:
+            reason = "5m stop pending checks"
+        core.queue(tab, "hatcher", reason,
+                   mode="soft" if shell else "hard", skip_if_alive=not shell,
+                   metadata={"confirmed_closed_only": True, "missing_activity": shell})
     return "Queued", "awaiting second process check"
 
 
-def _open_closed_hatcher(core, tab, rt_tab):
-    """Run after queue preflight. Never stop a PID or clear a live app's cache."""
+def _open_closed_hatcher(core, tab, rt_tab, shell=False):
+    """Revalidate missing activity and any previous soft attempt after preflight."""
     pkg = tab["package"]
     cfg = core.cfg
     link = core.target_link(tab, "hatcher", rt_tab)
     if not link or _automatic_open_blocked(rt_tab) or not can_open(rt_tab, cfg):
         return False, "automatic open blocked"
-    state, _ = read_state(tab)
     process, _ = package_alive_status(pkg, cfg, fresh=True)
-    if (process != "DEAD" or state_is_fresh(state, cfg) or is_on_hold(pkg)
+    confirmed = (process == "ALIVE" and _missing_activity_ready(core, pkg, final=True)[0]
+                 if shell else process == "DEAD")
+    core.missing_activity.pop(pkg, None)
+    prior = core.soft_recovery.pop(pkg, None) if shell else None
+    state, _ = read_state(tab)
+    if (not confirmed or state_is_fresh(state, cfg) or is_on_hold(pkg)
+            or recovery_manual_hold_active(rt_tab, cfg, pkg)[0]
+            or rt_tab.get("captcha_ui_visible") or rt_tab.get("face_lock_detected")
             or state_login_challenge_detail(state or {}) or rt_tab.get("manual_login_needed")):
         core.cancel(pkg)
-        rt_tab["note"] = "open cancelled: death unconfirmed or recent heartbeat"
+        rt_tab["note"] = "open cancelled: activity, heartbeat or hold"
         core.save()
         return False, rt_tab["note"]
+    launch_cfg = dict(cfg, clear_cache_enabled=False)
+    if prior:
+        ts, attempted = prior
+
+        def still_missing():
+            packages = _hatcher_activity_packages(cfg)
+            current, _ = read_state(tab)
+            return bool(packages and pkg not in packages and state_timestamp_valid(current)
+                        and int(current["ts"]) == ts and now() - ts >= 300
+                        and time.monotonic() - attempted >= 60
+                        and not state_is_fresh(current, cfg)
+                        and not state_login_challenge_detail(current)
+                        and not is_on_hold(pkg)
+                        and not recovery_manual_hold_active(rt_tab, cfg, pkg)[0]
+                        and not manual_login_blocked(rt_tab, cfg, pkg)
+                        and now() >= int(core.rt.get("_peer_task_safety_hold_until") or 0))
+
+        if not still_missing():
+            return False, "stop cancelled: recovery evidence changed"
+        launch_cfg["_hatcher_stop_guard"] = still_missing
     opened_at = now()
     core.rt["_last_pool_hard_open"] = opened_at
     rt_tab["last_open"] = opened_at
     rt_tab["automatic_open_attempts"] = int(rt_tab.get("automatic_open_attempts", 0)) + 1
     core.save()
     ok, note = core_rejoin_package(
-        pkg, link, dict(cfg, clear_cache_enabled=False), rt_tab=rt_tab,
-        reason="confirmed closed", mode="closed", target="hatcher",
-        require_stop=False, skip_force_stop=True,
+        pkg, link, launch_cfg, rt_tab=rt_tab,
+        reason="stalled soft reopen" if prior else ("activity missing" if shell else "confirmed closed"),
+        soft=shell and not prior, mode="hard" if prior else ("soft" if shell else "closed"),
+        target="hatcher", require_stop=bool(prior), skip_force_stop=not prior,
     )
+    if shell and not prior and state_timestamp_valid(state):
+        core.soft_recovery[pkg] = (int(state["ts"]), time.monotonic())
     if ok:
         core.record_hatcher_open(pkg, opened_at)
     rt_tab["note"] = note
-    log_activity("closed-only open: " + str(note), pkg, GREEN if ok else YELLOW)
+    log_activity(("missing activity open: " if shell else "closed-only open: ") + str(note), pkg, GREEN if ok else YELLOW)
     core.save()
     return ok, note
 
@@ -21532,7 +21645,7 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
     if core.closed_only:
         if not item.get("confirmed_closed_only") or target != "hatcher":
             return False, "automatic recovery requires confirmed death"
-        return _open_closed_hatcher(core, tab, rt_tab)
+        return _open_closed_hatcher(core, tab, rt_tab, shell=bool(item.get("missing_activity")))
     display_mode = str(mode or "hard")
     if item.get("solver_success_requires_reopen"):
         display_mode = "solver-success-reopen"
@@ -26271,6 +26384,18 @@ def hatcher_profile_private_link(prof, hcfg=None, cfg=None, refresh_vip=False):
     """Return the safest current private route for a Hatcher/Booster profile."""
     prof = prof if isinstance(prof, dict) else {}
     hcfg = load_hatcher_config() if hcfg is None else hcfg
+    # Option 5 can point several accounts at another owner's server.
+    # A previous profile's VIP metadata must never replace that choice.
+    saved = str(prof.get("server_link") or "").strip()
+    if is_roblox_server_share_route(saved):
+        runtime_cfg = cfg if cfg is not None else load_config()
+        if not runtime_cfg.get("private_server_allow_share_only_route", True):
+            return ""
+        return roblox_server_share_deep_link(saved) or ""
+    if saved and saved == prof.get("manual_server_link"):
+        return normalized_private_route_link(
+            saved, default_place_id=hcfg.get("expected_place_id") or "126884695634066"
+        )[0]
     if refresh_vip:
         server_id = str(prof.get("private_server_id") or "").strip()
         package = str(prof.get("package") or "").strip()
@@ -26397,6 +26522,27 @@ def hatcher_profile_to_tab(prof, hcfg=None, cfg=None, refresh_vip=False):
         "server_link": private_link,
         "restock_link": private_link,
     }
+
+
+def annotate_hatcher_sessions(rows, tabs, states):
+    """Compare recent game instances for identical invites without triggering recovery."""
+    routes = {tab["package"]: tab.get("server_link") for tab in tabs}
+    groups = {}
+    for row in rows:
+        pkg = row["pkg"]
+        route = routes.get(pkg)
+        state = states.get(pkg, (None, None))[0] or {}
+        job = str(state.get("job_id") or "").strip()
+        if (route and job and row["status"] in ("Ingame", "Ready", "Online")
+                and state_age_seconds(state) <= 45 and state_is_clean(state)):
+            groups.setdefault(route, []).append((row, job))
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        split = len({job for _, job in group}) > 1
+        for row, _ in group:
+            if row.get("note") in ("", "ok", None):
+                row["note"] = "Different servers" if split else "Same server"
 
 
 def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg=""):
@@ -27309,7 +27455,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
     clear()
     banner("HATCHER: STARTING WATCHDOG", cfg)
     print(col(
-        "Checking processes and heartbeats. Live apps will be left alone.",
+        "Checking processes, heartbeats and missing activities.",
         CYAN,
     ))
     print(col(
@@ -27443,6 +27589,8 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
         # One atomic shared-runtime write after all package rows are updated.
         core.save()
 
+        annotate_hatcher_sessions(rows, tabs, report_state_cache)
+
         # Backend/reporting cadence is independent from the 10-second local
         # health loop. Reuse this cycle's state reads when a report is due.
         report_interval = max(10, int(hcfg.get("heartbeat_interval", 60) or 60))
@@ -27468,7 +27616,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
         hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
         if core.waiting_package and core.has_work():
             print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
-        print(col("  Only confirmed closed apps reopen. Stale data alone never restarts a clone.", GREEN))
+        print(col("  Missing activity for 60s: soft reopen. Targeted stop after 5m without reports.", GREEN))
 
         try:
             exotic_key_manager_tick(cfg)
@@ -39063,7 +39211,7 @@ def private_join_parts(link, default_place_id=""):
 
     if not link_code:
         match = re.search(
-            r"(?:privateServerLinkCode|linkCode)=([^&#\\s]+)",
+            r"(?:privateServerLinkCode|linkCode)=([^&#\s]+)",
             raw,
             flags=re.I,
         )
@@ -39073,7 +39221,7 @@ def private_join_parts(link, default_place_id=""):
             ).strip()
     if not access_code:
         match = re.search(
-            r"accessCode=([^&#\\s]+)",
+            r"accessCode=([^&#\s]+)",
             raw,
             flags=re.I,
         )
@@ -39102,6 +39250,12 @@ def normalized_private_route_link(
             or default_place_id
         ),
     )
+
+    # Never combine a new explicit invite with codes from an older server.
+    if is_roblox_server_share_route(raw):
+        return roblox_server_share_deep_link(raw) or "", place_id, "", ""
+    if link_code or access_code:
+        record = {}
 
     if not link_code:
         link_code = str(
