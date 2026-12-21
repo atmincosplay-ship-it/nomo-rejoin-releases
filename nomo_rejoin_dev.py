@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# V4.81.165 — Preserve zero-age reports. Hatcher only opens confirmed closed apps.
+#
 # V4.81.164 — Watchdogs use process, activity and game state without
 # screenshots or UI hierarchy dumps. Option 16 retains manual diagnostics.
 #
@@ -2389,7 +2391,7 @@ _VERIFICATION_FOCUS_INCIDENT = ""
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.164"
+__version__ = "V4.81.165"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8668,7 +8670,7 @@ def print_executor_state_health(cfg, packages, title="State health"):
         path = resolve_state_path(tab)
         state, err = read_state(tab)
         if state:
-            age = int(state.get("age", 999999) or 999999)
+            age = state_age_seconds(state)
             age_text = format_age(age) if age < 999999 else "old"
             color = GREEN if age <= 20 else (YELLOW if age <= 180 else RED)
             username = str(state.get("username") or tab.get("user_name") or "")
@@ -10624,6 +10626,7 @@ def manual_restart_tabs_via_queue(
             continue
 
         rt_tab["last_option6_force_request_at"] = request_at
+        rt_tab.pop("automatic_open_attempts", None)
         target = (
             target_for_tab(tab, rt)
             if callable(target_for_tab)
@@ -10811,7 +10814,7 @@ def verify_option6_open_results(cfg, tabs, label="tabs"):
         state, _state_err = read_state(tab)
         restart_at = int(rt_tab.get("last_option6_restart_at", 0) or 0)
         state_ts = int((state or {}).get("ts", 0) or 0)
-        state_age = int((state or {}).get("age", 999999) or 999999)
+        state_age = state_age_seconds(state)
         # A state written after this Option 6 open is the strongest cheap proof
         # that the executor/game session actually came back.  Otherwise report
         # the Android activity honestly as loading/open, not OPEN OK.
@@ -12213,7 +12216,7 @@ def market_booster_pool_entries(cfg, rt=None, force=False):
     choices.sort(
         key=lambda item: (
             -int(item.get("match_count", 0) or 0),
-            int(item.get("age", 999999) or 999999),
+            state_age_seconds(item),
             str(item.get("name") or "").lower(),
         )
     )
@@ -13441,12 +13444,14 @@ class RejoinCore:
     def __init__(self, open_queue, cfg, rt):
         self.open_queue = open_queue
         self.cfg = cfg
+        self.closed_only = False
         self.serial_packages = set()
         self.waiting_package = None
         self.waiting_since = 0
         self.rt = rt
 
     def set_hatcher_tabs(self, tabs):
+        self.closed_only = True
         packages = {tab["package"] for tab in tabs}
         self.serial_packages = packages if len(packages) == 3 else set()
         if self.waiting_package not in self.serial_packages:
@@ -13841,7 +13846,7 @@ class RejoinCore:
     def process_once_if_enabled(self, session_start=None, loops=0):
         # V4.81.133: peer-task safety blocks destructive queue work, but not
         # no-kill repair of siblings stranded as ALIVE + NO_ACTIVITY.
-        restore_state = maybe_restore_peer_task_loss(self)
+        restore_state = None if self.closed_only else maybe_restore_peer_task_loss(self)
         manual_override = bool(
             self.open_queue
             and isinstance(self.open_queue[0], dict)
@@ -13864,7 +13869,7 @@ class RejoinCore:
             if stop_requested():
                 self.save()
                 return False
-            restore_state = maybe_restore_peer_task_loss(self)
+            restore_state = None if self.closed_only else maybe_restore_peer_task_loss(self)
             manual_override = bool(
                 self.open_queue
                 and isinstance(self.open_queue[0], dict)
@@ -14424,261 +14429,104 @@ def _queue_hatcher_alive_old_state_hard(open_queue, tab, rt_tab, hcfg, cfg, age_
 
 
 
-def queue_hatcher_activity_lost_recovery(core, tab, rt_tab, cfg):
-    """Recover only an ALIVE package whose live ActivityRecord disappeared.
+MAX_AUTOMATIC_OPENS = 3
+RECOVERY_STABLE_SECONDS = 300
 
-    Visibility is intentionally not used as the trigger because a minimized
-    floating clone may be non-visible while its Android activity remains valid.
-    """
-    pkg = str((tab or {}).get("package") or "")
-    if not pkg:
-        return False, "no package", False
 
-    process_status, process_note = package_alive_status(pkg, cfg, fresh=True)
-    if process_status != "ALIVE":
-        rt_tab["hatcher_activity_lost_since"] = 0
-        return False, f"process={process_status}", False
+def _observe_recovery_stability(runtime, healthy, report_ts):
+    """A short-lived relaunch must not reset the retry budget."""
+    if not healthy or not runtime.get("automatic_open_attempts"):
+        runtime.pop("healthy_since", None)
+        return
+    since = runtime.setdefault("healthy_since", now())
+    if since + RECOVERY_STABLE_SECONDS <= report_ts <= now():
+        runtime.pop("automatic_open_attempts", None)
+        runtime.pop("healthy_since", None)
 
-    activity_status, activity_note = package_activity_status(pkg, cfg)
 
-    if activity_status == "ACTIVITY":
-        rt_tab["hatcher_activity_lost_since"] = 0
-        rt_tab["hatcher_activity_lost_note"] = ""
-        return False, "live ActivityRecord", False
 
-    if activity_status == "UNKNOWN":
-        rt_tab["hatcher_activity_lost_since"] = 0
-        rt_tab["hatcher_activity_lost_note"] = str(activity_note or "")
-        return False, "ActivityRecord query unavailable; no auto rejoin", False
+def _automatic_open_blocked(rt_tab):
+    return int(rt_tab.get("automatic_open_attempts", 0)) >= MAX_AUTOMATIC_OPENS
 
-    # NO_ACTIVITY: confirm continuously before queueing.
-    first = int(rt_tab.get("hatcher_activity_lost_since", 0) or 0)
-    if first <= 0:
-        first = now()
-        rt_tab["hatcher_activity_lost_since"] = first
 
-    elapsed = max(0, now() - first)
-    try:
-        confirm = int(cfg.get("hatcher_activity_lost_confirm_seconds", 60) or 60)
-    except Exception:
-        confirm = 60
-    confirm = max(30, confirm)
-
-    rt_tab["hatcher_activity_lost_note"] = "PID alive / no ActivityRecord"
-
-    if elapsed < confirm:
-        return (
-            False,
-            f"task lost? confirming {format_age(elapsed)}/{format_age(confirm)}",
-            True,
-        )
-
-    if solver_job_running(pkg):
-        return False, "task lost confirmed; solver running", True
-
-    manual_hold, manual_note = recovery_manual_hold_active(rt_tab, cfg, pkg)
-    if manual_hold:
-        return False, manual_note, True
-
-    if core.has(pkg):
-        return False, "task lost confirmed; already queued", True
-
-    added, qnote = core.queue_exact_pid_recovery(
-        tab,
-        "hatcher",
-        f"Hatcher task lost; no ActivityRecord {elapsed}s",
-        front=False,
-        metadata={
-            "bypass_recheck": False,
-            "always_recheck_health": True,
-            "hatcher_activity_lost_recovery": True,
-            "combined_stuck_recovery": True,
-            "combined_stuck_refresh_private_link": bool(
-                cfg.get("hatcher_combined_stuck_refresh_private_link", True)
-            ),
-            "combined_stuck_clear_cache": bool(
-                cfg.get("hatcher_combined_stuck_clear_cache", True)
-            ),
-        },
+def _hatcher_recovery_status(core, tab, process, state, health):
+    """Cancel pending work on any contradictory evidence, including UNKNOWN."""
+    pkg = tab["package"]
+    rt_tab = core.runtime_tab(pkg)
+    cfg = core.cfg
+    fresh = state_is_fresh(state, cfg)
+    _observe_recovery_stability(
+        rt_tab, process == "ALIVE" and fresh and state_is_clean(state)
+        and state_timestamp_valid(state) and bool(state.get("job_id")) and not health.get("bad"),
+        int(state["ts"]) if state_timestamp_valid(state) else 0,
     )
+    if (health.get("bad") in {"account_banned", "face_lock", "face_lock_candidate",
+                              "challenge", "ui_challenge", "stale_press_hold", "manual"}
+            or rt_tab.get("manual_login_needed") or rt_tab.get("captcha_ui_visible")
+            or rt_tab.get("face_lock_detected") or state_login_challenge_detail(state or {})):
+        core.cancel(pkg)
+        return "Manual", "account needs review; automatic open blocked"
+    if process != "DEAD" or fresh:
+        core.cancel(pkg)
+        if process == "ALIVE" and fresh and state_is_clean(state):
+            core.observe_hatcher_game(pkg, process, state)
+            if state_timestamp_valid(state) and int(state["ts"]) > int(rt_tab.get("last_open", 0)):
+                clear_hatcher_background_fresh_wait(rt_tab)
+        if process == "UNKNOWN":
+            return "Unknown", "process unavailable; no restart"
+        if process == "DEAD":
+            return "Waiting", "recent heartbeat; no restart"
+        if not fresh:
+            return "Stale", "process alive; check manually"
+        return health.get("status") or "Ingame", health.get("note") or "ok"
 
-    if added:
-        rt_tab["hatcher_activity_lost_queued_at"] = now()
-        rt_tab["note"] = "task lost -> new-PS+cache recovery queued"
-        log_activity(
-            "Hatcher task LOST (PID alive / no ActivityRecord) -> "
-            "solver preflight + new PS + Clear Cache + exact-PID reopen queued",
-            pkg,
-            YELLOW,
-        )
+    held, note = recovery_manual_hold_active(rt_tab, cfg, pkg)
+    if held or is_on_hold(pkg) or not cfg.get("rejoin_if_crash", True) or not tab.get("server_link"):
+        core.cancel(pkg)
+        return "Manual", note or "missing link or recovery disabled"
+    if _automatic_open_blocked(rt_tab):
+        core.cancel(pkg)
+        return "Paused", "retry limit or account hold; review manually"
+    if not can_open(rt_tab, cfg):
+        core.cancel(pkg)
+        return "Waiting", "reopen cooldown"
+    if not core.has(pkg):
+        core.queue(tab, "hatcher", "closed; recheck before open", skip_if_alive=True,
+                   metadata={"confirmed_closed_only": True})
+    return "Queued", "awaiting second process check"
+
+
+def _open_closed_hatcher(core, tab, rt_tab):
+    """Run after queue preflight. Never stop a PID or clear a live app's cache."""
+    pkg = tab["package"]
+    cfg = core.cfg
+    link = core.target_link(tab, "hatcher", rt_tab)
+    if not link or _automatic_open_blocked(rt_tab) or not can_open(rt_tab, cfg):
+        return False, "automatic open blocked"
+    state, _ = read_state(tab)
+    process, _ = package_alive_status(pkg, cfg, fresh=True)
+    if (process != "DEAD" or state_is_fresh(state, cfg) or is_on_hold(pkg)
+            or state_login_challenge_detail(state or {}) or rt_tab.get("manual_login_needed")):
+        core.cancel(pkg)
+        rt_tab["note"] = "open cancelled: death unconfirmed or recent heartbeat"
         core.save()
-        return True, rt_tab["note"], True
-
-    return False, qnote or "task-lost recovery not queued", True
-
-
-def queue_hatcher_live_activity_stale_recovery(core, tab, rt_tab, cfg, state_age=0):
-    """V4.81.136 bounded fallback for ALIVE + ActivityRecord + stale telemetry.
-
-    This is deliberately package-local. It never acts while a current verification
-    or manual-auth hold is active, and every queued open is health-rechecked before
-    execution. It exists so the surgical stable policy cannot preserve a dead Roblox
-    Home/loading shell forever merely because Android still has an ActivityRecord.
-    """
-    pkg = str((tab or {}).get("package") or "")
-    if not pkg or not cfg.get("rejoin_if_crash", True):
-        return False, "disabled", False
-
-    manual_hold, manual_note = recovery_manual_hold_active(rt_tab, cfg, pkg)
-    if manual_hold:
-        return False, manual_note, False
-    if bool(rt_tab.get("captcha_ui_visible")):
-        return False, "current verification hold", False
-    if _authoritative_face_lock_runtime(rt_tab):
-        return False, "current face-lock hold", False
-
-    process_status, _ = package_alive_status(pkg, cfg, fresh=True)
-    if process_status != "ALIVE":
-        return False, f"process={process_status}", False
-    activity_status, activity_note = package_activity_status(pkg, cfg)
-    if activity_status != "ACTIVITY":
-        return False, str(activity_note or activity_status), False
-
-    try:
-        age_i = int(state_age or 0)
-    except Exception:
-        age_i = 0
-    try:
-        threshold = int(cfg.get("hatcher_live_activity_stale_recovery_seconds", 300) or 300)
-    except Exception:
-        threshold = 300
-    threshold = max(180, min(900, threshold))
-    if age_i < threshold:
-        return False, f"live-task stale {age_i}s/{threshold}s", False
-
-    try:
-        cooldown = int(cfg.get("hatcher_live_activity_stale_recovery_cooldown_seconds", 900) or 900)
-    except Exception:
-        cooldown = 900
-    cooldown = max(300, cooldown)
-    t = now()
-    last = int(rt_tab.get("hatcher_live_activity_stale_recovery_last", 0) or 0)
-    if last > 0 and t - last < cooldown:
-        return False, f"live-task stale cooldown {format_age(cooldown - (t - last))}", False
-
-    if core.has(pkg):
-        return False, "already queued", True
-
-    added, qnote = core.queue_exact_pid_recovery(
-        tab,
-        "hatcher",
-        f"Hatcher live ActivityRecord but telemetry stale {age_i}s",
-        front=False,
-        metadata={
-            "bypass_recheck": False,
-            "always_recheck_health": True,
-            "hatcher_live_activity_stale_recovery": True,
-            # This fallback is about a dead/no-fresh client shell, not auth solving.
-            # Current verification is detected/held before this path, so do not let
-            # a speculative provider preflight block the bounded recovery itself.
-            "skip_solver_probe": True,
-            "combined_stuck_recovery": True,
-            "combined_stuck_refresh_private_link": bool(
-                cfg.get("hatcher_combined_stuck_refresh_private_link", True)
-            ),
-            "combined_stuck_clear_cache": bool(
-                cfg.get("hatcher_combined_stuck_clear_cache", True)
-            ),
-        },
+        return False, rt_tab["note"]
+    opened_at = now()
+    core.rt["_last_pool_hard_open"] = opened_at
+    rt_tab["last_open"] = opened_at
+    rt_tab["automatic_open_attempts"] = int(rt_tab.get("automatic_open_attempts", 0)) + 1
+    core.save()
+    ok, note = core_rejoin_package(
+        pkg, link, dict(cfg, clear_cache_enabled=False), rt_tab=rt_tab,
+        reason="confirmed closed", mode="closed", target="hatcher",
+        require_stop=False, skip_force_stop=True,
     )
-    if added:
-        rt_tab["hatcher_live_activity_stale_recovery_last"] = t
-        rt_tab["hatcher_live_activity_stale_recovery_age"] = age_i
-        rt_tab["note"] = "live task + stale telemetry -> bounded recovery queued"
-        log_activity(
-            f"Hatcher live ActivityRecord + no fresh telemetry {age_i}s -> "
-            "package-local bounded recovery queued",
-            pkg,
-            YELLOW,
-        )
-        core.save()
-        return True, rt_tab["note"], True
-    return False, str(qnote or "bounded stale recovery not queued"), False
-
-
-def queue_hatcher_post_open_5m_recovery(core, tab, rt_tab, cfg, elapsed=0):
-    """Queue the only telemetry-based ALIVE Hatcher recovery."""
-    pkg = str((tab or {}).get("package") or "")
-    if not pkg:
-        return False, "no package", False
-    if not cfg.get("hatcher_post_open_5m_recovery_enabled", True):
-        return False, "post-open 5m recovery disabled", False
-    if solver_job_running(pkg):
-        return False, "solver running", False
-
-    manual_hold, manual_note = recovery_manual_hold_active(rt_tab, cfg, pkg)
-    if manual_hold:
-        return False, manual_note, False
-
-    try:
-        generation = int(
-            rt_tab.get("hatcher_background_fresh_timeout_generation", 0) or 0
-        )
-    except Exception:
-        generation = 0
-    if generation <= 0:
-        return False, "no timed-out NOMO open generation", False
-
-    try:
-        elapsed_i = int(
-            elapsed
-            or rt_tab.get("hatcher_background_fresh_timeout_elapsed", 0)
-            or 0
-        )
-    except Exception:
-        elapsed_i = 0
-    if elapsed_i < 300:
-        return False, "post-open wait below 5m", False
-
-    if core.has(pkg):
-        return False, "already queued", True
-
-    added, qnote = core.queue_exact_pid_recovery(
-        tab,
-        "hatcher",
-        f"Hatcher NOMO-open stuck {elapsed_i}s; 5m combined recovery",
-        front=False,
-        metadata={
-            "bypass_recheck": False,
-            "always_recheck_health": True,
-            "hatcher_post_open_5m_recovery": True,
-            "hatcher_post_open_generation": generation,
-            "combined_stuck_recovery": True,
-            "combined_stuck_refresh_private_link": bool(
-                cfg.get("hatcher_combined_stuck_refresh_private_link", True)
-            ),
-            "combined_stuck_clear_cache": bool(
-                cfg.get("hatcher_combined_stuck_clear_cache", True)
-            ),
-        },
-    )
-
-    if added:
-        rt_tab["hatcher_post_open_5m_queued_generation"] = generation
-        rt_tab["hatcher_post_open_5m_queued_at"] = now()
-        rt_tab["hatcher_background_fresh_timeout_due"] = False
-        rt_tab["note"] = "post-open 5m new-PS+cache recovery queued"
-        log_activity(
-            "Hatcher NOMO-open stuck 5m -> solver preflight + new PS + "
-            "Clear Cache + exact-PID reopen queued",
-            pkg,
-            YELLOW,
-        )
-        core.save()
-        return True, rt_tab["note"], True
-
-    return False, qnote or "post-open 5m recovery not queued", False
-
+    if ok:
+        core.record_hatcher_open(pkg, opened_at)
+    rt_tab["note"] = note
+    log_activity("closed-only open: " + str(note), pkg, GREEN if ok else YELLOW)
+    core.save()
+    return ok, note
 
 
 def clear_disconnect_ui_incident(rt_tab):
@@ -15086,7 +14934,7 @@ def state_recent_enough_for_alive(tab, cfg, seconds=None):
         return False
 
     try:
-        age = int(state.get("age", 999999) or 999999)
+        age = state_age_seconds(state)
     except Exception:
         age = 999999
 
@@ -15143,7 +14991,7 @@ def package_has_fresh_healthy_state(pkg, cfg, seconds=None):
 
 def state_age_seconds(state):
     try:
-        return int((state or {}).get("age", 999999) or 999999)
+        return int((state or {}).get("age", 999999))
     except Exception:
         return 999999
 
@@ -16923,7 +16771,7 @@ def market_strong_healthy_proof(tab, cfg):
     stage = str(marker.get("stage") or "").strip().upper()
     marker_job = str(marker.get("job_id") or marker.get("jobId") or "").strip()
     try:
-        marker_age = int(marker.get("age", 999999) or 999999)
+        marker_age = state_age_seconds(marker)
     except Exception:
         marker_age = 999999
     max_age = max(
@@ -21894,6 +21742,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
         tab, rt_tab, cfg, f"before open: {reason}"
     )
     if moderation_blocked:
+        if core.closed_only:
+            rt_tab["automatic_open_attempts"] = MAX_AUTOMATIC_OPENS
         removed = core.cancel(pkg)
         rt_tab["note"] = moderation_note or rt_tab.get("note") or "moderation hold"
         if removed:
@@ -22302,6 +22152,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             f"before rejoin: {reason}",
         )
         if api_blocked:
+            if core.closed_only:
+                rt_tab["automatic_open_attempts"] = MAX_AUTOMATIC_OPENS
             rt_tab["note"] = api_note or rt_tab.get("note") or "api hold before rejoin"
             core.save()
             return True
@@ -22661,6 +22513,10 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
         core.save()
         log_activity(f"open held by manual verification: {cut(manual_note, 70)}", pkg, YELLOW)
         return False, manual_note
+    if core.closed_only:
+        if not item.get("confirmed_closed_only") or target != "hatcher":
+            return False, "automatic recovery requires confirmed death"
+        return _open_closed_hatcher(core, tab, rt_tab)
     display_mode = str(mode or "hard")
     if item.get("press_hold_stale_recovery"):
         display_mode = "stale-verification-reopen"
@@ -23776,7 +23632,7 @@ def _nomo_start_market_rejoin_original(cfg):
             process_status, process_note = package_alive_status(pkg, cfg)
             raw_alive = process_status == "ALIVE"
             state, err = read_state(tab)
-            alive = raw_alive or (state is not None and not state_disconnect_ui(state) and int(state.get("age", 999999) or 999999) <= int(cfg.get("state_stale_seconds", 180) or 180))
+            alive = raw_alive or (state is not None and not state_disconnect_ui(state) and state_age_seconds(state) <= int(cfg.get("state_stale_seconds", 180) or 180))
             health = evaluate_package_health(
                 tab, cfg, rt_tab, mode="market", raw_alive=raw_alive, state=state, err=err,
                 process_status=process_status, process_note=process_note
@@ -23792,7 +23648,7 @@ def _nomo_start_market_rejoin_original(cfg):
             if state:
                 pets = int(state.get("pet_count", 0) or 0)
                 eggs = int(state.get("egg_total", 0) or 0)
-                age = int(state.get("age", 999999) or 999999)
+                age = state_age_seconds(state)
                 if health.get("clean_fresh"):
                     clear_manual_login_block(rt_tab)
                     clear_captcha_ui_runtime(rt_tab)
@@ -24704,7 +24560,7 @@ def booster_probe_quality(probe, err, bcfg):
     if not probe.get("supported_place", True):
         return "wrong_place", False, "outside Booster place"
 
-    age = int(probe.get("age", 999999) or 999999)
+    age = state_age_seconds(probe)
     stale_after = max(
         20,
         int(bcfg.get("probe_stale_seconds", 90) or 90),
@@ -25043,7 +24899,7 @@ def booster_entry(prof, state, err, probe=None, probe_err=None, bcfg=None):
         "booster_probe_revision": str((probe or {}).get("probe_revision", "")),
         "booster_probe_schema_version": int((probe or {}).get("schema_version", 0) or 0),
         "booster_probe_ts": int((probe or {}).get("ts", 0) or 0),
-        "booster_probe_age": int((probe or {}).get("age", 999999) or 999999),
+        "booster_probe_age": state_age_seconds(probe),
         "booster_probe_file": str((probe or {}).get("_path", prof.get("probe_file", ""))),
         "booster_probe_inventory_count": int((probe or {}).get("inventory_entry_count", 0) or 0),
         "booster_probe_parsed_count": int((probe or {}).get("parsed_pet_count", 0) or 0),
@@ -27715,7 +27571,7 @@ def start_hatcher_reporter(main_cfg=None):
             raw_alive = process_status == "ALIVE"
             state, err = read_state(tab)
             report_state_cache[pkg] = (state, err)
-            alive = raw_alive or (state is not None and not state_disconnect_ui(state) and int(state.get("age", 999999) or 999999) <= int(cfg.get("state_stale_seconds", 180) or 180))
+            alive = raw_alive or (state is not None and not state_disconnect_ui(state) and state_age_seconds(state) <= int(cfg.get("state_stale_seconds", 180) or 180))
             note = "ok"
             pets = "-"
             eggs = "-"
@@ -27733,7 +27589,7 @@ def start_hatcher_reporter(main_cfg=None):
                 rt_tab["hatcher_no_state_since"] = 0
                 pets = int(state.get("pet_count", 0) or 0)
                 eggs = int(state.get("egg_total", 0) or 0)
-                age = int(state.get("age", 999999) or 999999)
+                age = state_age_seconds(state)
                 if age <= int(cfg.get("state_stale_seconds", 180)):
                     clear_manual_login_block(rt_tab)
                 prof = None
@@ -28321,7 +28177,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
 
     cfg["hatcher_surgical_stable_policy"] = True
     cfg["hatcher_background_solver_probe_enabled"] = False
-    cfg["hatcher_post_open_5m_recovery_enabled"] = True
+    cfg["hatcher_post_open_5m_recovery_enabled"] = False
     cfg["hatcher_alive_old_state_hard_force_enabled"] = False
     cfg["prewarm_shell_only_clone_before_hard_open"] = False
 
@@ -28334,17 +28190,8 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
     cfg["smart_open_queue"] = True
     cfg["wait_fresh_after_open"] = True
     cfg["open_only_closed_on_start"] = True
-    # CRITICAL: without this, open_target's master switch promotes EVERY soft
-    # open into a hard kill+open, so hatcher would force-stop alive clones it was
-    # only meant to soft-rejoin. Hatcher mode must keep soft opens soft.
-    cfg["disable_soft_rejoin"] = False
-    # V4.36: hard recovery is safe because force_stop_package() resolves and
-    # re-validates only the selected clone's exact Linux PID(s). Never downgrade
-    # old-state/kick recovery to a duplicate deep-link soft open.
-    cfg["hatcher_never_force_stop_alive_automatic"] = False
-    cfg["alive_recovery_soft_first"] = False
-    cfg["alive_recovery_hard_fallback"] = True
-    cfg["soft_hop_fallback_hard"] = False
+    cfg["hatcher_never_force_stop_alive_automatic"] = True
+    cfg["alive_recovery_hard_fallback"] = False
 
     hcfg = load_hatcher_config()
     rt = load_runtime()
@@ -28469,16 +28316,16 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
 
     # V4.81.97: do not perform a second expensive Android/UI recovery scan here.
     # The normal watchdog loop below owns all recovery decisions and will queue
-    # DEAD/stale/Home/shell packages on its first cycle.  Before that scan, draw a
+    # only closed packages. Before that scan, draw a
     # lightweight state-only screen so Option 1 never appears frozen after cache cleanup.
     clear()
     banner("HATCHER: STARTING WATCHDOG", cfg)
     print(col(
-        "Cache cleanup finished. First live health scan is starting now.",
+        "Checking processes and heartbeats. Live apps will be left alone.",
         CYAN,
     ))
     print(col(
-        "No duplicate startup PID/UI scan; recovery begins in the normal watchdog loop.",
+        "Automatic opens pause after three attempts without five healthy minutes.",
         DIM,
     ))
     print("")
@@ -28498,7 +28345,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                 username = detected
             pets = str(int(state.get("pet_count", 0) or 0))
             eggs = str(int(state.get("egg_total", 0) or 0))
-            age_value = int(state.get("age", 999999) or 999999)
+            age_value = state_age_seconds(state)
             age_text = format_age(age_value) if age_value < 999999 else "bad ts"
         rt_tab["note"] = "startup live scan pending"
         startup_rows.append((username, short_pkg(pkg), pets, eggs, age_text))
@@ -28545,6 +28392,9 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                 log_activity(f"allowlist periodic check failed: {cut(exc, 80)}", "", YELLOW)
         rows = []
         core.set_hatcher_tabs(tabs)
+        enabled = {tab["package"] for tab in tabs}
+        open_queue[:] = [item for item in open_queue if item.get("confirmed_closed_only")
+                         and item["tab"]["package"] in enabled]
         report_state_cache = {}
 
         for tab in tabs:
@@ -28556,7 +28406,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             raw_alive = process_status == "ALIVE"
             state, err = read_state(tab)
             report_state_cache[pkg] = (state, err)
-            alive = raw_alive or (state is not None and not state_disconnect_ui(state) and int(state.get("age", 999999) or 999999) <= int(cfg.get("state_stale_seconds", 180) or 180))
+            alive = raw_alive or (state is not None and not state_disconnect_ui(state) and state_age_seconds(state) <= int(cfg.get("state_stale_seconds", 180) or 180))
             prof = None
             for p in hatcher_profiles(hcfg, enabled_only=True):
                 if p.get("package") == pkg:
@@ -28567,43 +28417,9 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                 raw_alive=alive, state=state, err=err,
                 process_status=process_status, process_note=process_note
             )
-            maybe_queue_external_face_unlock_recovery(
-                core, tab, rt_tab, "hatcher", alive, cfg
-            )
-            transition = hatcher_transition_guard_update(
-                rt_tab,
-                state,
-                raw_alive,
-                hcfg,
-                cfg,
-                open_queue=open_queue,
-                package=pkg,
-                health=health,
-            )
-            if transition.get("dead_confirmed"):
-                alive = False
-            if alive:
-                core.observe_hatcher_game(pkg, process_status, state)
-            background_fresh = hatcher_background_fresh_wait_status(
-                tab, rt_tab, state, cfg
-            )
-
-            # V4.81.75: nonblocking replacement for the solver probe that used
-            # to live inside wait_until_fresh_after_open(). A peer Face Lock does
-            # not suppress this package-local provider check.
-            stuck_solver = maybe_start_background_stuck_solver_probe(
-                tab, "hatcher", cfg, rt, rt_tab, health, core
-            )
-            background_solver_active = bool(
-                stuck_solver is not None or solver_job_running(pkg)
-            )
-
-            note = health.get("note") or "ok"
-            pets = "-"
-            eggs = "-"
-            age = "-"
+            status, note = _hatcher_recovery_status(core, tab, process_status, state, health)
+            pets = eggs = age = "-"
             ready_pet = False
-            status = health.get("status") or ("Online" if alive else "Offline")
             display_user = tab.get("user_name", pkg)
 
             if state:
@@ -28613,619 +28429,10 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                         hcfg, pkg, detected_user, tab=tab, source="state"
                     )
 
-            if not tab.get("server_link") or str(tab.get("server_link")).startswith("YOUR_"):
-                status = "No server"
-                note = "server_link missing"
-            elif state:
                 pets = int(state.get("pet_count", 0) or 0)
                 eggs = int(state.get("egg_total", 0) or 0)
-                age = int(state.get("age", 999999) or 999999)
-                # A current kick/disconnect OR verification challenge owns this cycle.
-                # Never stamp/queue old-state recovery while the solver is supposed
-                # to operate on the currently-open package in-place.
-                challenge_active = (
-                    str(health.get("bad") or "") in {"ui_challenge", "challenge"}
-                    or background_solver_active
-                )
-                visible_home_active = bool(
-                    alive
-                    and not cfg.get("hatcher_surgical_stable_policy", False)
-                    and str(health.get("bad") or "") == "roblox_home"
-                )
-                recovery_age = (
-                    0
-                    if (
-                        alive
-                        and (
-                            state_disconnect_ui(state)
-                            or challenge_active
-                            or visible_home_active
-                        )
-                    )
-                    else age
-                )
-
-                ready_at = int((prof or {}).get("ready_pet_count", 200))
-                ready_pet = pets >= ready_at
-                if health.get("clean_fresh"):
-                    clear_manual_login_block(rt_tab)
-                    clear_captcha_ui_runtime(rt_tab)
-
-                home_route_handled = False
-                if visible_home_active:
-                    home_status, home_note, home_handled = core.apply_rejoin_action(
-                        tab,
-                        "hatcher",
-                        rt_tab,
-                        health,
-                        hcfg=hcfg,
-                        mode="hatcher",
-                    )
-                    if home_handled:
-                        status = home_status
-                        note = home_note
-                        home_route_handled = True
-
-                if home_route_handled:
-                    problem_code, problem_note = None, ""
-                    rt_tab["hatcher_teleport_since"] = 0
-                    rt_tab["hatcher_teleport_problem"] = ""
-                else:
-                    problem_code, problem_note = hatcher_teleport_problem(
-                        tab, state, hcfg, cfg
-                    )
-
-                if home_route_handled:
-                    pass
-                elif problem_code:
-                    should_q, wait_note = should_queue_hatcher_teleport_rejoin(rt_tab, hcfg, cfg, problem_code)
-                    if should_q and cfg.get("rejoin_if_crash", True):
-                        added, _ = core.queue_by_liveness(
-                            tab,
-                            "hatcher",
-                            problem_note,
-                            alive=alive,
-                            skip_if_alive=True,
-                            bypass_manual=True,
-                        )
-                        note = "private rejoin queued" if added else "already queued"
-                        status = "Queued" if added else "Wrong server"
-                    else:
-                        status = "Wrong server"
-                        note = f"{problem_note} {wait_note}".strip()
-                elif not home_route_handled:
-                    rt_tab["hatcher_teleport_since"] = 0
-                    rt_tab["hatcher_teleport_problem"] = ""
-
-                loading_grace = (
-                    not home_route_handled
-                    and not problem_code
-                    and alive
-                    and in_post_open_grace(rt_tab, cfg)
-                    and state_is_old_after_open(state, rt_tab)
-                )
-
-                # V3.76: 5m old-state hard rule
-                old_enabled, old_sec, old_max, old_cd = hatcher_alive_old_state_hard_settings(hcfg, cfg)
-                try:
-                    old_after_open_grace = int(hcfg.get(
-                        "hatcher_alive_old_state_after_open_grace_seconds",
-                        cfg.get("hatcher_alive_old_state_after_open_grace_seconds", 180)
-                    ) or 180)
-                except Exception:
-                    old_after_open_grace = 180
-                if old_after_open_grace < 0:
-                    old_after_open_grace = 0
-
-                last_open_for_old = int(rt_tab.get("last_open", 0) or 0)
-                old_open_age = (now() - last_open_for_old) if last_open_for_old > 0 else 999999
-                in_old_open_grace = old_open_age < old_after_open_grace
-
-                startup_observe_until = int(
-                    rt_tab.get("hatcher_startup_observe_until", 0) or 0
-                )
-                in_startup_observe = bool(
-                    alive and startup_observe_until > now()
-                )
-
-                activity_lost_handled = False
-                if (
-                    cfg.get("hatcher_surgical_stable_policy", False)
-                    and alive
-                    and not problem_code
-                    and not challenge_active
-                ):
-                    lost_added, lost_note, lost_action = queue_hatcher_activity_lost_recovery(
-                        core, tab, rt_tab, cfg
-                    )
-                    if lost_action:
-                        status = "Queued" if (lost_added or core.has(pkg)) else "Closed"
-                        note = lost_note
-                        activity_lost_handled = True
-
-                bubble_rescue_handled = False
-                if (
-                    not cfg.get("hatcher_surgical_stable_policy", False)
-                    and not problem_code
-                    and alive
-                    and old_enabled
-                    and hatcher_state_timestamp_valid(state)
-                    and recovery_age >= old_sec
-                    and not challenge_active
-                ):
-                    bubble_only, bubble_note = hatcher_bubble_only_recovery_candidate(
-                        pkg, cfg, process_status=process_status
-                    )
-                    if bubble_only:
-                        added, qnote = queue_hatcher_bubble_only_recovery(
-                            core, tab, rt_tab, cfg,
-                            f"bubble-only shell; old state {recovery_age}s",
-                        )
-                        if (
-                            added
-                            or core.has(pkg)
-                            or str(qnote or "").startswith("shell soft-wake retry")
-                            or str(qnote or "").startswith("shell soft wake")
-                        ):
-                            if added or core.has(pkg):
-                                status = "Waking"
-                            else:
-                                status = "Shell"
-                            note = qnote
-                            bubble_rescue_handled = True
-
-                if activity_lost_handled:
-                    pass
-                elif str(health.get("bad") or "") in {"ui_challenge", "challenge"}:
-                    # V4.81.136: a CURRENT visible Security challenge is
-                    # authoritative. Never let stale/loading/queue cosmetics hide it.
-                    status = "Verification"
-                    note = verification_action_display_note(
-                        rt_tab, fallback=str(health.get("note") or "Verification · UI detected")
-                    )
-                elif home_route_handled:
-                    # Visible package-scoped Roblox Home is authoritative.
-                    # Hidden/stale Lua state and old-state cooldown cannot
-                    # overwrite the Home route status this cycle.
-                    pass
-                elif problem_code:
-                    pass
-                elif background_fresh.get("active") and not challenge_active:
-                    status = "Loading"
-                    note = "waiting fresh bg " + format_age(
-                        max(1, int(background_fresh.get("remaining", 0) or 0))
-                    )
-                elif (
-                    background_fresh.get("timed_out")
-                    and alive
-                    and not challenge_active
-                    and cfg.get("hatcher_surgical_stable_policy", False)
-                ):
-                    p_added, p_note, p_action = queue_hatcher_post_open_5m_recovery(
-                        core,
-                        tab,
-                        rt_tab,
-                        cfg,
-                        elapsed=int(background_fresh.get("elapsed", 0) or 0),
-                    )
-                    note = p_note
-                    status = (
-                        "Queued"
-                        if (p_action and (p_added or p_note == "already queued"))
-                        else "Loading"
-                    )
-                elif background_fresh.get("timed_out") and alive and old_enabled and not challenge_active:
-                    timeout_age = max(
-                        old_sec,
-                        int(background_fresh.get("elapsed", 0) or 0),
-                    )
-                    hard_added, hard_note, hard_action = core.queue_hatcher_old_state_hard(
-                        tab, rt_tab, hcfg, timeout_age, "hatcher background fresh timeout"
-                    )
-                    rt_tab["hatcher_background_fresh_timeout_due"] = False
-                    if hard_action:
-                        note = hard_note
-                        status = "Queued" if (hard_added or hard_note == "already queued") else "Stale"
-                    else:
-                        note = hard_note
-                        status = "Stale"
-                elif (
-                    alive
-                    and recovery_age >= int(cfg.get("hatcher_live_activity_stale_recovery_seconds", 300) or 300)
-                    and not challenge_active
-                    and not home_route_handled
-                    and not problem_code
-                ):
-                    b_added, b_note, b_action = queue_hatcher_live_activity_stale_recovery(
-                        core, tab, rt_tab, cfg, recovery_age
-                    )
-                    if b_action:
-                        status = "Queued" if (b_added or core.has(pkg)) else "Stale"
-                        note = b_note
-                    elif str(b_note or "").startswith("live-task stale cooldown"):
-                        status = "Stale"
-                        note = b_note
-                    elif bubble_rescue_handled:
-                        pass
-                elif bubble_rescue_handled:
-                    pass
-                elif in_startup_observe and recovery_age >= old_sec:
-                    status = "Loading"
-                    note = (
-                        "startup loading grace "
-                        + format_age(max(1, startup_observe_until - now()))
-                    )
-                elif (
-                    alive
-                    and old_enabled
-                    and recovery_age >= old_sec
-                    and not hatcher_state_timestamp_valid(state)
-                ):
-                    status = "Online"
-                    note = "invalid state timestamp ignored"
-                elif alive and old_enabled and recovery_age >= old_sec and in_old_open_grace:
-                    status = "Loading"
-                    note = f"old-state open grace {max(1, old_after_open_grace - old_open_age)}s"
-                elif alive and old_enabled and recovery_age >= old_sec:
-                    hard_added, hard_note, hard_action = core.queue_hatcher_old_state_hard(
-                        tab, rt_tab, hcfg, recovery_age, "hatcher alive old state recovery"
-                    )
-                    if hard_action:
-                        note = hard_note
-                        status = "Queued" if (hard_added or hard_note == "already queued") else "Stale"
-                    elif str(hard_note).startswith("invalid old state ignored"):
-                        note = hard_note
-                        status = "Online"
-                    else:
-                        note = hard_note
-                        status = "Online"
-                elif loading_grace:
-                    status = "Loading"
-                    note = "loading grace"
-                else:
-                    stale = recovery_age > int(cfg.get("state_stale_seconds", 180))
-                    if cfg.get("hatcher_surgical_stable_policy", False) and alive:
-                        stale = False
-                    if alive and stale and cfg.get("ignore_alive_stale_state", True):
-                        force_stale = stale_reopen_age(cfg)
-                        disconnect_stale = should_force_disconnect_rejoin(alive, recovery_age, cfg)
-
-                        if disconnect_stale and cfg.get("force_stop_alive_on_disconnect_popup", True) and cfg.get("rejoin_if_crash", True):
-                            if cfg.get("smart_open_queue", True) or cfg.get("solver_enabled", False):
-                                added, _ = core.queue_hard_retry(tab, "hatcher", "disconnect popup/stale")
-                                note = "disconnect queued" if added else "already queued"
-                                status = "Queued" if added else "Stale"
-                            else:
-                                ok, msg = open_target(tab, rt_tab, cfg, "hatcher", "disconnect popup/stale", force=True, rt=rt, mode="hard_force")
-                                note = "disconnect reopen" if ok else msg
-                                status = "Loading" if ok else "Stale"
-                        elif hcfg.get("hatcher_rejoin_alive_stale", False) and age >= force_stale and cfg.get("rejoin_if_crash", True):
-                            if cfg.get("smart_open_queue", True) or cfg.get("solver_enabled", False):
-                                added, _ = core.queue_stale_soft_recovery(tab, "hatcher", "stale too long")
-                                note = "stale queued" if added else "already queued"
-                                status = "Queued" if added else "Stale"
-                            else:
-                                ok, msg = open_target(tab, rt_tab, cfg, "hatcher", "stale too long", force=True, rt=rt, mode="soft")
-                                note = "stale reopen" if ok else msg
-                                status = "Loading" if ok else "Stale"
-                        else:
-                            # FIX V3.78: use `or 180` instead of `or 120` to avoid 0->120 falsy fallback
-                            # that made 277h state appear fresh
-                            if (recovery_age >= int(cfg.get("hatcher_alive_old_state_hard_force_seconds", 180) or 180)
-                                    and hatcher_state_timestamp_valid(state)
-                                    and cfg.get("rejoin_if_crash", True)):
-                                added, hard_note, _ = core.queue_hatcher_old_state_hard(
-                                    tab,
-                                    rt_tab,
-                                    hcfg,
-                                    recovery_age,
-                                    f"alive old state {recovery_age}s",
-                                )
-                                note = f"old {recovery_age}s PID kill+open" if added else hard_note
-                                status = "Queued" if added else "Stale"
-                            else:
-                                status = "Online"
-                                note = "alive old state"
-                    else:
-                        status = "Online" if alive else "Offline"
-            else:
-                note = f"state {err}"
-                # V4.81.160: current package-local verification must outrank the
-                # post-open background-fresh waiter even when Lua has NO state yet.
-                # V4.81.159 fixed the health result, but this branch immediately
-                # overwrote it as Loading before reaching the older challenge check.
-                challenge_active = (
-                    str(health.get("bad") or "") in {"ui_challenge", "challenge"}
-                    or background_solver_active
-                )
-                if challenge_active:
-                    status = "Solving" if background_solver_active else "Verification"
-                    note = (
-                        (stuck_solver[1] if stuck_solver is not None else solver_job_note(pkg))
-                        if background_solver_active
-                        else verification_action_display_note(
-                            rt_tab, fallback=str(health.get("note") or "Verification · UI detected")
-                        )
-                    )
-                elif alive and background_fresh.get("active"):
-                    status = "Loading"
-                    note = "waiting fresh bg " + format_age(
-                        max(1, int(background_fresh.get("remaining", 0) or 0))
-                    )
-                elif (
-                    alive
-                    and background_fresh.get("timed_out")
-                    and cfg.get("hatcher_surgical_stable_policy", False)
-                ):
-                    p_added, p_note, p_action = queue_hatcher_post_open_5m_recovery(
-                        core,
-                        tab,
-                        rt_tab,
-                        cfg,
-                        elapsed=int(background_fresh.get("elapsed", 0) or 0),
-                    )
-                    note = p_note
-                    status = (
-                        "Queued"
-                        if (p_action and (p_added or p_note == "already queued"))
-                        else "No state"
-                    )
-                elif alive and background_fresh.get("timed_out"):
-                    old_enabled_bg, old_sec_bg, _old_max_bg, _old_cd_bg = hatcher_alive_old_state_hard_settings(hcfg, cfg)
-                    timeout_age = max(
-                        old_sec_bg,
-                        int(background_fresh.get("elapsed", 0) or 0),
-                    )
-                    hard_added, hard_note, hard_action = core.queue_hatcher_old_state_hard(
-                        tab, rt_tab, hcfg, timeout_age, "hatcher background fresh timeout"
-                    )
-                    rt_tab["hatcher_background_fresh_timeout_due"] = False
-                    note = hard_note
-                    status = "Queued" if (hard_action and (hard_added or hard_note == "already queued")) else "No state"
-                elif alive:
-                    no_state_since = int(rt_tab.get("hatcher_no_state_since", 0) or 0)
-                    if no_state_since <= 0:
-                        rt_tab["hatcher_no_state_since"] = now()
-                        no_state_since = rt_tab["hatcher_no_state_since"]
-                    no_state_for = max(0, now() - int(no_state_since))
-                    try:
-                        no_state_hard_after = int(hcfg.get(
-                            "hatcher_alive_no_state_hard_seconds",
-                            cfg.get("hatcher_alive_no_state_hard_seconds", 90),
-                        ) or 90)
-                    except Exception:
-                        no_state_hard_after = 90
-                    try:
-                        no_state_cooldown = int(hcfg.get(
-                            "hatcher_alive_no_state_hard_cooldown_seconds",
-                            cfg.get("hatcher_alive_no_state_hard_cooldown_seconds", 300),
-                        ) or 300)
-                    except Exception:
-                        no_state_cooldown = 300
-                    no_state_hard_after = max(45, no_state_hard_after)
-                    no_state_cooldown = max(120, no_state_cooldown)
-
-                    last_no_state_hard = int(rt_tab.get("hatcher_alive_no_state_hard_last", 0) or 0)
-                    no_state_cooldown_left = (
-                        max(0, no_state_cooldown - (now() - last_no_state_hard))
-                        if last_no_state_hard > 0 else 0
-                    )
-
-                    challenge_active = (
-                        str(health.get("bad") or "") in {"ui_challenge", "challenge"}
-                        or background_solver_active
-                    )
-
-                    no_state_activity_lost_handled = False
-                    if (
-                        cfg.get("hatcher_surgical_stable_policy", False)
-                        and alive
-                        and not challenge_active
-                    ):
-                        lost_added, lost_note, lost_action = queue_hatcher_activity_lost_recovery(
-                            core, tab, rt_tab, cfg
-                        )
-                        if lost_action:
-                            status = "Queued" if (lost_added or core.has(pkg)) else "Closed"
-                            note = lost_note
-                            no_state_activity_lost_handled = True
-
-                    if no_state_activity_lost_handled:
-                        pass
-                    elif challenge_active:
-                        status = "Solving" if background_solver_active else "Captcha"
-                        note = (
-                            (stuck_solver[1] if stuck_solver is not None else solver_job_note(pkg))
-                            if background_solver_active
-                            else verification_action_display_note(rt_tab)
-                        )
-                    elif rt_tab.get("last_open") and in_post_open_grace(rt_tab, cfg):
-                        status = "Loading"
-                        note = f"waiting for {expected_state_name(tab)}"
-                    elif cfg.get("hatcher_surgical_stable_policy", False):
-                        status = "No state"
-                        note = "alive no-state; no auto rejoin (unless NOMO post-open 5m timeout)"
-                    elif (
-                        no_state_for >= no_state_hard_after
-                        and no_state_cooldown_left <= 0
-                        and cfg.get("rejoin_if_crash", True)
-                    ):
-                        added, _ = core.queue_soft_recovery(
-                            tab,
-                            "hatcher",
-                            f"hatcher alive no state {no_state_for}s",
-                            no_hard_fallback=True,
-                            skip_solver_probe=True,
-                        )
-                        if added:
-                            rt_tab["hatcher_alive_no_state_hard_last"] = now()
-                        note = "no-state soft rejoin queued" if added else "already queued"
-                        status = "Queued" if added else "No state"
-                    elif no_state_for >= no_state_hard_after and no_state_cooldown_left > 0:
-                        status = "No state"
-                        note = f"no-state cooldown {format_age(no_state_cooldown_left)}"
-                    elif hcfg.get("hatcher_rejoin_alive_stale", False) and cfg.get("rejoin_if_crash", True):
-                        added, _ = core.queue_soft_recovery(
-                            tab,
-                            "hatcher",
-                            "hatcher no state",
-                        )
-                        note = "no state queued" if added else "no state wait"
-                        status = "Queued" if added else "No state"
-                    else:
-                        status = "No state"
-                        left = max(1, no_state_hard_after - no_state_for)
-                        note = f"no state {format_age(no_state_for)}; rejoin in {format_age(left)}"
-                else:
-                    rt_tab["hatcher_no_state_since"] = 0
-                    rt_tab["hatcher_startup_observe_until"] = 0
-                    status = "Offline"
-
-            # Clear a previous incident as soon as the counter reports a clean
-            # state again, even if it healed without NOMO opening the package.
-            if state and state_is_clean(state):
-                clear_disconnect_ui_incident(rt_tab)
-                if health.get("clean_fresh"):
-                    rt_tab["hatcher_activity_lost_since"] = 0
-                    rt_tab["hatcher_activity_lost_note"] = ""
-                if health.get("clean_fresh"):
-                    rt_tab["bubble_shell_soft_wake_mode"] = False
-                    rt_tab["bubble_shell_soft_wake_count"] = 0
-                    rt_tab["bubble_shell_soft_wake_peer_note"] = ""
-
-            # V3.53: direct Lua-detected disconnect/kick popup
-            if (
-                state
-                and alive
-                and state_disconnect_ui(state)
-                and cfg.get("rejoin_if_crash", True)
-                and str(health.get("bad") or "") not in {"ui_challenge", "challenge"}
-            ):
-                added, dnote = core.queue_disconnect_ui_rejoin(tab, "hatcher", rt_tab)
-                status = "Queued" if (added or dnote == "already queued") else "Kicked"
-                note = f"{state_disconnect_note(state)} {dnote}".strip()
-
-            # V4.81.136: CURRENT package-scoped verification UI is the final
-            # status authority for this cycle. Old Lua disconnect/stale state may
-            # coexist underneath the native Security sheet but must not mask it.
-            if raw_alive and str(health.get("bad") or "") in {"ui_challenge", "challenge"}:
-                status = "Verification"
-                note = verification_action_display_note(
-                    rt_tab, fallback=str(health.get("note") or "Verification · UI detected")
-                )
-
-            if alive:
-                rt_tab["dead_since"] = 0
-
-            # Dead package handling
-            if (
-                tab.get("server_link")
-                and not str(tab.get("server_link")).startswith("YOUR_")
-                and not alive
-                and cfg.get("rejoin_if_crash", True)
-            ):
-                if cfg.get("smart_open_queue", True) or cfg.get("solver_enabled", False):
-                    dead_reason = "crash/dead"
-                    added, _ = core.queue_crash_recovery(
-                        tab,
-                        "hatcher",
-                        dead_reason,
-                    )
-                    note = "crash queued" if added else "already queued"
-                    status = "Queued" if added else "Offline"
-                else:
-                    ok, msg = open_target(tab, rt_tab, cfg, "hatcher", "crash/dead", rt=rt)
-                    note = "crash open" if ok else msg
-                    status = "Loading" if ok else "Offline"
-
-            # A Lua-reported CAPTCHA outranks stale/dead routing. Solve the
-            # current live challenge in-place; never relaunch Roblox just to retry
-            # the provider. Cancel only this package's pending open generation.
-            if health.get("bad") == "challenge" or (state and state_login_challenge_detail(state)):
-                if alive:
-                    removed = core.cancel(pkg)
-                    if removed:
-                        log_activity("Lua challenge cancelled pending package reopen", pkg, YELLOW)
-                    solver_status, solver_note = core.handle_detected_solver_challenge(
-                        tab, rt_tab, state_login_challenge_detail(state) or "Lua-confirmed login challenge"
-                    )
-                    status = solver_status
-                    note = solver_note
-                else:
-                    note = "challenge state present but package dead; crash recovery owns reopen"
-
-            # V4.12: visible package-scoped verification UI outranks every
-            # stale/dead/routing decision above. Remove only this package's queued
-            # opens and solve/hold it without restarting the other clones.
-            captcha_action = core.apply_visible_captcha_ui_action(
-                tab, "hatcher", rt_tab, health
-            )
-            if captcha_action is not None:
-                status, note, _ = captcha_action
-
-            # V3.84: no pool-wide provider scan here. The old-state hard queue
-            # gets its normal turn; its queued generation performs one solver check before opening.
-
-            due_refresh, refresh_left = periodic_hard_refresh_due(rt_tab, cfg)
-            if cfg.get("hatcher_surgical_stable_policy", False):
-                due_refresh = False
-            if due_refresh and captcha_action is None and not manual_login_blocked(rt_tab, cfg, pkg) and core.idle_for(pkg):
-                added, _ = core.queue_hard_retry(tab, "hatcher", "periodic hard refresh")
-                if added:
-                    mark_periodic_hard_refresh(rt_tab)
-                    status = "Queued"
-                    note = "periodic hard queued"
-
-            # V4.81.109 DISPLAY ONLY. The surgical policy intentionally leaves
-            # stale/no-visible ALIVE clones untouched, but the table must not
-            # mislabel that passive state as Online.
-            if (
-                cfg.get("hatcher_surgical_stable_policy", False)
-                and alive
-                and state
-                and not core.has(pkg)
-                and captcha_action is None
-                and not manual_login_blocked(rt_tab, cfg, pkg)
-                and str(health.get("bad") or "") not in {
-                    "ui_challenge", "challenge", "disconnect", "face_lock",
-                    "account_banned", "manual", "process_unknown",
-                }
-                and status not in {
-                    "Queued", "Loading", "Wrong server", "Kicked", "Captcha",
-                    "Solving", "Manual", "Face Lock", "Banned", "Offline",
-                    "Unknown", "No server",
-                }
-            ):
-                try:
-                    display_age = int(state.get("age", 999999) or 999999)
-                except Exception:
-                    display_age = 999999
-
-                if not hatcher_state_timestamp_valid(state):
-                    status = "Bad ts"
-                    note = "invalid/missing state timestamp; no auto rejoin"
-                elif not health.get("clean_fresh"):
-                    stale_after = max(30, int(cfg.get("state_stale_seconds", 180) or 180))
-                    if display_age > stale_after:
-                        status = "Stale"
-                        activity_status, _activity_note = package_activity_status(pkg, cfg)
-                        if activity_status == "NO_ACTIVITY":
-                            lost_since = int(
-                                rt_tab.get("hatcher_activity_lost_since", 0) or 0
-                            )
-                            lost_age = max(0, now() - lost_since) if lost_since else 0
-                            status = "Closed"
-                            note = (
-                                f"PID alive / no ActivityRecord {format_age(lost_age)}; "
-                                "recovery confirmation active"
-                            )
-                        elif health.get("visible_window") is False:
-                            note = (
-                                f"telemetry {format_age(display_age)} old + "
-                                "window not visible but ActivityRecord exists; no auto rejoin"
-                            )
-                        else:
-                            note = f"telemetry {format_age(display_age)} old; no auto rejoin"
+                age = state_age_seconds(state)
+                ready_pet = pets >= int((prof or {}).get("ready_pet_count", 200))
 
             status, note = core.queue_display(pkg, status, note)
             if manual_login_blocked(rt_tab, cfg, pkg) and not core.has(pkg):
@@ -29273,13 +28480,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
         hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
         if core.waiting_package and core.has_work():
             print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
-        _old_on, _old_sec, _old_max, _old_cd = hatcher_alive_old_state_hard_settings(hcfg, cfg)
-        print(col(
-            "  Hatcher stable policy: stale/minimized alone does NOT rejoin; "
-            "PID-alive + NO ActivityRecord 60s OR NOMO post-open 5m timeout gets "
-            "new-PS + Clear Cache recovery.",
-            GREEN,
-        ))
+        print(col("  Only confirmed closed apps reopen. Stale data alone never restarts a clone.", GREEN))
 
         try:
             exotic_key_manager_tick(cfg)
@@ -33980,7 +33181,7 @@ def executor_storage_doctor_menu(cfg, pause_at_end=True):
         state, err = read_state(tab)
         fix_hint = ""
         if state:
-            age = int(state.get("age", 999999) or 999999)
+            age = state_age_seconds(state)
             age_text = format_age(age) if age < 999999 else "unknown"
             if age <= 20:
                 verdict = "FRESH"
@@ -34092,7 +33293,7 @@ def explain_market_route_for_tab(tab, cfg, rt):
         }
 
     pets = int(state.get("pet_count", 0) or 0)
-    age = int(state.get("age", 999999) or 999999)
+    age = state_age_seconds(state)
     stale_after = int(cfg.get("state_stale_seconds", 180) or 180)
 
     if age > stale_after:
@@ -34213,7 +33414,7 @@ def quick_list_menu(cfg, pause_at_end=False):
         if state:
             pets = int(state.get("pet_count", 0) or 0)
             eggs = int(state.get("egg_total", 0) or 0)
-            age = int(state.get("age", 999999) or 999999)
+            age = state_age_seconds(state)
             age_text = format_age(age)
             if age <= 20:
                 state_text = "fresh"
@@ -37044,7 +36245,7 @@ def market_runtime_status_note_for_username(
         return ""
 
     stage = str(status.get("stage") or "").strip().upper()
-    age = int(status.get("age", 999999) or 999999)
+    age = state_age_seconds(status)
     err = cut(str(status.get("error") or status.get("market_remote_error") or ""), 70)
     status_job = str(status.get("job_id") or status.get("jobId") or "").strip()
 
@@ -37180,7 +36381,7 @@ def exotic_status_note_for_username(
         return ""
 
     stage = str(status.get("stage") or "").strip().upper()
-    age = int(status.get("age", 999999) or 999999)
+    age = state_age_seconds(status)
     err = cut(str(status.get("error") or ""), 70)
     status_job = str(status.get("job_id") or status.get("jobId") or "").strip()
 
@@ -41138,7 +40339,7 @@ def private_server_cookie_preflight(pkg, cfg, cache):
         state, state_err = read_state(tab)
         if state:
             state_user = str(state.get("username") or "").strip()
-            state_age = int(state.get("age", 999999) or 999999)
+            state_age = state_age_seconds(state)
         elif state_err and source == "cache":
             return None, "", "", "STATE UNKNOWN", f"Cached cookie refused because state is {state_err}"
 
@@ -49864,25 +49065,14 @@ def _rejoin_only_open(tab, cfg, reason, hard=True):
     manual_force = any(token in low_reason for token in (
         "manual force", "force restart", "manual restart",
     ))
-    # Same App Cloner protection as Hatcher mode: automatic recovery of an
-    # already-running clone sends the saved link without killing its process.
-    use_soft = alive_now and not manual_force
+    if not manual_force and (alive_now or is_on_hold(pkg)):
+        return False, "automatic open cancelled"
     try:
         return core_rejoin_package(
-            pkg, link, cfg,
-            soft=use_soft,
-            rt_tab=None,
-            reason=reason,
-            mode="rejoin-only-soft" if use_soft else "rejoin-only-hard",
-            target="rejoin-only",
-            require_stop=not use_soft,
-            skip_force_stop=use_soft,
+            pkg, link, cfg if manual_force else dict(cfg, clear_cache_enabled=False),
+            reason=reason, mode="manual" if manual_force else "closed",
+            target="rejoin-only", require_stop=manual_force, skip_force_stop=not manual_force,
         )
-    except TypeError:
-        try:
-            return open_roblox(pkg, link, cfg, soft=use_soft, reason=reason)
-        except TypeError:
-            return open_roblox(pkg, link, cfg)
     except Exception as exc:
         return False, str(exc)
 
@@ -50010,24 +49200,27 @@ def start_rejoin_only(cfg):
             can_reopen = current_time - last_open >= reopen_cooldown
             status = "healthy" if alive else "dead confirm"
 
-            if hold_reason and alive:
+            _observe_recovery_stability(
+                item, process_status == "ALIVE" and (state_fresh or not use_state),
+                state.get("ts", 0) if use_state and state else current_time,
+            )
+            if hold_reason:
                 status = hold_reason
             elif process_unknown and not alive:
                 status = "unknown: process check"
             elif not alive:
                 dead_for = current_time - int(item.get("dead_since", current_time) or current_time)
                 immediate = first_cycle and bool(cfg.get("rejoin_only_open_closed_on_start", True))
-                if (immediate or dead_for >= dead_confirm) and can_reopen:
+                if _automatic_open_blocked(item):
+                    status = "paused: manual review"
+                elif (immediate or dead_for >= dead_confirm) and can_reopen:
                     actions.append((tab, item, "package closed", True))
                     status = "queued: closed"
                 else:
                     status = f"dead {dead_for}s"
             else:
                 if use_state and state is not None and state_age <= max_state_age:
-                    if state_age > stale_seconds and not in_grace and can_reopen:
-                        actions.append((tab, item, f"state stale {state_age}s", True))
-                        status = "queued: stale"
-                    elif state_age > stale_seconds:
+                    if state_age > stale_seconds:
                         status = f"stale {state_age}s"
                 elif in_grace:
                     status = "loading"
@@ -50075,25 +49268,15 @@ def start_rejoin_only(cfg):
         if actions:
             tab, item, reason, hard = actions[0]
             pkg = str(tab.get("package") or "")
+            wait_for_stagger = stagger - max(0, current_time - last_open_any)
+            if wait_for_stagger > 0 and not _rejoin_only_sleep(wait_for_stagger):
+                return
             state_now = _rejoin_only_state(tab) if use_state else None
-            process_now, process_now_note = package_alive_status(pkg, cfg, fresh=True)
-            alive_now = process_now == "ALIVE"
-            if state_now and state_now.get("age", 999999) <= stale_seconds:
-                alive_now = True
-
-            if process_now == "UNKNOWN" and not alive_now:
-                should_open = False
-                item["status"] = "deferred: process check unavailable"
-                item["last_process_note"] = str(process_now_note or "")
-            else:
-                should_open = reason != "package closed" or not alive_now
-            if reason.startswith("state stale") and state_now and state_now.get("age", 0) <= stale_seconds:
-                should_open = False
-
-            if should_open:
-                wait_for_stagger = stagger - max(0, current_time - last_open_any)
-                if wait_for_stagger > 0 and not _rejoin_only_sleep(wait_for_stagger):
-                    return
+            process_now, _ = package_alive_status(pkg, cfg, fresh=True)
+            if (process_now == "DEAD" and not is_on_hold(pkg)
+                    and not (state_now and state_age_seconds(state_now) <= stale_seconds)):
+                item["automatic_open_attempts"] = int(item.get("automatic_open_attempts", 0)) + 1
+                _rejoin_only_save_runtime(runtime)
                 print(col(f"[{pkg}] {reason} -> opening saved link", YELLOW))
                 ok, note = _rejoin_only_open(tab, cfg, reason, hard=hard)
                 item["last_open"] = now()
@@ -50245,7 +49428,7 @@ def rejoin_only_settings_menu(cfg):
         print(f"4. Delay between opens: {cfg.get('rejoin_only_delay_between_open_seconds')}s")
         print(f"5. State heartbeat: {'ON' if cfg.get('rejoin_only_use_state_heartbeat') else 'OFF'}")
         print(f"6. State stale threshold: {cfg.get('rejoin_only_stale_seconds')}s")
-        print("9. Clear CAPTCHA / face-lock holds")
+        print("9. Clear Rejoin Only holds and retry counters")
         print("0. Back")
         ch = input("\nChoose: ").strip()
         if ch == "0":
@@ -50276,6 +49459,7 @@ def rejoin_only_settings_menu(cfg):
                 if isinstance(item, dict):
                     item["hold_reason"] = ""
                     item["hold_detail"] = ""
+                    item.pop("automatic_open_attempts", None)
             _rejoin_only_save_runtime(runtime)
             print(col("All Rejoin Only holds cleared.", GREEN))
             pause()
