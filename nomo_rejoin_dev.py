@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# V4.81.166 — Removed local verification gestures and their retry/reopen logic.
+# Advanced 9 now only reports detections. Third-party CAPTCHA settings are unchanged.
+#
 # V4.81.165 — Preserve zero-age reports. Hatcher only opens confirmed closed apps.
 #
 # V4.81.164 — Watchdogs use process, activity and game state without
@@ -2376,22 +2379,11 @@ import traceback
 from pathlib import Path
 from datetime import datetime
 
-# Registry/state lock for package-local verification worker bookkeeping.
-_VERIFICATION_HOLD_LOCK = threading.Lock()
-_VERIFICATION_HOLD_THREADS = {}
-
-# V4.81.152: Android foreground/input is device-global. This mutex is intentionally
-# separate from the registry lock: workers for multiple packages may be detected and
-# queued concurrently, but only ONE package may focus/recheck/hold at a time.
-_VERIFICATION_FOCUS_LOCK = threading.Lock()
-_VERIFICATION_FOCUS_OWNER = ""
-_VERIFICATION_FOCUS_INCIDENT = ""
-
 # Single source of truth for the build number. Bump this on every update — it is
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.165"
+__version__ = "V4.81.166"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3131,26 +3123,6 @@ DEFAULT_CONFIG = {
     "captcha_ui_override_enabled": True,
     "captcha_ui_retry_seconds": 600,
     "captcha_ui_require_package_scope": True,
-
-    # V4.81.138: automatic Press-and-hold only. Start Puzzle is intentionally
-    # never clicked/tapped by this feature. The delay gives the Security WebView
-    # a moment to settle after detection; the 18s hold is a conservative middle
-    # value in the requested 15-20s range.
-    "verification_press_hold_enabled": True,
-    "verification_press_hold_delay_seconds": 3,
-    "verification_press_hold_duration_ms": 18000,
-    "verification_press_hold_focus_tap_wait_seconds": 1.0,
-    "verification_press_hold_slot_wait_seconds": 120,
-    # V4.81.146: stale Press-and-hold session recovery. This does not apply to
-    # Start Puzzle/provider-backed verification.
-    "verification_press_hold_stale_recovery_enabled": True,
-    "verification_press_hold_stale_seconds": 300,
-    "verification_press_hold_error_recovery_enabled": True,
-    # V4.81.147: exact 404/529 may render after the Security action has already
-    # closed its visible CAPTCHA incident. Keep a bounded package-local lineage
-    # from the actual hold stage so the stale wrapper can still be repaired.
-    "verification_press_hold_error_lineage_seconds": 86400,
-    "verification_press_hold_requeue_seconds": 30,
 
     # V4.29: screenshot CAPTCHA fallback for Redfinger builds whose Roblox
     # verification WebView is invisible to uiautomator. It uses the clone's
@@ -4752,41 +4724,11 @@ def apply_update_migrations(cfg):
         set_cfg("captcha_ui_retry_seconds", 600)
     if "captcha_ui_require_package_scope" not in cfg:
         set_cfg("captcha_ui_require_package_scope", True)
-    # V4.81.138: repair missing/invalid verification hold defaults without
-    # overwriting a user's explicit enable/disable choice.
-    if "verification_press_hold_enabled" not in cfg:
-        set_cfg("verification_press_hold_enabled", True)
-    if _int_cfg(cfg.get("verification_press_hold_delay_seconds"), 3) < 1:
-        set_cfg("verification_press_hold_delay_seconds", 3)
-    if _int_cfg(cfg.get("verification_press_hold_duration_ms"), 18000) < 15000:
-        set_cfg("verification_press_hold_duration_ms", 18000)
-    elif _int_cfg(cfg.get("verification_press_hold_duration_ms"), 18000) > 20000:
-        set_cfg("verification_press_hold_duration_ms", 20000)
-    try:
-        _focus_wait = float(cfg.get("verification_press_hold_focus_tap_wait_seconds", 1.0) or 1.0)
-    except Exception:
-        _focus_wait = 1.0
-    if _focus_wait < 0.5:
-        set_cfg("verification_press_hold_focus_tap_wait_seconds", 0.5)
-    elif _focus_wait > 3.0:
-        set_cfg("verification_press_hold_focus_tap_wait_seconds", 3.0)
-    # V4.81.152: keep the one-by-one device focus queue bounded but long enough
-    # for several simultaneous 18-second holds to finish sequentially.
-    _slot_wait = _int_cfg(cfg.get("verification_press_hold_slot_wait_seconds"), 120)
-    if _slot_wait < 30:
-        set_cfg("verification_press_hold_slot_wait_seconds", 120)
-    elif _slot_wait > 300:
-        set_cfg("verification_press_hold_slot_wait_seconds", 300)
-    # V4.81.146: preserve explicit enable/disable choices while repairing invalid
-    # stale-session thresholds.
-    if "verification_press_hold_stale_recovery_enabled" not in cfg:
-        set_cfg("verification_press_hold_stale_recovery_enabled", True)
-    if _int_cfg(cfg.get("verification_press_hold_stale_seconds"), 300) < 60:
-        set_cfg("verification_press_hold_stale_seconds", 300)
-    if "verification_press_hold_error_recovery_enabled" not in cfg:
-        set_cfg("verification_press_hold_error_recovery_enabled", True)
-    if _int_cfg(cfg.get("verification_press_hold_requeue_seconds"), 30) < 10:
-        set_cfg("verification_press_hold_requeue_seconds", 30)
+    # Legacy local gesture settings no longer have an effect.
+    for key in list(cfg):
+        if key.startswith("verification_press_hold_"):
+            del cfg[key]
+            changed = True
     # V4.29: visual CAPTCHA detection is cheap enough when limited to Loading.
     # Force the low-overhead defaults for existing configs and prefer the raw
     # screenshot because uiautomator cannot see Roblox WebViews on this device.
@@ -15457,113 +15399,6 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
         and not state_is_old_after_open(state, rt_tab)
     )
 
-    # V4.81.147: a Press-and-hold that already reached the real hold stage may
-    # transition into exact Security 404 / Join Error 529. Older challenge or
-    # moderation classifiers run below and can otherwise swallow that state first.
-    # Correlate against the persisted package-local hold action, not only the
-    # current captcha_ui_incident_id, so this survives a NOMO restart/UI handoff.
-    if (
-        raw_alive
-        and cfg.get("verification_press_hold_error_recovery_enabled", True)
-        and not _authoritative_face_lock_runtime(rt_tab)
-    ):
-        _hold_lineage_incident = str(
-            rt_tab.get("verification_hold_action_incident_id")
-            or rt_tab.get("verification_hold_attempted_incident_id")
-            or ""
-        )
-        try:
-            _hold_lineage_at = max(
-                int(rt_tab.get("verification_hold_action_started_at", 0) or 0),
-                int(rt_tab.get("verification_hold_completed_at", 0) or 0),
-                int(rt_tab.get("verification_hold_last_terminal_at", 0) or 0),
-            )
-        except Exception:
-            _hold_lineage_at = 0
-        # V4.81.148: lineage is resolved by evidence that this package genuinely
-        # returned to a clean/fresh game state AFTER the hold. Time alone must not
-        # discard lineage while a clone sits on the same stale Security/Join Error
-        # for hours. Keep a 24h minimum hard cap only as abandoned-runtime hygiene.
-        try:
-            _hold_lineage_window = max(86400, int(
-                cfg.get("verification_press_hold_error_lineage_seconds", 86400) or 86400
-            ))
-        except Exception:
-            _hold_lineage_window = 86400
-        try:
-            _state_ts = int((state or {}).get("ts", 0) or 0)
-        except Exception:
-            _state_ts = 0
-        _fresh_after_hold = bool(
-            _hold_lineage_at > 0
-            and state_timestamp_valid(state)
-            and _state_ts > _hold_lineage_at
-            and state_is_clean_fresh(state, cfg)
-        )
-        if _fresh_after_hold:
-            rt_tab["verification_hold_lineage_resolved_incident_id"] = _hold_lineage_incident
-            rt_tab["verification_hold_lineage_resolved_at"] = now()
-            rt_tab["verification_hold_lineage_resolved_reason"] = "fresh clean state after hold"
-
-        _hold_lineage_recent = bool(
-            _hold_lineage_incident
-            and _hold_lineage_at > 0
-            and not _fresh_after_hold
-            and now() - _hold_lineage_at <= _hold_lineage_window
-        )
-        if _hold_lineage_recent:
-            # Prefer exact package/Option-16 text. Some App Cloner WebViews expose
-            # the modal visually but not its 529 text, so under unresolved post-hold
-            # lineage only, the already-strict dark Join Error visual detector is
-            # sufficient stale-session evidence. It still does NOT create Face Lock.
-            _post_hold_error = android_stale_verification_error_detail(
-                pkg, cfg, force=True
-            )
-            if not _post_hold_error:
-                _visual_join = visual_join_error_detail(
-                    pkg, cfg, force=True, bypass_confirm=True
-                )
-                if _visual_join:
-                    _post_hold_error = dict(_visual_join)
-                    _post_hold_error["kind"] = "join_error_visual"
-                    _post_hold_error["code"] = ""
-                    _post_hold_error["reason"] = "stale_verification_visual_join_error"
-                    _post_hold_error["evidence_source"] = "visual_join_error_after_press_hold"
-
-            if _post_hold_error and str(_post_hold_error.get("kind") or "") in {"404", "529", "join_error_visual"}:
-                _error_kind = str(_post_hold_error.get("kind") or "")
-                if _error_kind == "404":
-                    _stale_reason = "Press-and-hold transitioned to 404 Page Not Found"
-                elif _error_kind == "529":
-                    _stale_reason = "Press-and-hold transitioned to Join Error 529"
-                else:
-                    _stale_reason = "Press-and-hold transitioned to visual Join Error"
-                rt_tab["press_hold_stale_detected_at"] = now()
-                rt_tab["press_hold_stale_reason"] = _stale_reason
-                rt_tab["press_hold_stale_incident_id"] = _hold_lineage_incident
-                rt_tab["press_hold_stale_error_kind"] = _error_kind
-                rt_tab["press_hold_stale_lineage_at"] = _hold_lineage_at
-                rt_tab["note"] = _stale_reason + "; cache+reopen required"
-                log_sig = "|".join([_hold_lineage_incident, _error_kind, str(_hold_lineage_at)])
-                if str(rt_tab.get("press_hold_stale_preempt_log_sig") or "") != log_sig:
-                    rt_tab["press_hold_stale_preempt_log_sig"] = log_sig
-                    log_activity(
-                        f"post-hold {_error_kind} matched unresolved Press-and-hold lineage -> stale verification recovery",
-                        pkg,
-                        CYAN,
-                    )
-                return {
-                    "pkg": pkg, "user": tab.get("user_name", pkg), "alive": bool(raw_alive),
-                    "state": state, "state_err": err, "fresh": False, "clean_fresh": False,
-                    "pets": int(state.get("pet_count", 0) or 0) if state else "-",
-                    "eggs": int(state.get("egg_total", 0) or 0) if state else "-",
-                    "age": state_age_seconds(state) if state else "-",
-                    "status": "Stale Verify", "note": rt_tab["note"],
-                    "bad": "stale_press_hold", "visible_window": True,
-                    "stale_verification_reason": _stale_reason,
-                    "stale_verification_detail": _post_hold_error,
-                }
-
     # V4.81.151: always consume a completed package-local moderation job for an
     # ALIVE clone, even when stale Lua telemetry still claims a clean/online state.
     # Previously a visual Account Locked candidate could start the API worker while
@@ -15778,35 +15613,6 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
         action_loc = verification_action_location(
             pkg, cfg, challenge_detail=captcha_ui, force=False
         )
-        # V4.81.141: the shared UI/screenshot cache can still describe the frame
-        # just before the Security action rendered. A current challenge is rare,
-        # so one forced fresh retry is cheap and prevents a visible Press-and-hold
-        # from remaining a generic Verification with no coordinates.
-        if not action_loc:
-            action_loc = verification_action_location(
-                pkg, cfg, challenge_detail=captcha_ui, force=True
-            )
-        if not action_loc:
-            _rect = _loading_visual_rect_for_package(pkg, cfg)
-            _miss_sig = "|".join([
-                "no_action",
-                str((captcha_ui or {}).get("evidence_source") or ""),
-                ",".join(str(v) for v in (_rect or [])),
-                str(detail or ""),
-            ])
-            rt_tab["verification_hold_diag_reason"] = "visible challenge; action coordinate missing after forced refresh"
-            rt_tab["verification_hold_diag_at"] = now()
-            rt_tab["verification_hold_diag_cell_rect"] = list(_rect or [])
-            rt_tab["verification_hold_diag_challenge_source"] = str((captcha_ui or {}).get("evidence_source") or "")
-            if str(rt_tab.get("verification_hold_diag_last_log_sig") or "") != _miss_sig:
-                rt_tab["verification_hold_diag_last_log_sig"] = _miss_sig
-                log_activity(
-                    "VERIFY DEBUG: visible challenge but no action coordinate after fresh retry; "
-                    + f"source={str((captcha_ui or {}).get('evidence_source') or 'unknown')} "
-                    + f"rect={list(_rect or [])}",
-                    pkg,
-                    YELLOW,
-                )
         if action_loc:
             store_verification_action_location(rt_tab, action_loc)
             captcha_ui = dict(captcha_ui)
@@ -15825,10 +15631,6 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
                     pkg,
                     CYAN,
                 )
-
-            # V4.81.138: once the visible incident has been assigned an ID below,
-            # the Press-and-hold action is performed once in a background worker.
-            # Start Puzzle is intentionally left untouched.
 
         # V4.81.128: one incident id per continuously visible challenge. A
         # watchdog observation gap is NOT evidence that the challenge disappeared;
@@ -15856,112 +15658,6 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
         rt_tab["captcha_ui_detail"] = detail
         rt_tab["captcha_ui_last_seen_at"] = _captcha_now
 
-        # V4.81.146: Press-and-hold Security sessions can expire server-side.
-        # Do not keep attempting an old Press-and-hold after five minutes, and if
-        # a real hold attempt for this SAME incident turns into exact 529, route
-        # it to package-local stale-session recovery instead of BlockSolve/Face Lock.
-        try:
-            _incident_age = max(0, _captcha_now - int(rt_tab.get("captcha_ui_incident_started_at", 0) or _captcha_now))
-        except Exception:
-            _incident_age = 0
-        _action_kind = str((action_loc or {}).get("kind") or "") if isinstance(action_loc, dict) else ""
-        _stale_after = max(60, int(cfg.get("verification_press_hold_stale_seconds", 300) or 300))
-        _stale_enabled = bool(cfg.get("verification_press_hold_stale_recovery_enabled", True))
-        _error_recovery_enabled = bool(cfg.get("verification_press_hold_error_recovery_enabled", True))
-        _hold_action_same_incident = bool(
-            str(rt_tab.get("verification_hold_action_incident_id") or "") == _incident_id
-            or str(rt_tab.get("verification_hold_attempted_incident_id") or "") == _incident_id
-        )
-        _captcha_code = str((captcha_ui or {}).get("code") or "")
-        _post_hold_529 = bool(_error_recovery_enabled and _hold_action_same_incident and _captcha_code == "529")
-        _hold_busy = bool(
-            str(rt_tab.get("verification_hold_pending_incident_id") or "") == _incident_id
-            or str(rt_tab.get("verification_hold_state") or "").strip().lower() in {"queued", "running", "holding"}
-        )
-
-        # V4.81.158: the Security sheet can keep the SAME Press-and-hold button
-        # visible after a completed attempt and add a red `Please try again`
-        # caption. The old one-attempt-per-incident guard then intentionally
-        # refuses another hold, which previously left the row stuck until the
-        # generic 5m stale timer. Detect that terminal failure explicitly and
-        # route it to the existing cache+EXISTING-link stale-session recovery.
-        _post_hold_retry_failure = None
-        if (
-            _error_recovery_enabled
-            and _hold_action_same_incident
-            and _action_kind == "press_and_hold"
-            and not _hold_busy
-        ):
-            _post_hold_retry_failure = verification_press_hold_try_again_detail(
-                pkg, cfg, action_loc=action_loc, force=True
-            )
-            if _post_hold_retry_failure:
-                _stale_reason = "Press-and-hold returned Please try again"
-                rt_tab["verification_hold_retry_failed_at"] = _captcha_now
-                rt_tab["verification_hold_retry_failed_incident_id"] = _incident_id
-                rt_tab["verification_hold_retry_failed_source"] = str(
-                    _post_hold_retry_failure.get("evidence_source") or ""
-                )
-                rt_tab["verification_hold_state"] = "failed_retry"
-                rt_tab["press_hold_stale_detected_at"] = _captcha_now
-                rt_tab["press_hold_stale_reason"] = _stale_reason
-                rt_tab["press_hold_stale_incident_id"] = _incident_id
-                rt_tab["note"] = _stale_reason + "; cache+reopen required"
-                _retry_sig = "|".join([
-                    _incident_id,
-                    str(_post_hold_retry_failure.get("evidence_source") or ""),
-                ])
-                if str(rt_tab.get("verification_hold_retry_failed_log_sig") or "") != _retry_sig:
-                    rt_tab["verification_hold_retry_failed_log_sig"] = _retry_sig
-                    log_activity(
-                        "post-hold Please try again detected -> stale verification recovery",
-                        pkg,
-                        CYAN,
-                    )
-                return {
-                    "pkg": pkg, "user": tab.get("user_name", pkg), "alive": bool(raw_alive),
-                    "state": state, "state_err": err, "fresh": False, "clean_fresh": False,
-                    "pets": int(state.get("pet_count", 0) or 0) if state else "-",
-                    "eggs": int(state.get("egg_total", 0) or 0) if state else "-",
-                    "age": state_age_seconds(state) if state else "-",
-                    "status": "Verify Failed", "note": rt_tab["note"],
-                    "bad": "stale_press_hold", "visible_window": True,
-                    "stale_verification_reason": _stale_reason,
-                    "stale_verification_detail": _post_hold_retry_failure,
-                }
-
-        _stale_press_age = bool(
-            _stale_enabled
-            and _action_kind == "press_and_hold"
-            and _incident_age >= _stale_after
-            and not _hold_busy
-        )
-
-        if _stale_press_age or _post_hold_529:
-            _stale_reason = (
-                f"Press-and-hold stale {format_age(_incident_age)}"
-                if _stale_press_age
-                else "Press-and-hold transitioned to Join Error 529"
-            )
-            rt_tab["press_hold_stale_detected_at"] = _captcha_now
-            rt_tab["press_hold_stale_reason"] = _stale_reason
-            rt_tab["press_hold_stale_incident_id"] = _incident_id
-            rt_tab["note"] = _stale_reason + "; cache+reopen required"
-            return {
-                "pkg": pkg, "user": tab.get("user_name", pkg), "alive": bool(raw_alive),
-                "state": state, "state_err": err, "fresh": False, "clean_fresh": False,
-                "pets": int(state.get("pet_count", 0) or 0) if state else "-",
-                "eggs": int(state.get("egg_total", 0) or 0) if state else "-",
-                "age": state_age_seconds(state) if state else "-",
-                "status": "Stale Verify", "note": rt_tab["note"],
-                "bad": "stale_press_hold", "visible_window": True,
-                "stale_verification_reason": _stale_reason,
-                "stale_verification_detail": captcha_ui,
-            }
-
-        if action_loc:
-            maybe_start_verification_press_hold(pkg, cfg, rt_tab, action_loc)
-
         return {
             "pkg": pkg, "user": tab.get("user_name", pkg), "alive": bool(raw_alive),
             "state": state, "state_err": err, "fresh": False, "clean_fresh": False,
@@ -15981,41 +15677,6 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
             "ui_challenge_detail": captcha_ui,
         }
     elif rt_tab.get("captcha_ui_visible"):
-        # V4.81.146: a completed Press-and-hold can replace Security with an
-        # exact package-scoped 404 page. That is not a clean disappearance; keep
-        # the old incident long enough for the rejoin engine to repair the stale
-        # session once.
-        _old_incident = str(rt_tab.get("captcha_ui_incident_id", "") or "")
-        _hold_action_same_incident = bool(
-            _old_incident
-            and (
-                str(rt_tab.get("verification_hold_action_incident_id") or "") == _old_incident
-                or str(rt_tab.get("verification_hold_attempted_incident_id") or "") == _old_incident
-            )
-        )
-        _stale_error = (
-            android_stale_verification_error_detail(pkg, cfg, force=True)
-            if _hold_action_same_incident and cfg.get("verification_press_hold_error_recovery_enabled", True)
-            else None
-        )
-        if _stale_error and str(_stale_error.get("kind") or "") == "404":
-            _stale_reason = "Press-and-hold transitioned to 404 Page Not Found"
-            rt_tab["press_hold_stale_detected_at"] = now()
-            rt_tab["press_hold_stale_reason"] = _stale_reason
-            rt_tab["press_hold_stale_incident_id"] = _old_incident
-            rt_tab["note"] = _stale_reason + "; cache+reopen required"
-            return {
-                "pkg": pkg, "user": tab.get("user_name", pkg), "alive": bool(raw_alive),
-                "state": state, "state_err": err, "fresh": False, "clean_fresh": False,
-                "pets": int(state.get("pet_count", 0) or 0) if state else "-",
-                "eggs": int(state.get("egg_total", 0) or 0) if state else "-",
-                "age": state_age_seconds(state) if state else "-",
-                "status": "Stale Verify", "note": rt_tab["note"],
-                "bad": "stale_press_hold", "visible_window": True,
-                "stale_verification_reason": _stale_reason,
-                "stale_verification_detail": _stale_error,
-            }
-
         # The challenge genuinely disappeared. Close this incident; the next
         # visible challenge gets a new id and may submit independently.
         rt_tab["captcha_ui_visible"] = False
@@ -16025,8 +15686,6 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
         )
         rt_tab["captcha_ui_incident_id"] = ""
         rt_tab["captcha_ui_incident_started_at"] = 0
-        rt_tab["verification_hold_attempted_incident_id"] = ""
-        rt_tab["verification_hold_started_at"] = 0
         clear_verification_action_location(rt_tab)
 
     age = state_age_seconds(state) if state else "-"
@@ -16461,7 +16120,7 @@ def queue_visible_captcha_terminal_reopen(core, tab, target, rt_tab, result_labe
 
 
 def apply_visible_captcha_ui_action(open_queue, tab, target, rt_tab, cfg, rt, health, core=None):
-    """Solve one package-scoped visible challenge in-place without reopening Roblox.
+    """Pause on Press and Hold and retain existing provider handling for other prompts.
 
     V4.81.16: verification UI outranks stale/dead routing. Any pending reopen for
     this package is cancelled before the provider is contacted. Maintenance/busy
@@ -16476,39 +16135,18 @@ def apply_visible_captcha_ui_action(open_queue, tab, target, rt_tab, cfg, rt, he
     rt_tab["captcha_ui_visible"] = True
     rt_tab["captcha_ui_last_seen_at"] = now()
 
-    # V4.81.141: Press-and-hold is a distinct current Security action. Health
-    # collection already owns coordinate detection and (when enabled by the user)
-    # starts the existing local hold worker. Do not also send this same incident
-    # through BlockSolve and, especially, do not turn solver-disabled into a sticky
-    # captcha/login Manual hold.
-    current_action_kind = str(rt_tab.get("verification_button_kind", "") or "")
-    if current_action_kind == "press_and_hold":
-        manual_reason = str(rt_tab.get("manual_login_reason", "") or "").strip().lower()
-        if manual_reason in {"captcha/login challenge", "api challenge"}:
-            clear_manual_login_block(rt_tab)
-            try:
-                clear_hold(pkg)
-            except Exception:
-                pass
-
-        queued = core.latest(pkg)
-        if queued and not (
-            queued.get("solver_success_requires_reopen")
-            or queued.get("solver_visible_captcha_required_reopen")
-        ):
-            removed = core.cancel(pkg)
-            if removed:
-                log_activity(
-                    "Press-and-hold cancelled obsolete package recovery; current Security UI kept in-place",
-                    pkg,
-                    YELLOW,
-                )
-
-        note = verification_action_display_note(rt_tab)
-        holding = bool(pkg in _VERIFICATION_HOLD_THREADS)
-        rt_tab["note"] = note
+    # A local Press and Hold prompt always needs the user's attention.
+    detail = health.get("ui_challenge_detail") or {}
+    if not isinstance(detail, dict):
+        detail = {"text": str(detail)}
+    action = detail.get("action_location") or {}
+    kinds = (rt_tab.get("verification_button_kind"), action.get("kind"), detail.get("visual_kind"))
+    prompt = f"{detail.get('text', '')} {detail.get('hits', '')}".lower().replace("-", " ")
+    if "press_and_hold" in kinds or "press and hold" in prompt or "hold the button" in prompt:
+        core.cancel(pkg)
+        rt_tab["note"] = "Press and Hold: manual verification required"
         core.save()
-        return ("Holding" if holding else "Verification"), note, True
+        return "Manual", rt_tab["note"], True
 
     # V4.81.119: every visible provider-backed CAPTCHA incident MUST reopen after a terminal
     # provider result because the external solve does not refresh this Roblox UI.
@@ -16905,85 +16543,6 @@ def apply_rejoin_action(open_queue, tab, target, rt_tab, cfg, rt, health, hcfg=N
         rt_tab["note"] = str(health.get("note") or "process check unavailable; recovery deferred")
         core.save()
         return "Unknown", rt_tab["note"], True
-
-    # V4.81.146: stale Press-and-hold session recovery is distinct from solver
-    # work. It is package-local, reuses the existing target link, forces cache
-    # clear, and never refreshes/generates a private server for this reason alone.
-    if bad == "stale_press_hold":
-        incident_id = str(
-            rt_tab.get("press_hold_stale_incident_id")
-            or rt_tab.get("captcha_ui_incident_id")
-            or ""
-        )
-        consumed_id = str(rt_tab.get("press_hold_stale_recovery_consumed_incident_id") or "")
-        if incident_id and consumed_id == incident_id:
-            rt_tab["note"] = "stale verification already recovered once; waiting for UI/session change"
-            core.save()
-            return "Waiting", rt_tab["note"], True
-
-        queued = core.latest(pkg)
-        if queued and queued.get("press_hold_stale_recovery"):
-            rt_tab["note"] = "stale verification cache+reopen queued"
-            core.save()
-            return "Queued", rt_tab["note"], True
-
-        requeue_seconds = max(10, int(cfg.get("verification_press_hold_requeue_seconds", 30) or 30))
-        last_queue = int(rt_tab.get("press_hold_stale_recovery_queued_at", 0) or 0)
-        if (
-            incident_id
-            and str(rt_tab.get("press_hold_stale_recovery_incident_id") or "") == incident_id
-            and last_queue > 0
-            and now() - last_queue < requeue_seconds
-        ):
-            left = max(1, requeue_seconds - (now() - last_queue))
-            rt_tab["note"] = "stale verification recovery retry in " + format_age(left)
-            core.save()
-            return "Waiting", rt_tab["note"], True
-
-        removed = core.cancel(pkg)
-        if removed:
-            log_activity(
-                f"stale Press-and-hold cancelled {removed} obsolete package recovery item(s)",
-                pkg,
-                YELLOW,
-            )
-        reason = str(health.get("stale_verification_reason") or "stale Press-and-hold session")
-        metadata = {
-            "press_hold_stale_recovery": True,
-            "press_hold_stale_incident_id": incident_id,
-            "auth_result_recovery": True,
-            "solver_preflight_done": True,
-            "skip_solver_once": True,
-            "skip_solver_probe": True,
-            "bypass_recheck": True,
-            "combined_stuck_recovery": True,
-            "combined_stuck_refresh_private_link": False,
-            "combined_stuck_clear_cache": True,
-        }
-        added, qnote = core.queue_exact_pid_recovery(
-            tab,
-            target,
-            "stale Press-and-hold session: " + reason,
-            skip_if_alive=False,
-            front=True,
-            bypass_manual=True,
-            metadata=metadata,
-        )
-        rt_tab["press_hold_stale_recovery_incident_id"] = incident_id
-        rt_tab["press_hold_stale_recovery_queued_at"] = now()
-        rt_tab["note"] = (
-            "stale verification -> Clear Cache + reopen EXISTING link queued"
-            if added
-            else (qnote or "stale verification recovery already queued")
-        )
-        if added:
-            log_activity(
-                "stale Press-and-hold -> exact target PID + Clear Cache + reopen EXISTING link; NO PS refresh",
-                pkg,
-                CYAN,
-            )
-        core.save()
-        return ("Queued" if added or core.has(pkg) else "Waiting"), rt_tab["note"], True
 
     captcha_action = apply_visible_captcha_ui_action(
         open_queue, tab, target, rt_tab, cfg, rt, health, core
@@ -18635,383 +18194,6 @@ def _verification_visual_button_bounds(frame, rect, kind):
     return [int(x1), int(y1), int(x2), int(y2)]
 
 
-def _verification_press_hold_worker(pkg, cfg, rt_tab, incident_id, center, delay_seconds, hold_ms):
-    """Focus/click the detected verification action, then perform one long hold.
-
-    V4.81.152 adds one device-global focus/input slot so simultaneous package
-    challenges cannot steal foreground focus from each other.
-
-    V4.81.145 lifecycle:
-      * queued/pending is NOT the same as attempted;
-      * cancellations before the actual long-hold command clear pending state;
-      * the incident is marked attempted only when the long-hold command is reached.
-    """
-    global _VERIFICATION_FOCUS_OWNER, _VERIFICATION_FOCUS_INCIDENT
-
-    pkg = str(pkg or "")
-    action_stage_reached = False
-    slot_acquired = False
-    terminal_state = "cancelled"
-    terminal_reason = "worker ended before hold stage"
-
-    try:
-        try:
-            x, y = int(center[0]), int(center[1])
-            delay_seconds = max(1, int(delay_seconds or 3))
-            hold_ms = max(15000, min(20000, int(hold_ms or 18000)))
-            focus_tap_wait = max(
-                0.5,
-                float(cfg.get("verification_press_hold_focus_tap_wait_seconds", 1.0) or 1.0),
-            )
-        except Exception as exc:
-            terminal_reason = "invalid initial hold arguments: " + cut(exc, 100)
-            log_activity("verification hold cancelled; " + terminal_reason, pkg, YELLOW)
-            return
-
-        rt_tab["verification_hold_state"] = "waiting_focus_slot"
-        rt_tab["verification_hold_pending_incident_id"] = str(incident_id or "")
-        rt_tab["verification_hold_worker_started_at"] = now()
-        rt_tab["verification_hold_focus_slot_wait_started_at"] = now()
-
-        try:
-            slot_wait = max(30, min(300, int(cfg.get("verification_press_hold_slot_wait_seconds", 120) or 120)))
-        except Exception:
-            slot_wait = 120
-
-        log_activity(
-            f"verification hold waiting for exclusive device focus slot (max {slot_wait}s)",
-            pkg,
-            CYAN,
-        )
-        slot_acquired = _VERIFICATION_FOCUS_LOCK.acquire(timeout=slot_wait)
-        if not slot_acquired:
-            terminal_reason = f"device focus slot wait timed out after {slot_wait}s"
-            rt_tab["verification_hold_focus_slot_timeout_at"] = now()
-            log_activity("verification hold cancelled; " + terminal_reason, pkg, YELLOW)
-            return
-
-        _VERIFICATION_FOCUS_OWNER = pkg
-        _VERIFICATION_FOCUS_INCIDENT = str(incident_id or "")
-        rt_tab["verification_hold_focus_slot_acquired_at"] = now()
-        rt_tab["verification_hold_state"] = "slot_owned"
-        rt_tab["verification_hold_focus_slot_owner"] = pkg
-        log_activity(
-            f"verification focus slot ACQUIRED; waiting {delay_seconds}s before focus tap",
-            pkg,
-            CYAN,
-        )
-        time.sleep(delay_seconds)
-
-        # Re-detect only AFTER this package owns the device focus slot. A challenge
-        # may have disappeared while waiting behind another package.
-        fresh = verification_action_location(pkg, cfg, force=True)
-        if not isinstance(fresh, dict) or str(fresh.get("kind") or "") != "press_and_hold":
-            terminal_reason = "Press-and-hold no longer visible before focus tap"
-            log_activity("verification hold cancelled; " + terminal_reason, pkg, YELLOW)
-            return
-
-        fresh_center = fresh.get("center") or []
-        if not isinstance(fresh_center, (list, tuple)) or len(fresh_center) < 2:
-            terminal_reason = "refreshed focus coordinate missing"
-            log_activity("verification hold cancelled; " + terminal_reason, pkg, YELLOW)
-            return
-        x, y = int(fresh_center[0]), int(fresh_center[1])
-
-        try:
-            store_verification_action_location(rt_tab, fresh)
-            rt_tab["verification_hold_focus_tap_at"] = now()
-            rt_tab["verification_hold_focus_tap_center"] = [x, y]
-        except Exception:
-            pass
-
-        focus_command = f"input tap {x} {y}"
-        rt_tab["verification_hold_state"] = "focus_tap"
-        log_activity(
-            f"verification focus TAP @ {x},{y}; waiting {focus_tap_wait:.1f}s before hold",
-            pkg,
-            CYAN,
-        )
-        code, out = shell_timeout(
-            focus_command,
-            cfg,
-            capture=True,
-            timeout=10,
-        )
-        if code != 0:
-            terminal_reason = f"focus TAP failed rc={code}: {cut(out, 100)}"
-            log_activity("verification " + terminal_reason, pkg, RED)
-            return
-
-        time.sleep(focus_tap_wait)
-
-        fresh = verification_action_location(pkg, cfg, force=True)
-        try:
-            rt_tab["verification_hold_post_tap_recheck_at"] = now()
-            rt_tab["verification_hold_post_tap_recheck_kind"] = (
-                str((fresh or {}).get("kind") or "") if isinstance(fresh, dict) else ""
-            )
-            rt_tab["verification_hold_post_tap_recheck_source"] = (
-                str((fresh or {}).get("source") or "") if isinstance(fresh, dict) else ""
-            )
-            rt_tab["verification_hold_post_tap_recheck_center"] = (
-                list((fresh or {}).get("center") or []) if isinstance(fresh, dict) else []
-            )
-            _verification_hold_diag(
-                rt_tab,
-                pkg,
-                "post-focus-tap recheck: detected"
-                if isinstance(fresh, dict)
-                else "post-focus-tap recheck: no action detected",
-                fresh,
-                color=CYAN if isinstance(fresh, dict) else YELLOW,
-            )
-        except Exception:
-            pass
-
-        if not isinstance(fresh, dict) or str(fresh.get("kind") or "") != "press_and_hold":
-            terminal_reason = "Press-and-hold changed/disappeared after focus tap"
-            log_activity("verification hold cancelled; " + terminal_reason, pkg, YELLOW)
-            return
-
-        fresh_center = fresh.get("center") or []
-        if not isinstance(fresh_center, (list, tuple)) or len(fresh_center) < 2:
-            terminal_reason = "post-tap coordinate missing"
-            log_activity("verification hold cancelled; " + terminal_reason, pkg, YELLOW)
-            return
-        x, y = int(fresh_center[0]), int(fresh_center[1])
-
-        try:
-            store_verification_action_location(rt_tab, fresh)
-        except Exception:
-            pass
-
-        # The incident becomes CONSUMED only here: the actual long-hold action is
-        # about to be attempted. Pre-action cancellations remain retryable.
-        action_stage_reached = True
-        rt_tab["verification_hold_attempted_incident_id"] = str(incident_id or "")
-        rt_tab["verification_hold_action_incident_id"] = str(incident_id or "")
-        rt_tab["verification_hold_action_started_at"] = now()
-        rt_tab["verification_hold_state"] = "holding"
-
-        command = f"input swipe {x} {y} {x} {y} {hold_ms}"
-        log_activity(
-            f"verification press-and-hold START @ {x},{y} for {hold_ms / 1000:.1f}s",
-            pkg,
-            CYAN,
-        )
-        code, out = shell_timeout(
-            command,
-            cfg,
-            capture=True,
-            timeout=max(25, int(hold_ms / 1000) + 8),
-        )
-        if code == 0:
-            terminal_state = "completed"
-            terminal_reason = "hold command completed"
-            rt_tab["verification_hold_completed_at"] = now()
-            log_activity(
-                f"verification press-and-hold RELEASE @ {x},{y}; rechecking UI",
-                pkg,
-                GREEN,
-            )
-        else:
-            terminal_state = "attempt_failed"
-            terminal_reason = f"hold command failed rc={code}: {cut(out, 100)}"
-            rt_tab["verification_hold_failed_at"] = now()
-            log_activity(
-                f"verification press-and-hold failed rc={code}: {cut(out, 120)}",
-                pkg,
-                RED,
-            )
-    except Exception as e:
-        terminal_state = "attempt_failed" if action_stage_reached else "cancelled"
-        terminal_reason = "exception: " + cut(e, 160)
-        log_activity(
-            f"verification press-and-hold exception: {cut(e, 160)}",
-            pkg,
-            RED,
-        )
-    finally:
-        # Clear pending/worker state regardless of where the worker exited. An
-        # incident that never reached the hold stage intentionally remains
-        # unattempted and may be queued again by a later detector pass.
-        rt_tab["verification_hold_last_terminal_state"] = terminal_state
-        rt_tab["verification_hold_last_terminal_reason"] = terminal_reason
-        rt_tab["verification_hold_last_terminal_at"] = now()
-        rt_tab["verification_hold_state"] = terminal_state
-
-        if slot_acquired:
-            try:
-                rt_tab["verification_hold_focus_slot_released_at"] = now()
-                rt_tab["verification_hold_focus_slot_owner"] = ""
-                _VERIFICATION_FOCUS_OWNER = ""
-                _VERIFICATION_FOCUS_INCIDENT = ""
-                _VERIFICATION_FOCUS_LOCK.release()
-                log_activity("verification focus slot RELEASED", pkg, CYAN)
-            except Exception as exc:
-                log_activity(
-                    "verification focus slot release warning: " + cut(exc, 120),
-                    pkg,
-                    YELLOW,
-                )
-
-        with _VERIFICATION_HOLD_LOCK:
-            _VERIFICATION_HOLD_THREADS.pop(pkg, None)
-            if str(rt_tab.get("verification_hold_pending_incident_id") or "") == str(incident_id or ""):
-                rt_tab["verification_hold_pending_incident_id"] = ""
-
-        # Do this OUTSIDE the lock: _verification_hold_diag() also reads that lock.
-        try:
-            _verification_hold_diag(
-                rt_tab,
-                pkg,
-                (
-                    "worker completed; incident consumed"
-                    if action_stage_reached
-                    else "worker cancelled before hold stage; incident remains retryable"
-                ),
-                None,
-                color=GREEN if action_stage_reached and terminal_state == "completed" else YELLOW,
-            )
-        except Exception:
-            pass
-
-
-def _verification_hold_diag(rt_tab, pkg, reason, action_loc=None, *, color=YELLOW):
-    """Persist/log one deduplicated Press-and-hold gate decision."""
-    loc = action_loc if isinstance(action_loc, dict) else {}
-    incident_id = str(rt_tab.get("captcha_ui_incident_id") or "").strip()
-    attempted_id = str(rt_tab.get("verification_hold_attempted_incident_id") or "").strip()
-    pending_id = str(rt_tab.get("verification_hold_pending_incident_id") or "").strip()
-    hold_state = str(rt_tab.get("verification_hold_state") or "").strip()
-    focus_owner = str(_VERIFICATION_FOCUS_OWNER or "")
-    focus_incident = str(_VERIFICATION_FOCUS_INCIDENT or "")
-    with _VERIFICATION_HOLD_LOCK:
-        worker_running = bool(pkg in _VERIFICATION_HOLD_THREADS)
-    center = list(loc.get("center") or [])
-    bounds = list(loc.get("bounds") or [])
-    source = str(loc.get("source") or "")
-    kind = str(loc.get("kind") or "")
-    rt_tab["verification_hold_diag_reason"] = str(reason or "")
-    rt_tab["verification_hold_diag_at"] = now()
-    rt_tab["verification_hold_diag_kind"] = kind
-    rt_tab["verification_hold_diag_source"] = source
-    rt_tab["verification_hold_diag_center"] = center
-    rt_tab["verification_hold_diag_bounds"] = bounds
-    rt_tab["verification_hold_diag_incident_id"] = incident_id
-    rt_tab["verification_hold_diag_attempted_incident_id"] = attempted_id
-    rt_tab["verification_hold_diag_pending_incident_id"] = pending_id
-    rt_tab["verification_hold_diag_state"] = hold_state
-    rt_tab["verification_hold_diag_worker_running"] = worker_running
-    rt_tab["verification_hold_diag_focus_owner"] = focus_owner
-    rt_tab["verification_hold_diag_focus_incident"] = focus_incident
-    sig = "|".join([
-        str(reason or ""), kind, source,
-        ",".join(str(v) for v in center),
-        ",".join(str(v) for v in bounds),
-        incident_id, attempted_id, pending_id, hold_state, str(int(worker_running)),
-        focus_owner, focus_incident,
-    ])
-    if str(rt_tab.get("verification_hold_diag_last_gate_sig") or "") != sig:
-        rt_tab["verification_hold_diag_last_gate_sig"] = sig
-        log_activity(
-            "VERIFY HOLD DEBUG: "
-            + str(reason or "")
-            + f" | kind={kind or '-'} source={source or '-'} center={center or '-'} "
-            + f"incident={incident_id or '-'} pending={pending_id or '-'} "
-            + f"attempted={attempted_id or '-'} state={hold_state or '-'} "
-            + f"worker={'yes' if worker_running else 'no'} "
-            + f"focus_owner={focus_owner or '-'}",
-            pkg,
-            color,
-        )
-
-
-def maybe_start_verification_press_hold(pkg, cfg, rt_tab, action_loc):
-    """Start one background hold for the current Press-and-hold incident."""
-    if not isinstance(action_loc, dict):
-        _verification_hold_diag(rt_tab, pkg, "dispatch skipped: action_loc missing", action_loc)
-        return False
-    if str(action_loc.get("kind") or "") != "press_and_hold":
-        _verification_hold_diag(rt_tab, pkg, "dispatch skipped: action is not press_and_hold", action_loc)
-        return False
-    if not bool(cfg.get("verification_press_hold_enabled", True)):
-        _verification_hold_diag(rt_tab, pkg, "dispatch skipped: verification_press_hold_enabled=false", action_loc)
-        return False
-
-    incident_id = str(rt_tab.get("captcha_ui_incident_id") or "").strip()
-    if not incident_id:
-        _verification_hold_diag(rt_tab, pkg, "dispatch skipped: no visible incident id yet", action_loc)
-        return False
-
-    # One-time V4.81.144 -> .145 migration. Older builds marked the incident
-    # attempted at QUEUE time and had no action_incident_id proof. If that stale
-    # marker belongs to the still-visible incident, release it once so the new
-    # lifecycle can make a real decision. New .145 attempts always stamp
-    # verification_hold_action_incident_id at the actual hold stage.
-    if (
-        str(rt_tab.get("verification_hold_attempted_incident_id") or "") == incident_id
-        and str(rt_tab.get("verification_hold_action_incident_id") or "") != incident_id
-    ):
-        rt_tab["verification_hold_attempted_incident_id"] = ""
-        rt_tab["verification_hold_state"] = "legacy_queue_marker_released"
-        _verification_hold_diag(
-            rt_tab,
-            pkg,
-            "legacy queued-as-attempted marker released for current incident",
-            action_loc,
-            color=CYAN,
-        )
-
-    if str(rt_tab.get("verification_hold_attempted_incident_id") or "") == incident_id:
-        _verification_hold_diag(rt_tab, pkg, "dispatch skipped: incident already attempted", action_loc)
-        return False
-
-    # Never call _verification_hold_diag while holding this non-reentrant lock.
-    # Compute the gate under lock, then log after releasing it.
-    skip_reason = ""
-    thread = None
-    with _VERIFICATION_HOLD_LOCK:
-        if str(rt_tab.get("verification_hold_attempted_incident_id") or "") == incident_id:
-            skip_reason = "dispatch skipped: incident already attempted after lock"
-        elif str(rt_tab.get("verification_hold_pending_incident_id") or "") == incident_id:
-            skip_reason = "dispatch skipped: incident already pending"
-        elif pkg in _VERIFICATION_HOLD_THREADS:
-            skip_reason = "dispatch skipped: worker already running"
-        else:
-            rt_tab["verification_hold_pending_incident_id"] = incident_id
-            rt_tab["verification_hold_state"] = "queued"
-            rt_tab["verification_hold_started_at"] = now()
-            thread = threading.Thread(
-                target=_verification_press_hold_worker,
-                args=(
-                    pkg,
-                    dict(cfg),
-                    rt_tab,
-                    incident_id,
-                    list(action_loc.get("center") or []),
-                    max(1, int(cfg.get("verification_press_hold_delay_seconds", 3) or 3)),
-                    int(cfg.get("verification_press_hold_duration_ms", 18000) or 18000),
-                ),
-                name=f"nomo-verification-hold-{pkg}",
-                daemon=True,
-            )
-            _VERIFICATION_HOLD_THREADS[pkg] = thread
-            thread.start()
-
-    if skip_reason:
-        _verification_hold_diag(rt_tab, pkg, skip_reason, action_loc)
-        return False
-
-    _verification_hold_diag(rt_tab, pkg, "dispatch queued", action_loc, color=CYAN)
-    log_activity(
-        f"verification Press-and-hold queued for incident {incident_id}",
-        pkg,
-        CYAN,
-    )
-    return True
-
-
 def verification_action_location(pkg, cfg, challenge_detail=None, force=False):
     """Detect Press-and-hold / Start-Puzzle coordinates for diagnostics/runtime.
 
@@ -20317,142 +19499,6 @@ def join_error_529_auth_detail(
 
 
 
-def android_stale_verification_error_detail(pkg, cfg, force=False):
-    """Exact package-scoped stale verification wrapper after Press-and-hold.
-
-    Only recognizes strong UI text for 404 Page Not Found or the Roblox 529 Join
-    Error wrapper. This helper does not itself queue recovery; callers must also
-    prove that the same verification incident previously reached Press-and-hold.
-    """
-    texts, _ = android_ui_text_for_package_or_rect(
-        str(pkg or ""),
-        cfg,
-        force=force,
-    )
-    values = [str(v) for v in (texts or []) if str(v or "").strip()]
-    if not values:
-        return None
-    joined = "\n".join(values)
-    low = joined.lower()
-
-    page_404 = bool(
-        re.search(r"\b404\b", low)
-        and "page not found" in low
-        and ("something went wrong" in low or "security" in low or "back" in low)
-    )
-    if page_404:
-        return {
-            "kind": "404",
-            "code": "404",
-            "title": "Security 404 Page Not Found",
-            "text": joined,
-            "reason": "stale_verification_404",
-            "evidence_source": "exact_option16_text",
-        }
-
-    code_529 = bool(re.search(r"error\s*code\s*:?\s*529\b", low, flags=re.I))
-    wrapper_529 = bool(
-        code_529
-        and (
-            "http error" in low
-            or "please close the client and try again" in low
-            or "join error" in low
-        )
-    )
-    if wrapper_529:
-        return {
-            "kind": "529",
-            "code": "529",
-            "title": "Join Error 529",
-            "text": joined,
-            "reason": "stale_verification_529",
-            "evidence_source": "exact_option16_text",
-        }
-    return None
-
-
-def verification_press_hold_try_again_detail(pkg, cfg, action_loc=None, force=False):
-    """Detect the post-hold `Please try again` failure for one clone.
-
-    This helper is observation-only. Callers must already prove that the SAME
-    Press-and-hold incident reached the actual hold stage before using it as
-    recovery evidence. Exact package/Option-16 text is preferred. The visual
-    fallback is intentionally narrow: red caption pixels immediately below the
-    currently detected blue Press-and-hold button in the exact saved clone cell.
-    """
-    pkg = str(pkg or "")
-    texts, _ = android_ui_text_for_package_or_rect(pkg, cfg, force=force)
-    values = [str(v) for v in (texts or []) if str(v or "").strip()]
-    joined = "\n".join(values)
-    if "please try again" in joined.lower():
-        return {
-            "kind": "please_try_again",
-            "title": "Verification Failed",
-            "text": joined,
-            "reason": "press_hold_please_try_again_text",
-            "evidence_source": "exact_option16_text",
-        }
-
-    loc = action_loc if isinstance(action_loc, dict) else {}
-    if str(loc.get("kind") or "") != "press_and_hold":
-        return None
-    bounds = loc.get("bounds") or []
-    rect = loc.get("cell_rect") or _loading_visual_rect_for_package(pkg, cfg)
-    if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4):
-        return None
-    if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
-        return None
-
-    shared = _capture_loading_visual_frame(cfg, force=force)
-    frame = shared.get("frame") if isinstance(shared, dict) else None
-    if not frame:
-        return None
-    try:
-        width = int(frame["width"]); height = int(frame["height"]); pixels = frame["pixels"]
-        bx1, by1, bx2, by2 = [int(v) for v in bounds]
-        rx1, ry1, rx2, ry2 = [int(v) for v in rect]
-    except Exception:
-        return None
-    if bx2 <= bx1 or by2 <= by1 or rx2 <= rx1 or ry2 <= ry1:
-        return None
-
-    # Failure caption sits directly below the blue action. Scan only a shallow
-    # package-local strip so unrelated red game UI elsewhere cannot classify it.
-    cw = max(1, rx2 - rx1); ch = max(1, ry2 - ry1)
-    x1 = max(rx1, bx1 - int(cw * 0.06))
-    x2 = min(rx2, bx2 + int(cw * 0.06))
-    y1 = max(ry1, by2)
-    y2 = min(ry2, by2 + max(12, int(ch * 0.10)))
-    x1 = max(0, min(width - 1, x1)); x2 = max(x1 + 1, min(width, x2))
-    y1 = max(0, min(height - 1, y1)); y2 = max(y1 + 1, min(height, y2))
-    step = max(1, min(3, max(1, min(x2 - x1, y2 - y1) // 20)))
-    red = total = 0
-    for y in range(y1, y2, step):
-        row = y * width * 4
-        for x in range(x1, x2, step):
-            i = row + x * 4
-            r = int(pixels[i]); g = int(pixels[i + 1]); b = int(pixels[i + 2])
-            total += 1
-            # Covers Roblox's dark-red/red anti-aliased failure caption on a
-            # light Security background while rejecting neutral text/shadows.
-            if r >= 95 and (r - g) >= 20 and (r - b) >= 20 and g <= 190 and b <= 190:
-                red += 1
-    ratio = (red / total) if total else 0.0
-    if total >= 20 and red >= 8 and ratio >= 0.004:
-        return {
-            "kind": "please_try_again",
-            "title": "Verification Failed",
-            "text": f"visual red-caption ratio={ratio:.4f} red={red}/{total}",
-            "reason": "press_hold_please_try_again_visual",
-            "evidence_source": "visual_red_caption_below_press_hold",
-            "visual_red_ratio": ratio,
-            "visual_red_samples": red,
-            "visual_total_samples": total,
-            "visual_region": [x1, y1, x2, y2],
-        }
-    return None
-
-
 def android_exact_login_challenge_text_detail(pkg, cfg, force=False):
     """High-confidence package-scoped CAPTCHA/529 from exact UI text only.
 
@@ -21684,14 +20730,6 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             "CLEAN",
         }
     )
-    stale_press_terminal_reopen = bool(
-        is_hard
-        and item.get("press_hold_stale_recovery")
-        and item.get("auth_result_recovery")
-    )
-    verification_terminal_reopen = bool(
-        post_solver_terminal_reopen or stale_press_terminal_reopen
-    )
 
     if target == "hatcher" and cfg.get("hatcher_surgical_stable_policy", False):
         legacy_hatcher_experiment = bool(
@@ -21871,13 +20909,6 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             )
             core.save()
             return True
-
-    if item.get("press_hold_stale_recovery"):
-        log_activity(
-            "STALE Press-and-hold -> exact target PID -> Clear Cache -> reopen EXISTING link; NO PS refresh",
-            pkg,
-            CYAN,
-        )
 
     if item.get("solver_success_requires_reopen"):
         solver_result_name = (
@@ -22226,31 +21257,17 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
                 rt_tab["captcha_ui_detail"] = ",".join(visible_auth.get("hits", []) or []) or detail
                 rt_tab["captcha_ui_last_seen_at"] = now()
 
-                if verification_terminal_reopen:
-                    # A terminal provider clear OR the dedicated stale Press-and-hold
-                    # repair intentionally restarts through the old Security wrapper.
-                    # Exact Account Locked / moderation proof was checked above.
-                    if stale_press_terminal_reopen:
-                        rt_tab["note"] = (
-                            "stale Press-and-hold recovery; old verification UI ignored; "
-                            "cache+reopen continuing"
-                        )
-                        log_activity(
-                            "stale Press-and-hold reopen ALLOWED through old Security/Verification UI",
-                            pkg,
-                            GREEN,
-                        )
-                    else:
-                        rt_tab["note"] = (
-                            "solver terminal clear; stale verification UI ignored; "
-                            "cache+reopen continuing"
-                        )
-                        log_activity(
-                            "post-solver terminal reopen ALLOWED through stale "
-                            "Security/Verification UI",
-                            pkg,
-                            GREEN,
-                        )
+                if post_solver_terminal_reopen:
+                    rt_tab["note"] = (
+                        "solver terminal clear; stale verification UI ignored; "
+                        "cache+reopen continuing"
+                    )
+                    log_activity(
+                        "post-solver terminal reopen ALLOWED through stale "
+                        "Security/Verification UI",
+                        pkg,
+                        GREEN,
+                    )
                 else:
                     solver_status, solver_note = core.handle_detected_solver_challenge(
                         tab, rt_tab, detail
@@ -22267,7 +21284,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
 
             if _runtime_auth_hint(rt_tab) and not current_disconnect:
                 visual_join = visual_join_error_detail(pkg, cfg, force=True, bypass_confirm=True)
-                if visual_join and not verification_terminal_reopen:
+                if visual_join and not post_solver_terminal_reopen:
                     rt_tab["note"] = "visual Join Error after auth/face-lock; hard recovery blocked"
                     rt_tab["captcha_ui_visible"] = True
                     rt_tab["captcha_ui_last_seen_at"] = now()
@@ -22275,13 +21292,9 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
                     log_activity("visual Join Error after auth context blocked queued hard recovery before PID stop", pkg, YELLOW)
                     core.save()
                     return True
-                elif visual_join and verification_terminal_reopen:
+                elif visual_join and post_solver_terminal_reopen:
                     log_activity(
-                        (
-                            "stale Press-and-hold reopen ALLOWED through visual 529/auth wrapper"
-                            if stale_press_terminal_reopen
-                            else "post-solver terminal reopen ALLOWED through stale visual 529/auth wrapper"
-                        ),
+                        "post-solver terminal reopen ALLOWED through stale visual 529/auth wrapper",
                         pkg,
                         GREEN,
                     )
@@ -22518,9 +21531,7 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
             return False, "automatic recovery requires confirmed death"
         return _open_closed_hatcher(core, tab, rt_tab)
     display_mode = str(mode or "hard")
-    if item.get("press_hold_stale_recovery"):
-        display_mode = "stale-verification-reopen"
-    elif item.get("solver_success_requires_reopen"):
+    if item.get("solver_success_requires_reopen"):
         display_mode = "solver-success-reopen"
         rt_tab["solver_terminal_reopen_required"] = False
         rt_tab["solver_terminal_reopen_consumed_at"] = now()
@@ -22741,32 +21752,6 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
     core.save()
 
     if ok:
-        if item.get("press_hold_stale_recovery"):
-            _stale_incident = str(
-                item.get("press_hold_stale_incident_id")
-                or rt_tab.get("press_hold_stale_recovery_incident_id")
-                or rt_tab.get("captcha_ui_incident_id")
-                or ""
-            )
-            rt_tab["press_hold_stale_recovery_consumed_incident_id"] = _stale_incident
-            rt_tab["press_hold_stale_recovery_consumed_at"] = now()
-            rt_tab["press_hold_stale_recovery_last_result"] = "opened"
-            # The old Security wrapper belongs to the pre-restart task. Close its
-            # incident so a genuinely new post-restart challenge gets a new id.
-            rt_tab["captcha_ui_last_incident_id"] = str(rt_tab.get("captcha_ui_incident_id", "") or _stale_incident)
-            rt_tab["captcha_ui_visible"] = False
-            rt_tab["captcha_ui_detail"] = ""
-            rt_tab["captcha_ui_incident_id"] = ""
-            rt_tab["captcha_ui_incident_started_at"] = 0
-            rt_tab["verification_hold_pending_incident_id"] = ""
-            rt_tab["verification_hold_attempted_incident_id"] = ""
-            clear_verification_action_location(rt_tab)
-            log_activity(
-                "stale Press-and-hold recovery OPENED; old verification incident closed",
-                pkg,
-                GREEN,
-            )
-
         if item.get("bubble_only_recovery") and target == "hatcher":
             opened_at, bubble_second_note = hatcher_bubble_second_private_intent(
                 tab, rt_tab, cfg, rt, target, reason, opened_at, core
@@ -52267,455 +51252,6 @@ def manual_cache_cleanup_menu(cfg):
         pause()
 
 
-def _owned_press_hold_package_is_noka_or_roblox(package, cfg=None):
-    """Fail closed for live Roblox/Noka targets in the generic owned-app test tool."""
-    package = str(package or "").strip()
-    low = package.lower()
-    if not package:
-        return True
-    if ".noka" in low or low == "com.roblox" or low.startswith("com.roblox."):
-        return True
-    try:
-        for tab in (cfg or {}).get("tabs", []) or []:
-            if str((tab or {}).get("package") or "").strip() == package:
-                return True
-    except Exception:
-        pass
-    return False
-
-
-def _owned_press_hold_find_ui_node(package, target_text, cfg):
-    """Find the largest exact-package UI node containing target_text."""
-    package = str(package or "").strip()
-    target_text = str(target_text or "Press and hold").strip().lower()
-    snapshot = capture_android_ui_snapshot(cfg, force=True)
-    candidates = []
-    for node in (snapshot or {}).get("text_nodes", []) or []:
-        if not isinstance(node, dict):
-            continue
-        node_pkg = str(node.get("package") or "").strip()
-        if not (node_pkg == package or node_pkg.startswith(package + ":")):
-            continue
-        label = str(node.get("text") or "").strip()
-        if target_text not in label.lower():
-            continue
-        bounds = node.get("bounds")
-        if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
-            continue
-        try:
-            x1, y1, x2, y2 = [int(v) for v in bounds]
-        except Exception:
-            continue
-        if x2 <= x1 or y2 <= y1:
-            continue
-        candidates.append({
-            "package": package,
-            "text": label,
-            "bounds": [x1, y1, x2, y2],
-            "center": [(x1 + x2) // 2, (y1 + y2) // 2],
-            "source": "uiautomator",
-            "area": (x2 - x1) * (y2 - y1),
-        })
-    if not candidates:
-        return None, str((snapshot or {}).get("error") or "")
-    candidates.sort(key=lambda row: int(row.get("area", 0) or 0), reverse=True)
-    result = dict(candidates[0])
-    result.pop("area", None)
-    return result, ""
-
-
-def _owned_press_hold_visible_text(package, cfg):
-    package = str(package or "").strip()
-    snapshot = capture_android_ui_snapshot(cfg, force=True)
-    out = []
-    for node in (snapshot or {}).get("text_nodes", []) or []:
-        if not isinstance(node, dict):
-            continue
-        node_pkg = str(node.get("package") or "").strip()
-        if not (node_pkg == package or node_pkg.startswith(package + ":")):
-            continue
-        value = str(node.get("text") or "").strip()
-        if value:
-            out.append(value)
-    return out
-
-
-def _owned_press_hold_wait_for_node(package, target_text, cfg, timeout_seconds=60, poll_seconds=1.0):
-    deadline = time.time() + max(1, int(timeout_seconds or 60))
-    last_error = ""
-    while time.time() < deadline:
-        node, err = _owned_press_hold_find_ui_node(package, target_text, cfg)
-        if node:
-            return node, ""
-        last_error = str(err or "")
-        time.sleep(max(0.2, float(poll_seconds or 1.0)))
-    return None, last_error or "target text not visible"
-
-
-def _owned_press_hold_visual_progress(frame, baseline_frame, bounds):
-    """Estimate brighter-blue progress fill inside one owned-app button.
-
-    This deliberately compares the current frame against the same button's idle
-    baseline instead of assuming one exact app/theme color. White text/spinners are
-    excluded by the blue-dominance gate. Returned progress_ratio is approximately
-    the fraction of the button interior that changed from the idle blue to a
-    materially brighter blue.
-    """
-    if not frame or not baseline_frame or not bounds:
-        return {"ok": False, "progress_ratio": 0.0, "samples": 0, "reason": "frame/bounds missing"}
-    try:
-        width = int(frame["width"]); height = int(frame["height"])
-        bwidth = int(baseline_frame["width"]); bheight = int(baseline_frame["height"])
-        if width != bwidth or height != bheight:
-            return {"ok": False, "progress_ratio": 0.0, "samples": 0, "reason": "frame size changed"}
-        cur = frame["pixels"]; base = baseline_frame["pixels"]
-        x1, y1, x2, y2 = [int(v) for v in bounds]
-    except Exception as exc:
-        return {"ok": False, "progress_ratio": 0.0, "samples": 0, "reason": cut(exc, 80)}
-
-    x1 = max(0, min(width - 1, x1)); x2 = max(x1 + 1, min(width, x2))
-    y1 = max(0, min(height - 1, y1)); y2 = max(y1 + 1, min(height, y2))
-    bw, bh = x2 - x1, y2 - y1
-    if bw < 20 or bh < 8:
-        return {"ok": False, "progress_ratio": 0.0, "samples": 0, "reason": "button bounds too small"}
-
-    # Ignore rounded edges and most label/spinner pixels. The middle band is where
-    # the progress fill is visually stable in the owned-app test UI.
-    sx1 = x1 + max(2, int(bw * 0.05)); sx2 = x2 - max(2, int(bw * 0.05))
-    sy1 = y1 + max(1, int(bh * 0.20)); sy2 = y2 - max(1, int(bh * 0.20))
-    step = max(1, min(3, bw // 180 if bw >= 180 else 1))
-    changed = 0
-    blue_now = 0
-    samples = 0
-    delta_sum = 0.0
-    for y in range(sy1, sy2, step):
-        row = y * width * 4
-        for x in range(sx1, sx2, step):
-            i = row + x * 4
-            br = int(base[i]); bg = int(base[i + 1]); bb = int(base[i + 2])
-            r = int(cur[i]); g = int(cur[i + 1]); b = int(cur[i + 2])
-            samples += 1
-            # Saturated blue-like current pixels only. This rejects white text,
-            # neutral panel background, and the small white completion spinner.
-            blue_like = bool(b >= 75 and b - r >= 35 and b - g >= 20)
-            if blue_like:
-                blue_now += 1
-            # The example owned UI changes the progress portion to a much brighter
-            # royal blue. Compare to its own baseline so dim/bright displays both work.
-            db = b - bb; dg = g - bg; dr = r - br
-            if blue_like and db >= 28 and dg >= 12 and (db + dg + max(0, dr)) >= 48:
-                changed += 1
-                delta_sum += float(db + dg + max(0, dr))
-
-    ratio = (changed / samples) if samples else 0.0
-    return {
-        "ok": bool(samples),
-        "progress_ratio": float(ratio),
-        "blue_ratio": (blue_now / samples) if samples else 0.0,
-        "changed_samples": int(changed),
-        "samples": int(samples),
-        "mean_progress_delta": (delta_sum / changed) if changed else 0.0,
-        "reason": "",
-    }
-
-
-def _owned_press_hold_motion_event(action, x, y, cfg):
-    action = str(action or "").strip().upper()
-    if action not in {"DOWN", "MOVE", "UP"}:
-        return 2, "invalid motion action"
-    return shell_timeout(
-        f"input motionevent {action} {int(x)} {int(y)}",
-        cfg,
-        capture=True,
-        timeout=8,
-    )
-
-
-def _owned_press_hold_run_adaptive_attempt(
-    package,
-    target_text,
-    timeout_ms,
-    success_texts,
-    cfg,
-    report_rows,
-    *,
-    poll_ms=120,
-    holding_threshold=0.05,
-    complete_threshold=0.78,
-    complete_confirmations=2,
-):
-    """Owned-app visual progress hold: DOWN -> watch fill -> UP at COMPLETE.
-
-    Synthetic input is only reachable from owned_press_hold_test_menu(), which
-    rejects configured Noka/Roblox package names before this function is called.
-    """
-    node, err = _owned_press_hold_wait_for_node(package, target_text, cfg, timeout_seconds=60)
-    started_wall = int(time.time())
-    started_mono = time.monotonic()
-    if not node:
-        row = {
-            "mode": "adaptive_visual_release",
-            "started_at": started_wall,
-            "timeout_ms": int(timeout_ms),
-            "success": False,
-            "error": "target not found: " + str(err or ""),
-        }
-        report_rows.append(row)
-        print(col("Target not found: " + str(err or ""), RED))
-        return row
-
-    bounds = list(node.get("bounds") or [])
-    center = list(node.get("center") or [])
-    if len(bounds) != 4 or len(center) < 2:
-        row = {
-            "mode": "adaptive_visual_release",
-            "started_at": started_wall,
-            "timeout_ms": int(timeout_ms),
-            "success": False,
-            "error": "target bounds/center missing",
-            "target_before": node,
-        }
-        report_rows.append(row)
-        print(col("Target bounds/center missing.", RED))
-        return row
-
-    x, y = int(center[0]), int(center[1])
-    baseline, baseline_err = _capture_screencap_raw(cfg, timeout=10)
-    if not baseline:
-        row = {
-            "mode": "adaptive_visual_release",
-            "started_at": started_wall,
-            "timeout_ms": int(timeout_ms),
-            "success": False,
-            "error": "baseline screenshot failed: " + str(baseline_err or ""),
-            "target_before": node,
-        }
-        report_rows.append(row)
-        print(col(row["error"], RED))
-        return row
-
-    transitions = [{"stage": "IDLE", "elapsed_ms": 0, "progress_ratio": 0.0}]
-    samples = []
-    stage = "IDLE"
-    complete_hits = 0
-    release_reason = "timeout"
-    down_sent = False
-    down_rc = -1
-    down_out = ""
-    up_rc = -1
-    up_out = ""
-    last_move_at = 0.0
-
-    print(col(f"Detected {target_text!r} @ {x},{y}  bounds={bounds}", CYAN))
-    print(col(
-        f"Adaptive hold: watching visual progress; timeout={int(timeout_ms)}ms, "
-        f"complete>={float(complete_threshold):.0%}",
-        CYAN,
-    ))
-
-    try:
-        down_rc, down_out = _owned_press_hold_motion_event("DOWN", x, y, cfg)
-        if down_rc != 0:
-            release_reason = "down_failed"
-            print(col(f"DOWN failed rc={down_rc}: {cut(down_out, 120)}", RED))
-        else:
-            down_sent = True
-            deadline = time.monotonic() + max(0.5, int(timeout_ms) / 1000.0)
-            while time.monotonic() < deadline:
-                frame, ferr = _capture_screencap_raw(cfg, timeout=5)
-                elapsed_ms = int((time.monotonic() - started_mono) * 1000)
-                if frame:
-                    metrics = _owned_press_hold_visual_progress(frame, baseline, bounds)
-                    ratio = float(metrics.get("progress_ratio", 0.0) or 0.0)
-                    samples.append({
-                        "elapsed_ms": elapsed_ms,
-                        "progress_ratio": round(ratio, 4),
-                        "blue_ratio": round(float(metrics.get("blue_ratio", 0.0) or 0.0), 4),
-                        "changed_samples": int(metrics.get("changed_samples", 0) or 0),
-                        "samples": int(metrics.get("samples", 0) or 0),
-                    })
-                    if stage == "IDLE" and ratio >= float(holding_threshold):
-                        stage = "HOLDING"
-                        transitions.append({"stage": stage, "elapsed_ms": elapsed_ms, "progress_ratio": round(ratio, 4)})
-                        print(col(f"HOLDING detected @ {elapsed_ms}ms  progress={ratio:.0%}", CYAN))
-                    if ratio >= float(complete_threshold):
-                        complete_hits += 1
-                    else:
-                        complete_hits = 0
-                    if complete_hits >= max(1, int(complete_confirmations)):
-                        stage = "COMPLETE"
-                        transitions.append({"stage": stage, "elapsed_ms": elapsed_ms, "progress_ratio": round(ratio, 4)})
-                        release_reason = "visual_complete"
-                        print(col(f"COMPLETE detected @ {elapsed_ms}ms  progress={ratio:.0%}; releasing", GREEN))
-                        break
-                else:
-                    samples.append({"elapsed_ms": elapsed_ms, "capture_error": str(ferr or "")})
-
-                # Send an occasional stationary MOVE while the pointer is down. This
-                # keeps owned test UIs that expect a continuing gesture updated.
-                now_mono = time.monotonic()
-                if now_mono - last_move_at >= 0.45:
-                    _owned_press_hold_motion_event("MOVE", x, y, cfg)
-                    last_move_at = now_mono
-                time.sleep(max(0.05, int(poll_ms) / 1000.0))
-            else:
-                elapsed_ms = int((time.monotonic() - started_mono) * 1000)
-                transitions.append({"stage": "TIMEOUT", "elapsed_ms": elapsed_ms, "progress_ratio": round(float(samples[-1].get("progress_ratio", 0.0)) if samples else 0.0, 4)})
-                print(col(f"Adaptive hold timeout @ {elapsed_ms}ms; releasing", YELLOW))
-    finally:
-        if down_sent:
-            up_rc, up_out = _owned_press_hold_motion_event("UP", x, y, cfg)
-            if up_rc != 0:
-                print(col(f"UP warning rc={up_rc}: {cut(up_out, 120)}", YELLOW))
-
-    released_ms = int((time.monotonic() - started_mono) * 1000)
-    time.sleep(0.8)
-    after, after_err = _owned_press_hold_find_ui_node(package, target_text, cfg)
-    visible_text = _owned_press_hold_visible_text(package, cfg)
-    joined = "\n".join(visible_text).lower()
-    matched = ""
-    for value in success_texts or []:
-        value = str(value or "").strip()
-        if value and value.lower() in joined:
-            matched = value
-            break
-
-    success = bool(
-        down_rc == 0
-        and up_rc == 0
-        and (
-            release_reason == "visual_complete"
-            or matched
-            or after is None
-        )
-    )
-    row = {
-        "mode": "adaptive_visual_release",
-        "started_at": started_wall,
-        "timeout_ms": int(timeout_ms),
-        "poll_ms": int(poll_ms),
-        "holding_threshold": float(holding_threshold),
-        "complete_threshold": float(complete_threshold),
-        "complete_confirmations": int(complete_confirmations),
-        "target_before": node,
-        "down_returncode": int(down_rc),
-        "down_output": cut(down_out, 240),
-        "release_reason": release_reason,
-        "released_at_ms": int(released_ms),
-        "up_returncode": int(up_rc),
-        "up_output": cut(up_out, 240),
-        "transitions": transitions,
-        "progress_samples": samples[-120:],
-        "target_still_visible": bool(after),
-        "target_after": after,
-        "success_text_match": matched,
-        "visible_text_after": visible_text[-40:],
-        "success": success,
-        "after_error": str(after_err or ""),
-    }
-    report_rows.append(row)
-    if success:
-        why = "visual COMPLETE" if release_reason == "visual_complete" else (f"success text {matched!r}" if matched else "target disappeared")
-        print(col("PASS: " + why + f"; released @ {released_ms}ms", GREEN))
-    else:
-        print(col(
-            f"FAILED: release={release_reason}, DOWN rc={down_rc}, UP rc={up_rc}, "
-            f"target_visible={'yes' if after else 'no'}",
-            YELLOW,
-        ))
-    return row
-
-
-def _owned_press_hold_run_attempt(package, target_text, duration_ms, success_texts, cfg, report_rows):
-    node, err = _owned_press_hold_wait_for_node(package, target_text, cfg, timeout_seconds=60)
-    started_at = int(time.time())
-    if not node:
-        row = {
-            "started_at": started_at,
-            "duration_ms": int(duration_ms),
-            "success": False,
-            "error": "target not found: " + str(err or ""),
-        }
-        report_rows.append(row)
-        print(col("Target not found: " + str(err or ""), RED))
-        return row
-
-    center = node.get("center") or []
-    if len(center) < 2:
-        row = {
-            "started_at": started_at,
-            "duration_ms": int(duration_ms),
-            "success": False,
-            "error": "target center missing",
-            "target_before": node,
-        }
-        report_rows.append(row)
-        print(col("Target center missing.", RED))
-        return row
-
-    x, y = int(center[0]), int(center[1])
-    print(col(f"Detected {target_text!r} @ {x},{y}  bounds={node.get('bounds')}", CYAN))
-    print(col(f"Holding {int(duration_ms)}ms...", CYAN))
-    command = f"input swipe {x} {y} {x} {y} {int(duration_ms)}"
-    code, output = shell_timeout(
-        command,
-        cfg,
-        capture=True,
-        timeout=max(15, int(duration_ms / 1000) + 10),
-    )
-    time.sleep(2.0)
-    after, after_err = _owned_press_hold_find_ui_node(package, target_text, cfg)
-    visible_text = _owned_press_hold_visible_text(package, cfg)
-    joined = "\n".join(visible_text).lower()
-    matched = ""
-    for value in success_texts or []:
-        value = str(value or "").strip()
-        if value and value.lower() in joined:
-            matched = value
-            break
-    success = bool(code == 0 and (after is None or matched))
-    row = {
-        "started_at": started_at,
-        "duration_ms": int(duration_ms),
-        "target_before": node,
-        "input_returncode": int(code),
-        "input_output": cut(output, 240),
-        "target_still_visible": bool(after),
-        "target_after": after,
-        "success_text_match": matched,
-        "success": success,
-        "after_error": str(after_err or ""),
-    }
-    report_rows.append(row)
-    if success:
-        reason = f"success text {matched!r}" if matched else "target disappeared"
-        print(col("PASS: " + reason, GREEN))
-    elif code != 0:
-        print(col(f"FAILED: input rc={code}: {cut(output, 120)}", RED))
-    else:
-        print(col("FAILED: target still visible and no success text matched", YELLOW))
-    return row
-
-
-def _owned_press_hold_write_report(package, target_text, success_texts, attempts):
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    path = Path(f"/sdcard/Download/NOMO_owned_press_hold_{stamp}.json")
-    payload = {
-        "nomo_version": __version__,
-        "created_at": int(time.time()),
-        "package": str(package or ""),
-        "target_text": str(target_text or ""),
-        "success_texts": list(success_texts or []),
-        "attempts": list(attempts or []),
-    }
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return str(path)
-    except Exception as exc:
-        return "report save failed: " + str(exc)
-
-
 def noka_verification_detector_test_menu(cfg):
     packages = choose_packages_common(
         cfg,
@@ -52758,117 +51294,6 @@ def noka_verification_detector_test_menu(cfg):
     pause()
 
 
-def owned_press_hold_test_menu(cfg):
-    while True:
-        clear()
-        banner("PRESS / HOLD TEST", cfg)
-        print(col("1  Owned app: detect only", CYAN))
-        print(col("2  Owned app: one long-press", CYAN))
-        print(col("3  Owned app: duration sweep", CYAN))
-        print(col("4  Owned app: adaptive visual release", CYAN))
-        print(col("5  Noka A-D / Roblox: detector test only", CYAN))
-        print(col("0  Back", RED))
-        print("")
-        print(col("Synthetic input is refused for configured Noka/Roblox packages in this test tool.", DIM))
-        drain_stdin()
-        choice = clean_terminal_input(input("Choose: ")).strip().lower()
-        if choice in {"0", "q", "b", "back", ""}:
-            return
-        if choice == "5":
-            noka_verification_detector_test_menu(cfg)
-            continue
-        if choice not in {"1", "2", "3", "4"}:
-            print(col("Invalid option.", RED)); time.sleep(1); continue
-
-        package = clean_terminal_input(input("Owned app package (example com.example.app): ")).strip()
-        if not package:
-            continue
-        if _owned_press_hold_package_is_noka_or_roblox(package, cfg):
-            print(col("This target is Noka/Roblox; use option 5 for detection-only testing.", YELLOW))
-            pause()
-            continue
-        target_text = clean_terminal_input(input("Target text [Press and hold]: ")).strip() or "Press and hold"
-
-        if choice == "4":
-            success_raw = clean_terminal_input(input("Success text(s), comma-separated [optional]: ")).strip()
-            success_texts = [x.strip() for x in success_raw.split(",") if x.strip()]
-            raw_timeout = clean_terminal_input(input("Hard timeout ms [10000]: ")).strip() or "10000"
-            raw_poll = clean_terminal_input(input("Visual poll ms [120]: ")).strip() or "120"
-            try:
-                timeout_ms = max(1000, min(30000, int(raw_timeout)))
-                poll_ms = max(60, min(1000, int(raw_poll)))
-            except Exception:
-                print(col("Invalid timeout/poll value.", RED)); pause(); continue
-            attempts = []
-            _owned_press_hold_run_adaptive_attempt(
-                package, target_text, timeout_ms, success_texts, cfg, attempts, poll_ms=poll_ms
-            )
-            report_path = _owned_press_hold_write_report(package, target_text, success_texts, attempts)
-            print("")
-            print(col("Report: ", DIM) + report_path)
-            pause()
-            continue
-
-        if choice == "1":
-            node, err = _owned_press_hold_find_ui_node(package, target_text, cfg)
-            if node:
-                print(json.dumps(node, indent=2))
-            else:
-                print(col("Not detected: " + str(err or "target not visible"), YELLOW))
-            pause()
-            continue
-
-        success_raw = clean_terminal_input(input("Success text(s), comma-separated [optional]: ")).strip()
-        success_texts = [x.strip() for x in success_raw.split(",") if x.strip()]
-        durations = []
-        if choice == "2":
-            raw = clean_terminal_input(input("Hold duration ms [3000]: ")).strip() or "3000"
-            try:
-                durations = [int(raw)]
-            except Exception:
-                durations = []
-        else:
-            raw = clean_terminal_input(input("Durations ms [500,1000,1500,2000,3000,5000]: ")).strip()
-            if not raw:
-                raw = "500,1000,1500,2000,3000,5000"
-            try:
-                durations = [int(x.strip()) for x in raw.split(",") if x.strip()]
-            except Exception:
-                durations = []
-        durations = [d for d in durations if 50 <= int(d) <= 60000]
-        if not durations:
-            print(col("No valid duration(s). Allowed range: 50..60000 ms.", RED))
-            pause(); continue
-
-        attempts = []
-        for idx, duration in enumerate(durations, 1):
-            print("")
-            print(col(f"Attempt {idx}/{len(durations)}: {duration}ms", BOLD))
-            _owned_press_hold_run_attempt(
-                package,
-                target_text,
-                int(duration),
-                success_texts,
-                cfg,
-                attempts,
-            )
-            if idx < len(durations):
-                print(col("Waiting for the target to be shown again before the next attempt...", DIM))
-                time.sleep(2.0)
-        report_path = _owned_press_hold_write_report(
-            package, target_text, success_texts, attempts
-        )
-        print("")
-        print(col("Report: ", DIM) + report_path)
-        passed = [a for a in attempts if a.get("success")]
-        if passed:
-            best = min(passed, key=lambda a: int(a.get("duration_ms", 10**9) or 10**9))
-            print(col(f"Shortest successful tested hold: {best.get('duration_ms')}ms", GREEN))
-        else:
-            print(col("No tested duration was confirmed successful.", YELLOW))
-        pause()
-
-
 def advanced_tools_menu(cfg):
     """Less-used tools moved out of the daily main menu."""
     while True:
@@ -52886,7 +51311,7 @@ def advanced_tools_menu(cfg):
             ("6", "Layout / visual CAPTCHA", CYAN, WHITE),
             ("7", "Workspace ZIP tools", CYAN, WHITE),
             ("8", "APK download / install", CYAN, WHITE),
-            ("9", "Press/Hold test", CYAN, WHITE),
+            ("9", "Verification detector (read only)", CYAN, WHITE),
             ("10", "Send Hatcher PS to webhook", CYAN, WHITE),
             ("0", "Back", RED, WHITE),
         ]
@@ -52914,7 +51339,7 @@ def advanced_tools_menu(cfg):
         elif choice == "8":
             apk_download_install_menu(cfg)
         elif choice == "9":
-            owned_press_hold_test_menu(cfg)
+            noka_verification_detector_test_menu(cfg)
         elif choice == "10":
             send_hatcher_private_servers_webhook(cfg)
 
