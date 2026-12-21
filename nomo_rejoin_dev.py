@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# V4.81.164 — Watchdogs use process, activity and game state without
+# screenshots or UI hierarchy dumps. Option 16 retains manual diagnostics.
+#
 # V4.81.163 — Auto 2x2 for three clones. Three-tab Hatcher waits for game
 # state between queued launches, leaving the watchdog active for retries.
 #
@@ -2386,7 +2389,7 @@ _VERIFICATION_FOCUS_INCIDENT = ""
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.163"
+__version__ = "V4.81.164"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -5621,144 +5624,6 @@ def package_visible_window(pkg, cfg):
     return False, "minimized/no visible window"
 
 
-def _current_window_rect_for_package(pkg, cfg, force=False):
-    """Best-effort CURRENT floating-window frame for one exact clone package.
-
-    This is intentionally separate from Option-16 saved detector cells. It exists
-    only as a late diagnostic/display fallback for App-Cloner windows that moved
-    after task loss/restore. Shared Roblox aliases are never accepted here.
-    """
-    pkg = str(pkg or "").strip()
-    if not pkg:
-        return None
-
-    global _WINDOW_DUMP_CACHE
-    cache_age = now() - int(_WINDOW_DUMP_CACHE.get("ts", 0) or 0)
-    if force or cache_age > 2:
-        code, out = shell_timeout("dumpsys window windows", cfg, capture=True, timeout=5)
-        _WINDOW_DUMP_CACHE["ts"] = now()
-        _WINDOW_DUMP_CACHE["ok"] = code == 0 and bool(out)
-        _WINDOW_DUMP_CACHE["text"] = out or ""
-    if not _WINDOW_DUMP_CACHE.get("ok"):
-        return None
-
-    text = str(_WINDOW_DUMP_CACHE.get("text", "") or "")
-    lines = text.splitlines()
-    pkg_low = pkg.lower()
-    blocks = []
-    cur = []
-    for line in lines:
-        low = line.lower()
-        if "window #" in low or "window{" in low or "windowstate{" in low:
-            if cur:
-                blocks.append(cur)
-            cur = [line]
-        elif cur:
-            cur.append(line)
-    if cur:
-        blocks.append(cur)
-
-    def frames_from_block(block):
-        joined = "\n".join(block)
-        out = []
-        patterns = [
-            r"\bmFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
-            r"\bframe=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
-            r"\bFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
-            r"\bmBounds=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)",
-        ]
-        for pat in patterns:
-            for m in re.finditer(pat, joined):
-                try:
-                    x1, y1, x2, y2 = [int(v) for v in m.groups()]
-                except Exception:
-                    continue
-                if x2 > x1 and y2 > y1 and (x2 - x1) >= 120 and (y2 - y1) >= 100:
-                    out.append([x1, y1, x2, y2])
-        return out
-
-    candidates = []
-    for block in blocks:
-        header = " ".join(block[:3]).lower()
-        if pkg_low not in header:
-            continue
-        for rect in frames_from_block(block):
-            area = max(1, (rect[2] - rect[0]) * (rect[3] - rect[1]))
-            candidates.append((area, rect))
-    if not candidates:
-        return None
-
-    # A package can expose child/dialog windows in addition to the main floating
-    # frame. Prefer the largest sane exact-package frame; later screenshot code
-    # clamps it to the real display bounds.
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return list(candidates[0][1])
-
-
-def _live_window_press_hold_visual_detail(pkg, cfg, force=False):
-    """Strict Press-and-hold visual signal inside CURRENT exact-package window.
-
-    Detection/status only. No input is emitted here.
-    """
-    rect = _current_window_rect_for_package(pkg, cfg, force=force)
-    if not rect:
-        return None, None
-    shared = _capture_loading_visual_frame(cfg, force=force)
-    frame = shared.get("frame") if isinstance(shared, dict) else None
-    if not frame:
-        return None, rect
-
-    try:
-        width = int(frame["width"]); height = int(frame["height"])
-        l, t, r, b = [int(v) for v in rect]
-    except Exception:
-        return None, rect
-    l = max(0, min(width - 1, l)); r = max(l + 1, min(width, r))
-    t = max(0, min(height - 1, t)); b = max(t + 1, min(height, b))
-    rect = [l, t, r, b]
-    if (r - l) < 120 or (b - t) < 100:
-        return None, rect
-
-    metrics = _visual_cell_metrics(frame, rect)
-    bounds = _verification_visual_button_bounds(frame, rect, "press_and_hold")
-    try:
-        white_min = float(cfg.get("captcha_visual_press_hold_min_white_ratio", 0.58) or 0.58)
-    except Exception:
-        white_min = 0.58
-    white_min = max(0.45, min(0.90, white_min))
-    white_ratio = float(metrics.get("white_ratio", 0.0) or 0.0)
-    strong = False
-    if bounds:
-        try:
-            bw = int(bounds[2]) - int(bounds[0])
-            strong = bool(bw >= int((r - l) * 0.35) and white_ratio >= white_min)
-        except Exception:
-            strong = False
-    if not strong:
-        return None, rect
-
-    x1, y1, x2, y2 = [int(v) for v in bounds]
-    loc = {
-        "kind": "press_and_hold",
-        "bounds": [x1, y1, x2, y2],
-        "center": [(x1 + x2) // 2, (y1 + y2) // 2],
-        "source": "visual_blue_live_window",
-        "relative_bounds": [x1 - l, y1 - t, x2 - l, y2 - t],
-        "relative_center": [((x1 + x2) // 2) - l, ((y1 + y2) // 2) - t],
-        "cell_rect": list(rect),
-    }
-    detail = {
-        "title": "Roblox Verification",
-        "text": f"live-window visual white={white_ratio:.3f} kind=press_and_hold",
-        "reason": "android_exact_package_live_window_visual_captcha",
-        "hits": ["visual verification panel", "blue press-and-hold button"],
-        "visual_kind": "press_and_hold",
-        "visual_metrics": dict(metrics, press_hold_strong=True, press_hold_bounds=list(bounds), rect=list(rect)),
-        "evidence_source": "visual_blue_live_window",
-    }
-    return (loc, detail), rect
-
-
 def _kill_exact_package_pids(pkg, pids, signal_name, cfg):
     """Kill listed PIDs only after re-validating each PID's exact package name."""
     if not pids:
@@ -8856,9 +8721,6 @@ def _ensure_rejoin_only_defaults(cfg):
         "rejoin_only_stale_seconds": 300,
         "rejoin_only_state_max_valid_age_seconds": 86400,
         "rejoin_only_post_open_grace_seconds": 300,
-        "rejoin_only_visual_detection_enabled": True,
-        "rejoin_only_loading_scan_seconds": 300,
-        "rejoin_only_visual_scan_interval_seconds": 15,
     }
     for key, value in defaults.items():
         if key not in cfg:
@@ -16359,7 +16221,7 @@ def evaluate_package_health(tab, cfg, rt_tab, mode="market", hcfg=None, prof=Non
             clear_hold(pkg)
     visible_window = None
     visible_note = ""
-    if raw_alive:
+    if raw_alive and not _watchdog_active:
         visible_window, visible_note = package_visible_window(pkg, cfg)
 
     visible_home = None
@@ -18572,6 +18434,24 @@ def roblox_cookie_moderation_detection(cookie, user_id):
 # dashboard cycle. uiautomator is relatively expensive, so never run it once per
 # clone. The cache is also important for consistency: A/B/C/D are judged from the
 # same screen moment.
+# The CLI runs one foreground mode at a time. Include worker threads and
+# nested modes (Booster runs Hatcher), without persisting a config override.
+_watchdog_active = False
+
+
+def _without_watchdog_scans(run):
+    @functools.wraps(run)
+    def wrapped(*args, **kwargs):
+        global _watchdog_active
+        previous = _watchdog_active
+        _watchdog_active = True
+        try:
+            return run(*args, **kwargs)
+        finally:
+            _watchdog_active = previous
+    return wrapped
+
+
 _ANDROID_UI_SNAPSHOT_CACHE = {
     "ts": 0,
     "by_pkg": {},
@@ -18622,6 +18502,8 @@ def capture_android_ui_snapshot(cfg, force=False):
     retained for the explicit/manual CAPTCHA test path, where an unscoped note is
     useful, but it is never broadcast to multiple clone packages.
     """
+    if _watchdog_active:
+        return {"ts": 0, "by_pkg": {}, "all_text": [], "text_nodes": [], "error": "manual only"}
     global _ANDROID_UI_SNAPSHOT_CACHE
 
     ui_needed = (
@@ -19288,6 +19170,8 @@ def verification_action_location(pkg, cfg, challenge_detail=None, force=False):
     UI hierarchy bounds are preferred. Screenshot color/geometry is a fallback
     inside the exact saved Option-16 cell. No tap/hold/swipe is issued here.
     """
+    if _watchdog_active:
+        return None
     pkg = str(pkg or "")
     exact = _verification_action_node_location(pkg, cfg, force=force)
     if exact:
@@ -19746,6 +19630,8 @@ _LOADING_VISUAL_FRAME_CACHE = {
 
 def _capture_loading_visual_frame(cfg, force=False):
     """One in-memory screencap shared by loading CAPTCHA and face-lock checks."""
+    if _watchdog_active:
+        return {"ts": 0, "frame": None, "error": "manual only"}
     global _LOADING_VISUAL_FRAME_CACHE
     t = now()
     captcha_seconds = max(10, int(cfg.get("captcha_visual_scan_seconds", 15) or 15))
@@ -19776,6 +19662,8 @@ _VISUAL_CAPTCHA_CONFIRM = {}
 
 def _capture_screencap_raw(cfg, timeout=10):
     """Capture Android raw framebuffer bytes in memory; no temporary image file."""
+    if _watchdog_active:
+        return None, "manual only"
     try:
         cmd = ["su", "-c", "screencap"] if cfg.get("use_su", True) else ["screencap"]
         p = subprocess.run(
@@ -19900,6 +19788,8 @@ def _loading_visual_rect_for_package(pkg, cfg):
 
 def capture_visual_captcha_snapshot(cfg, force=False):
     """Analyze one shared raw screenshot using package-scoped clone rectangles."""
+    if _watchdog_active:
+        return {"ts": 0, "raw_candidates": {}, "metrics": {}, "error": "manual only"}
     global _VISUAL_CAPTCHA_CACHE
     if not cfg.get("captcha_visual_detection_enabled", True) and not force:
         return _VISUAL_CAPTCHA_CACHE
@@ -19987,6 +19877,8 @@ def capture_visual_captcha_snapshot(cfg, force=False):
 
 def visual_captcha_detail(pkg, cfg, force=False, bypass_confirm=False):
     """Return a confirmed package-scoped screenshot challenge signal."""
+    if _watchdog_active:
+        return None
     snapshot = capture_visual_captcha_snapshot(cfg, force=force)
     pkg = str(pkg or "")
     metrics = (snapshot.get("metrics") or {}).get(pkg) or {}
@@ -20124,6 +20016,8 @@ def _face_lock_cell_metrics(frame, rect):
 
 def capture_visual_face_lock_snapshot(cfg, force=False):
     """Capture one raw screenshot and analyze all configured clone cells."""
+    if _watchdog_active:
+        return {"ts": 0, "raw_candidates": {}, "metrics": {}, "error": "manual only"}
     global _FACE_LOCK_VISUAL_CACHE
     if not cfg.get("face_lock_visual_detection_enabled", True) and not force:
         return _FACE_LOCK_VISUAL_CACHE
@@ -20185,6 +20079,8 @@ def clear_visual_face_lock_confirmation(pkg):
 
 def visual_face_lock_detail(pkg, cfg, force=False, bypass_confirm=False):
     """Return a confirmed package-scoped Account Locked visual signal."""
+    if _watchdog_active:
+        return None
     snapshot = capture_visual_face_lock_snapshot(cfg, force=force)
     pkg = str(pkg or "")
     metrics = (snapshot.get("metrics") or {}).get(pkg) or {}
@@ -20422,6 +20318,8 @@ def _join_error_cell_metrics(frame, rect):
 
 
 def capture_visual_join_error_snapshot(cfg, force=False):
+    if _watchdog_active:
+        return {"ts": 0, "raw_candidates": {}, "metrics": {}, "error": "manual only"}
     global _JOIN_ERROR_VISUAL_CACHE
     if not cfg.get("join_error_529_visual_fallback_enabled", True) and not force:
         return _JOIN_ERROR_VISUAL_CACHE
@@ -20457,6 +20355,8 @@ def capture_visual_join_error_snapshot(cfg, force=False):
 
 
 def visual_join_error_detail(pkg, cfg, force=False, bypass_confirm=False):
+    if _watchdog_active:
+        return None
     snapshot = capture_visual_join_error_snapshot(cfg, force=force)
     pkg = str(pkg or "")
     metrics = (snapshot.get("metrics") or {}).get(pkg) or {}
@@ -23766,6 +23666,7 @@ def api_check_package(package, cache=None, cfg=None):
     else:
         print(col(f"  {package}: Unknown status: {status}", RED))
 
+@_without_watchdog_scans
 def _nomo_start_market_rejoin_original(cfg):
     global _STOP_REQUESTED
     _STOP_REQUESTED = False
@@ -25614,6 +25515,7 @@ def _booster_hatcher_dashboard_adapter(
 
 
 
+@_without_watchdog_scans
 def start_booster_safe_rejoiner(main_cfg=None):
     """Shared keep-alive start with Booster-only output adapters."""
     cfg = dict(load_config())
@@ -27710,6 +27612,7 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
     print(col("  Type Q + ENTER to stop / return to Hatching Mode menu", DIM))
 
 
+@_without_watchdog_scans
 def start_hatcher_reporter(main_cfg=None):
     """Hatcher mode loop."""
     cfg = dict(load_config())
@@ -28408,6 +28311,7 @@ def should_queue_hatcher_teleport_rejoin(rt_tab, hcfg, cfg, problem_code):
 
     return True, "queue rejoin"
 
+@_without_watchdog_scans
 def start_hatcher_safe_rejoiner(main_cfg=None):
     global _STOP_REQUESTED
     _STOP_REQUESTED = False
@@ -28683,121 +28587,6 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             background_fresh = hatcher_background_fresh_wait_status(
                 tab, rt_tab, state, cfg
             )
-
-            # V4.81.159: do not let a post-open background-fresh cosmetic hide a
-            # CURRENT strong Press-and-hold Security sheet. evaluate_package_health()
-            # already has a conservative over-fresh visual pass, but its screenshot
-            # cache can still describe the previous frame while a floating WebView
-            # renders. One forced fresh STRICT visual probe here is display/recovery
-            # arbitration only; it does not dispatch any synthetic input.
-            _health_bad_now = str((health or {}).get("bad") or "").strip().lower()
-            _health_status_now = str((health or {}).get("status") or "").strip().lower()
-            _skip_force_visual = _health_bad_now in {
-                "ui_challenge", "challenge", "stale_press_hold",
-                "face_lock", "face_lock_candidate", "account_banned", "banned",
-                "manual_login", "process_unknown", "disconnect", "roblox_home",
-            }
-            if alive and not _skip_force_visual and _health_status_now in {
-                "", "online", "ingame", "loading", "stale", "no state"
-            }:
-                # V4.81.160: first accept only an EXACT-package accessibility action
-                # node. This survives a moved floating window without trusting shared
-                # com.roblox aliases or unscoped screenshot color.
-                try:
-                    _forced_loc = verification_action_location(pkg, cfg, force=True)
-                except Exception:
-                    _forced_loc = None
-                _forced_exact = bool(
-                    isinstance(_forced_loc, dict)
-                    and str(_forced_loc.get("kind") or "") == "press_and_hold"
-                    and str(_forced_loc.get("source") or "").startswith("uiautomator")
-                )
-                try:
-                    _forced_visual = None if _forced_exact else visual_captcha_detail(pkg, cfg, force=True)
-                except Exception:
-                    _forced_visual = None
-                _forced_kind = str((_forced_visual or {}).get("visual_kind") or "")
-                _forced_metrics = (
-                    ((_forced_visual or {}).get("visual_metrics") or {})
-                    if isinstance(_forced_visual, dict) else {}
-                )
-                _forced_visual_strong = bool(
-                    isinstance(_forced_visual, dict)
-                    and _forced_kind == "press_and_hold"
-                    and bool(_forced_metrics.get("press_hold_strong"))
-                )
-
-                # V4.81.161: if the saved Option-16 rectangle no longer contains
-                # the App-Cloner window, use WindowManager's CURRENT exact-package
-                # frame for one strict visual arbitration pass. This path is display/
-                # recovery state only and never dispatches verification input.
-                _forced_live_visual = False
-                if not _forced_exact and not _forced_visual_strong:
-                    try:
-                        _live_result, _live_rect = _live_window_press_hold_visual_detail(
-                            pkg, cfg, force=True
-                        )
-                    except Exception:
-                        _live_result, _live_rect = None, None
-                    if _live_result:
-                        try:
-                            _forced_loc, _forced_visual = _live_result
-                        except Exception:
-                            _forced_loc, _forced_visual = None, None
-                        _forced_live_visual = bool(_forced_loc and _forced_visual)
-                        if _forced_live_visual:
-                            _forced_kind = "press_and_hold"
-                            _forced_metrics = ((_forced_visual or {}).get("visual_metrics") or {})
-                            _forced_visual_strong = True
-
-                if _forced_exact or _forced_visual_strong:
-                    if not _forced_exact and not _forced_live_visual:
-                        try:
-                            _forced_loc = verification_action_location(
-                                pkg, cfg, challenge_detail=_forced_visual, force=True
-                            )
-                        except Exception:
-                            _forced_loc = None
-                    if _forced_loc:
-                        store_verification_action_location(rt_tab, _forced_loc)
-                    _forced_note = verification_action_display_note(
-                        rt_tab, fallback="Verification · Press and hold"
-                    )
-                    _forced_detail = (
-                        {
-                            "title": "Roblox Verification",
-                            "text": "exact package Press-and-hold action node",
-                            "reason": "android_exact_package_press_hold_action",
-                            "hits": ["press and hold"],
-                            "evidence_source": str((_forced_loc or {}).get("source") or "uiautomator"),
-                        }
-                        if _forced_exact
-                        else dict(_forced_visual or {})
-                    )
-                    health = dict(health or {})
-                    health.update({
-                        "alive": True,
-                        "fresh": False,
-                        "clean_fresh": False,
-                        "status": "Verification",
-                        "note": _forced_note,
-                        "bad": "ui_challenge",
-                        "visible_window": True,
-                        "ui_challenge_detail": _forced_detail,
-                    })
-                    _forced_sig = "|".join([
-                        str((_forced_loc or {}).get("kind") or "press_and_hold"),
-                        ",".join(str(v) for v in ((_forced_loc or {}).get("center") or [])),
-                        str((_forced_loc or {}).get("source") or (_forced_detail or {}).get("evidence_source") or "visual"),
-                    ])
-                    if str(rt_tab.get("hatcher_forced_press_hold_last_sig") or "") != _forced_sig:
-                        rt_tab["hatcher_forced_press_hold_last_sig"] = _forced_sig
-                        rt_tab["hatcher_forced_press_hold_seen_at"] = now()
-                        log_activity(
-                            "current Press-and-hold overrides Hatcher Loading/background-fresh state "
-                            + f"[{str((_forced_loc or {}).get('source') or 'visual')}]",
-                            pkg, CYAN,
-                        )
 
             # V4.81.75: nonblocking replacement for the solver probe that used
             # to live inside wait_until_fresh_after_open(). A peer Face Lock does
@@ -49914,7 +49703,7 @@ def test_visual_captcha_layout(cfg):
         pause()
         return
     captcha = capture_visual_captcha_snapshot(cfg, force=True)
-    face = capture_visual_face_lock_snapshot(cfg, force=False)
+    face = capture_visual_face_lock_snapshot(cfg, force=True)
     width = captcha.get("width", 0) or face.get("width", 0)
     height = captcha.get("height", 0) or face.get("height", 0)
     print(f"Screen: {width}x{height}")
@@ -49949,11 +49738,10 @@ def layout_visual_menu(cfg):
         cfg = load_config()
         clear()
         banner("FLOATING LAYOUT / VISUAL DETECTOR", cfg)
-        enabled = bool(cfg.get("captcha_visual_detection_enabled", False))
         mapped = len(cfg.get("visual_layout_cells") or {})
         template = str(cfg.get("visual_layout_template", "auto") or "auto")
         print(f"Selected grid : {col(template, CYAN)}")
-        print(f"Visual detector: {col('Enable' if enabled else 'Disable', GREEN if enabled else RED)}")
+        print("Visual checks are manual only. Watchdogs do not scan the screen.")
         print(f"Mapped packages: {mapped}")
         print("")
         rows = [
@@ -49961,12 +49749,11 @@ def layout_visual_menu(cfg):
             ("2", "Preview selected layout", CYAN, WHITE),
             ("3", "Apply layout once + save detector rectangles", GREEN, WHITE),
             ("4", "Test CAPTCHA + face-lock detector once", CYAN, WHITE),
-            ("5", "Enable/disable visual detector", YELLOW, WHITE),
             ("6", "Clear saved detector rectangles", RED, WHITE),
             ("0", "Back", RED, WHITE),
         ]
         draw_boxed_menu(rows, cfg)
-        choice = read_menu_choice("\nOption: ", valid={"0", "1", "2", "3", "4", "5", "6"})
+        choice = read_menu_choice("\nOption: ", valid={"0", "1", "2", "3", "4", "6"})
         if choice == "0":
             return
         if choice == "1":
@@ -49985,15 +49772,6 @@ def layout_visual_menu(cfg):
             apply_captcha_safe_layout(cfg)
         elif choice == "4":
             test_visual_captcha_layout(cfg)
-        elif choice == "5":
-            if not cfg.get("visual_layout_cells"):
-                print(col("Apply the layout once so package rectangles are known.", RED))
-                pause()
-                continue
-            new_state = not enabled
-            cfg["captcha_visual_detection_enabled"] = new_state
-            cfg["face_lock_visual_detection_enabled"] = new_state
-            save_config(cfg)
         elif choice == "6":
             if input("Type CLEAR to remove saved detector rectangles: ").strip() == "CLEAR":
                 cfg["visual_layout_cells"] = {}
@@ -50110,59 +49888,6 @@ def _rejoin_only_open(tab, cfg, reason, hard=True):
 
 
 
-def _rejoin_only_loading_visual(tab, cfg, item, current_time):
-    if not cfg.get("rejoin_only_visual_detection_enabled", True):
-        return None
-    opened_at = int(item.get("opened_at", 0) or 0)
-    if opened_at <= 0:
-        return None
-    scan_window = max(30, int(cfg.get("rejoin_only_loading_scan_seconds", 300) or 300))
-    if current_time - opened_at > scan_window:
-        return None
-    scan_every = max(10, int(cfg.get("rejoin_only_visual_scan_interval_seconds", 15) or 15))
-    last_scan = int(item.get("last_visual_scan", 0) or 0)
-    if current_time - last_scan < scan_every:
-        return None
-    item["last_visual_scan"] = current_time
-
-    challenge_fn = globals().get("ui_login_challenge_detection")
-    if callable(challenge_fn):
-        try:
-            hit, detail = challenge_fn(tab, cfg)
-            if hit is True:
-                return "CAPTCHA / LOGIN HOLD", str(detail or "challenge detected")
-        except Exception:
-            pass
-
-    pkg = str(tab.get("package") or "")
-    text_fn = globals().get("android_ui_text_for_package")
-    if callable(text_fn):
-        try:
-            texts, _ = text_fn(pkg, cfg, force=False)
-            low = "\n".join(str(x) for x in (texts or [])).lower()
-            face_terms = [
-                "face verification", "facial verification", "verify your face",
-                "take a selfie", "identity verification", "camera permission",
-                "camera access", "verify your age",
-            ]
-            hits = [term for term in face_terms if term in low]
-            if hits:
-                return "FACE LOCK HOLD", ", ".join(hits[:3])
-        except Exception:
-            pass
-
-    disconnect_fn = globals().get("android_disconnect_ui_detail")
-    if callable(disconnect_fn):
-        try:
-            detail = disconnect_fn(pkg, cfg)
-            if detail:
-                text = str(detail.get("code") or detail.get("hits") or "disconnect")
-                return "DISCONNECTED", text
-        except Exception:
-            pass
-    return None
-
-
 def _rejoin_only_poll_stop():
     try:
         if globals().get("_STOP_REQUESTED", False):
@@ -50206,6 +49931,7 @@ def _rejoin_only_print_dashboard(rows, cfg):
     print("")
 
 
+@_without_watchdog_scans
 def start_rejoin_only(cfg):
     """Run the generic package/link watchdog."""
     global _STOP_REQUESTED
@@ -50277,16 +50003,6 @@ def start_rejoin_only(cfg):
             elif int(item.get("dead_since", 0) or 0) <= 0:
                 item["dead_since"] = current_time
 
-            visual = _rejoin_only_loading_visual(tab, cfg, item, current_time)
-            if visual:
-                visual_status, detail = visual
-                if "HOLD" in visual_status:
-                    item["hold_reason"] = visual_status
-                    item["hold_detail"] = detail
-                elif visual_status == "DISCONNECTED":
-                    item["disconnect_detail"] = detail
-                    item["disconnect_seen_at"] = current_time
-
             hold_reason = str(item.get("hold_reason") or "")
             last_open = int(item.get("last_open", 0) or 0)
             opened_at = int(item.get("opened_at", 0) or 0)
@@ -50307,11 +50023,7 @@ def start_rejoin_only(cfg):
                 else:
                     status = f"dead {dead_for}s"
             else:
-                disconnect_seen = int(item.get("disconnect_seen_at", 0) or 0)
-                if disconnect_seen and current_time - disconnect_seen <= 60 and can_reopen:
-                    actions.append((tab, item, "native disconnect", True))
-                    status = "queued: disconnect"
-                elif use_state and state is not None and state_age <= max_state_age:
+                if use_state and state is not None and state_age <= max_state_age:
                     if state_age > stale_seconds and not in_grace and can_reopen:
                         actions.append((tab, item, f"state stale {state_age}s", True))
                         status = "queued: stale"
@@ -50386,7 +50098,6 @@ def start_rejoin_only(cfg):
                 ok, note = _rejoin_only_open(tab, cfg, reason, hard=hard)
                 item["last_open"] = now()
                 item["opened_at"] = now()
-                item["last_visual_scan"] = 0
                 item["disconnect_seen_at"] = 0
                 item["disconnect_detail"] = ""
                 item["hold_reason"] = ""
@@ -50534,8 +50245,6 @@ def rejoin_only_settings_menu(cfg):
         print(f"4. Delay between opens: {cfg.get('rejoin_only_delay_between_open_seconds')}s")
         print(f"5. State heartbeat: {'ON' if cfg.get('rejoin_only_use_state_heartbeat') else 'OFF'}")
         print(f"6. State stale threshold: {cfg.get('rejoin_only_stale_seconds')}s")
-        print(f"7. Loading visual detection: {'ON' if cfg.get('rejoin_only_visual_detection_enabled') else 'OFF'}")
-        print(f"8. Loading visual window: {cfg.get('rejoin_only_loading_scan_seconds')}s")
         print("9. Clear CAPTCHA / face-lock holds")
         print("0. Back")
         ch = input("\nChoose: ").strip()
@@ -50548,7 +50257,6 @@ def rejoin_only_settings_menu(cfg):
             "3": ("rejoin_only_min_reopen_seconds", 15),
             "4": ("rejoin_only_delay_between_open_seconds", 0),
             "6": ("rejoin_only_stale_seconds", 60),
-            "8": ("rejoin_only_loading_scan_seconds", 30),
         }
         if ch in numeric:
             key, minimum = numeric[ch]
@@ -50561,9 +50269,6 @@ def rejoin_only_settings_menu(cfg):
                 time.sleep(1)
         elif ch == "5":
             cfg["rejoin_only_use_state_heartbeat"] = not bool(cfg.get("rejoin_only_use_state_heartbeat", False))
-            save_config(cfg)
-        elif ch == "7":
-            cfg["rejoin_only_visual_detection_enabled"] = not bool(cfg.get("rejoin_only_visual_detection_enabled", True))
             save_config(cfg)
         elif ch == "9":
             runtime = _rejoin_only_load_runtime()
@@ -52059,7 +51764,6 @@ def delta_key_restart_packages(cfg, packages):
                     item["last_open"] = opened_at
                     item["opened_at"] = opened_at
                     item["status"] = "Delta key restart"
-                    item["last_visual_scan"] = 0
 
         results.append((package, ok, note))
         if index + 1 < len(packages) and delay > 0:
@@ -52314,9 +52018,8 @@ def delta_key_auto_monitor_tick(cfg, safe_to_act=True):
     """One non-blocking expiry/key-renewal state-machine tick.
 
     This function is called by the normal Market/Hatcher/Booster/Rejoin Only
-    loops. It performs no screenshots while the stored key is valid. At expiry,
-    only one alive clone with a saved Option 16 rectangle is sampled. Automatic
-    clicks require two verified template matches and never bootstrap blindly.
+    loops. Watchdogs can finish pending work, but expiry that requires
+    a screen check must be handled manually through Option 19.
     """
     global _DELTA_KEY_AUTO_LAST_TICK, _DELTA_KEY_RUNTIME_CORRUPT_LOG_AT
 
@@ -52504,6 +52207,14 @@ def delta_key_auto_monitor_tick(cfg, safe_to_act=True):
     if expires_at <= 0:
         return "expiry_unknown"
 
+    # Never open a bootstrap window for a panel we cannot scan.
+    if _watchdog_active:
+        if state != "manual_renewal_required":
+            runtime["state"] = "manual_renewal_required"
+            save_delta_key_runtime(runtime)
+            _delta_key_auto_log("Key expired. Stop monitoring and use Option 19 for manual renewal.", color_code=YELLOW)
+        return "manual_renewal_required"
+
     # Expiry reached: do not create a new link until Delta itself exposes the
     # panel. Missing template means automatic tapping remains disabled.
     template = load_delta_key_panel_template()
@@ -52682,6 +52393,8 @@ def delta_key_auto_should_pause_rejoin(result, cfg=None):
         return False
 
     result = str(result or "")
+    if result == "manual_renewal_required":
+        return False
     direct_hold_results = {
         "restart_deferred",
         "restarted",
