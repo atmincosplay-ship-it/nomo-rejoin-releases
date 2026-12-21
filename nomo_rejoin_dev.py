@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# V4.81.171 — Reduce Hatcher process polling and repeated state and config reads.
+#
 # V4.81.170 — Guarded five-minute fallback after failed activity recovery.
 #
 # V4.81.169 — Reopen missing Hatcher activities without stopping live processes.
@@ -2391,7 +2393,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.170"
+__version__ = "V4.81.171"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -7931,7 +7933,7 @@ def _state_folder_candidates(folder):
     return out
 
 
-def _freshest_state_file(folder):
+def _freshest_state_file(folder, timestamps=None):
     """Return the newest *_state.json across new and legacy state folders."""
     try:
         best, best_ts = None, -1
@@ -7944,6 +7946,8 @@ def _freshest_state_file(folder):
                     ts = int(d.get("ts", 0) or 0)
                 except Exception:
                     ts = int(f.stat().st_mtime)
+                if timestamps is not None and ts > 0:
+                    timestamps[f] = ts
                 if ts > best_ts:
                     best, best_ts = f, ts
         return best
@@ -7971,6 +7975,8 @@ def _state_file_freshness(path):
 
 
 def _path_is_under(path_value, root_value):
+    if not path_value or not root_value:
+        return False
     try:
         path = Path(str(path_value or "")).resolve(strict=False)
         root = Path(str(root_value or "")).resolve(strict=False)
@@ -8070,8 +8076,10 @@ def normalize_delta_global_mappings(cfg):
     return changed
 
 
-def delta_mapping_conflict_for_tab(tab):
-    if not is_delta_global_tab(tab):
+def delta_mapping_conflict_for_tab(tab, *, delta=None):
+    if delta is None:
+        delta = is_delta_global_tab(tab)
+    if not delta:
         return False
     if bool(tab.get("delta_mapping_conflict", False)):
         return True
@@ -8340,7 +8348,7 @@ def apply_delta_package_mapping(cfg, package, username, source_name):
 
 
 
-def resolve_state_path(tab):
+def resolve_state_path(tab, *, delta=None, shared=None):
     """Return exact Delta state; preserve legacy fallback elsewhere."""
     raw = str(tab.get("stat_file", "") or "")
     if not raw:
@@ -8349,11 +8357,15 @@ def resolve_state_path(tab):
     configured = Path(raw)
     user = tab.get("user_name") or tab.get("username") or ""
 
-    if is_delta_global_tab(tab):
+    if delta is None:
+        delta = is_delta_global_tab(tab)
+    if delta:
         exact = delta_global_state_path(user)
         return exact if exact is not None else configured
 
-    if is_shared_global_executor_tab(tab):
+    if shared is None:
+        shared = is_shared_global_executor_tab(tab)
+    if shared:
         if user:
             return configured.parent / f"{_sanitize_state_name(user)}_state.json"
         return configured
@@ -8366,14 +8378,22 @@ def resolve_state_path(tab):
             folder / f"{safe}_state.json" for folder in folders
         ]
 
-    freshest = _freshest_state_file(configured.parent)
+    # Keep timestamp comparisons local to this read. Always read the chosen
+    # file again through the stable reader and retry incomplete writes there.
+    timestamps = {}
+    freshest = _freshest_state_file(configured.parent, timestamps)
+
+    def freshness(path):
+        if path not in timestamps:
+            timestamps[path] = _state_file_freshness(path)
+        return timestamps[path]
+
     existing_per_user = [p for p in per_user_candidates if p.exists()]
     if existing_per_user:
-        per_user = max(existing_per_user, key=_state_file_freshness)
+        per_user = max(existing_per_user, key=freshness)
         if (
             freshest is None
-            or _state_file_freshness(per_user)
-            >= _state_file_freshness(freshest)
+            or freshness(per_user) >= freshness(freshest)
         ):
             return per_user
 
@@ -8519,10 +8539,12 @@ def _read_state_json_stable(path, attempts=3, delay_seconds=0.04):
 
 
 def read_state(tab):
-    if delta_mapping_conflict_for_tab(tab):
+    delta = is_delta_global_tab(tab)
+    if delta_mapping_conflict_for_tab(tab, delta=delta):
         return None, "Delta mapping conflict"
 
-    path = resolve_state_path(tab)
+    shared = not delta and is_shared_global_executor_tab(tab)
+    path = resolve_state_path(tab, delta=delta, shared=shared)
 
     if path is None or not path.exists():
         return None, "missing"
@@ -8530,7 +8552,7 @@ def read_state(tab):
     try:
         data = _read_state_json_stable(path)
 
-        if is_delta_global_tab(tab) or is_shared_global_executor_tab(tab):
+        if delta or shared:
             expected = _usable_detected_username(
                 tab.get("user_name") or tab.get("username")
             )
@@ -8541,7 +8563,7 @@ def read_state(tab):
                 and _sanitize_state_name(expected).lower()
                 != _sanitize_state_name(actual).lower()
             ):
-                label = "Delta" if is_delta_global_tab(tab) else "Executor"
+                label = "Delta" if delta else "Executor"
                 return None, (
                     f"{label} username mismatch: expected {expected}, "
                     f"found {actual}"
@@ -26546,7 +26568,8 @@ def annotate_hatcher_sessions(rows, tabs, states):
 
 
 def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg=""):
-    clear()
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[H\033[2J")
     w = term_width(cfg)
     banner("HATCHER MODE", cfg, CYAN)
     up = format_uptime(now() - session_start)
@@ -27301,6 +27324,21 @@ def should_queue_hatcher_teleport_rejoin(rt_tab, hcfg, cfg, problem_code):
 
     return True, "queue rejoin"
 
+def _hatcher_process_status(core, pkg, state):
+    """Reuse only positive process evidence corroborated by a newer heartbeat."""
+    sampled = int(_PROC_CACHE.get("ts") or 0)
+    current = now()
+    if (not core.waiting_package and not core.has_work()
+            and _PROC_CACHE.get("ok") and 0 <= current - sampled < 30
+            and state_timestamp_valid(state) and sampled < int(state["ts"]) <= current
+            and state.get("job_id") and not state.get("disconnected")
+            and state_is_clean_fresh(state, core.cfg, seconds=15)
+            and any(_process_name_matches_package(name, pkg)
+                    for name in _PROC_CACHE["names"])):
+        return "ALIVE", "recent process and newer heartbeat"
+    return package_alive_status(pkg, core.cfg)
+
+
 @_without_watchdog_scans
 def start_hatcher_safe_rejoiner(main_cfg=None):
     global _STOP_REQUESTED
@@ -27420,9 +27458,12 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
     last_msg = "not uploaded yet"
     last_report_at = 0
 
+    synced_names = {}
+
     def current_tabs():
         cur_hcfg = load_hatcher_config()
-        return cur_hcfg, [hatcher_profile_to_tab(p) for p in hatcher_profiles(cur_hcfg, enabled_only=True)]
+        return cur_hcfg, [hatcher_profile_to_tab(p, cur_hcfg, cfg)
+                          for p in hatcher_profiles(cur_hcfg, enabled_only=True)]
 
     # Optional network/API sync must not block the live hatcher watchdog. Manual
     # menu actions can still refresh usernames/permissions when needed.
@@ -27530,22 +27571,21 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
         open_queue[:] = [item for item in open_queue if item.get("confirmed_closed_only")
                          and item["tab"]["package"] in enabled]
         report_state_cache = {}
+        profiles = {p["package"]: p for p in hcfg["hatchers"] if p.get("enabled")}
+        for removed in synced_names.keys() - enabled:
+            del synced_names[removed]
 
         for tab in tabs:
             pkg = tab["package"]
             rt_tab = get_runtime_tab(rt, pkg)
             rt_tab["target"] = "hatcher"
 
-            process_status, process_note = package_alive_status(pkg, cfg)
-            raw_alive = process_status == "ALIVE"
             state, err = read_state(tab)
+            process_status, process_note = _hatcher_process_status(core, pkg, state)
+            raw_alive = process_status == "ALIVE"
             report_state_cache[pkg] = (state, err)
             alive = raw_alive or (state is not None and not state_disconnect_ui(state) and state_age_seconds(state) <= int(cfg.get("state_stale_seconds", 180) or 180))
-            prof = None
-            for p in hatcher_profiles(hcfg, enabled_only=True):
-                if p.get("package") == pkg:
-                    prof = p
-                    break
+            prof = profiles.get(pkg)
             health = evaluate_package_health(
                 tab, cfg, rt_tab, mode="hatcher", hcfg=hcfg, prof=prof,
                 raw_alive=alive, state=state, err=err,
@@ -27559,9 +27599,13 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             if state:
                 detected_user = _usable_detected_username(state.get("username"))
                 if detected_user:
-                    display_user, _ = sync_detected_username_for_package(
-                        hcfg, pkg, detected_user, tab=tab, source="state"
-                    )
+                    previous, checked = synced_names.get(pkg, (None, 0))
+                    if (previous != detected_user or display_user != detected_user
+                            or time.monotonic() - checked >= 60):
+                        display_user, _ = sync_detected_username_for_package(
+                            hcfg, pkg, detected_user, tab=tab, source="state"
+                        )
+                        synced_names[pkg] = (display_user, time.monotonic())
 
                 pets = int(state.get("pet_count", 0) or 0)
                 eggs = int(state.get("egg_total", 0) or 0)
