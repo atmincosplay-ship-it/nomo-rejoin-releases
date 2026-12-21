@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# V4.81.172 — Option 17 Cloudflare UID groups and Hatcher registration.
+#
 # V4.81.171 — Reduce Hatcher process polling and repeated state and config reads.
 #
 # V4.81.170 — Guarded five-minute fallback after failed activity recovery.
@@ -2393,7 +2395,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.171"
+__version__ = "V4.81.172"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -30957,6 +30959,83 @@ def configure_exo_uid_groups_menu(cfg):
     pause()
 
 
+def _exo_registry(cfg):
+    """Read both role lists as one snapshot. Never infer a role from an empty response."""
+    by_uid, names = {}, {}
+    for role in ("hatcher", "market"):
+        data, err = cloudflare_request(cfg, "GET", f"/accounts?role={role}&limit=1000")
+        if err or not isinstance(data, dict) or data.get("ok") is False:
+            raise ValueError(f"Cannot read Cloudflare {role} accounts. Check Worker support and settings.")
+        rows = data.get("accounts")
+        if not isinstance(rows, list) or len(rows) >= 1000 or data.get("has_more") or data.get("hasMore"):
+            raise ValueError(f"Incomplete {role} account list.")
+        for row in rows:
+            if not isinstance(row, dict) or row.get("role") != role:
+                raise ValueError(f"Worker must return explicit {role} roles.")
+            uid = str(row.get("user_id") or row.get("userId") or "").strip()
+            name = str(row.get("username") or "").strip()
+            if not re.fullmatch(r"[1-9][0-9]*", uid) or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+                raise ValueError("Invalid cloud account identity.")
+            item = dict(user_id=uid, username=name, role=role)
+            if by_uid.get(uid, item) != item or names.get(name.lower(), uid) != uid:
+                raise ValueError(f"Conflicting cloud identity for {name}.")
+            by_uid[uid] = item
+            names[name.lower()] = uid
+    return by_uid
+
+
+def _exo_cloud_menu(cfg, publish):
+    hcfg = load_hatcher_config()
+    registry = _hatcher_registry_cfg(cfg, hcfg)
+    accounts = _exo_registry(registry)
+    if publish:
+        enabled = {p["package"] for p in hatcher_profiles(hcfg, enabled_only=True)}
+        packages = sorted(enabled.intersection(get_installed_packages()))
+        rows, skipped = _resolve_exo_group_identities(cfg, packages)
+        for pkg, reason in skipped:
+            print(pkg, reason)
+        pending = []
+        known = {a["username"].lower() for a in accounts.values()}
+        local_market = _load_exo_uid_groups()["market"]
+        for row in rows:
+            if row["identity_source"] != "live_cookie_api":
+                print("Skipping unverified identity", row["pkg"])
+                continue
+            uid, name = str(row["uid"]), str(row["username"])
+            if not re.fullmatch(r"[1-9][0-9]*", uid) or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+                raise ValueError("Check the installed account identities.")
+            if uid in local_market or (uid in accounts and accounts[uid]["role"] == "market"):
+                print("Skipping Market account", name)
+                continue
+            if uid in accounts and accounts[uid]["username"].lower() == name.lower():
+                continue
+            if uid in accounts or name.lower() in known or any(p["user_id"] == uid for p in pending):
+                raise ValueError(f"Check conflicting identity for {name}.")
+            known.add(name.lower())
+            pending.append(dict(user_id=uid, username=name, role="hatcher",
+                                package_name=row["pkg"], source_name="nomo-exo"))
+            print("Hatcher", name, uid, row["pkg"], row["identity_source"])
+        if not pending:
+            print("No new Hatcher accounts to register.")
+            return
+        if input("Type REGISTER to publish the listed accounts to Cloudflare: ").strip() != "REGISTER":
+            return
+        ok, _, _ = cloudflare_register_accounts(registry, pending)
+        if not ok:
+            raise ValueError("Registration failed. Check the Worker before retrying.")
+        accounts = _exo_registry(registry)
+        for row in pending:
+            saved = accounts.get(row["user_id"], {})
+            if saved.get("role") != "hatcher" or saved.get("username", "").lower() != row["username"].lower():
+                raise ValueError("Registration could not be verified. Check Worker role support.")
+        print("Verified Hatcher registrations:", len(pending))
+    if not accounts:
+        raise ValueError("Registry empty. No file written.")
+    path = EXOTIC_MASTER_DEFAULT_IMPORT_ZIP.with_name("nomo_uid_groups.json")
+    save_json(path, {"accounts": list(accounts.values())})
+    print("Exported", len(accounts), "account names, UIDs and roles to", path)
+
+
 def _exotic_master_variant_for_uid(manifest, uid, local_groups=None):
     """Return (variant, template, source) using exact UID ownership only."""
     uid = str(uid or "").strip()
@@ -30966,6 +31045,13 @@ def _exotic_master_variant_for_uid(manifest, uid, local_groups=None):
         return "hatching", "file1_hatching.json", "local_uid"
     if uid in set(local_groups.get("market", set())):
         return "market", "file1_market.json", "local_uid"
+
+    if "cloud_accounts" in manifest:
+        role = manifest["cloud_accounts"].get(uid, {}).get("role")
+        if role in ("hatcher", "market"):
+            variant = "hatching" if role == "hatcher" else "market"
+            return variant, f"file1_{variant}.json", "cloud_uid"
+        return None, None, "unassigned"
 
     if uid in manifest["hatching"]:
         return "hatching", "file1_hatching.json", "master_uid"
@@ -30989,6 +31075,9 @@ def _exotic_master_install_plan(cfg, selected, manifest):
             row["uid"],
             local_groups,
         )
+        if not variant:
+            unresolved.append((row["pkg"], "No cloud role. Assign manually in 17 → 2."))
+            continue
         file1_obj = parsed.get(file1_name)
         gift = file1_obj.get("giftpets", {}) if isinstance(file1_obj, dict) else {}
 
@@ -31636,12 +31725,22 @@ def workspace_zip_tools_menu(cfg):
         print("4. Export current executor Workspace(s) -> timestamped ZIP")
         print("5. Show current executor Workspace paths")
         print("6. Show supported ZIP layouts")
+        print("7. Download Cloudflare UID groups for GAG Workspace")
+        print("8. Register installed enabled Hatchers and download UID groups")
         print("0. Back")
         drain_stdin()
         choice = clean_terminal_input(input("\nChoose: "))
 
         if choice == "0":
             return
+
+        if choice in ("7", "8"):
+            try:
+                _exo_cloud_menu(cfg, choice == "8")
+            except (ValueError, OSError) as exc:
+                print(col(str(exc), RED))
+            pause()
+            continue
 
         if choice == "1":
             selected = choose_packages_common(
@@ -31677,10 +31776,16 @@ def workspace_zip_tools_menu(cfg):
             local_groups = _load_exo_uid_groups()
             print(f"  Local Hatching UIDs  : {len(local_groups['hatching'])}")
             print(f"  Local Market UIDs    : {len(local_groups['market'])}")
-            print(col(
-                "  Rule: local exact UID > master exact UID > REST = MARKET",
-                CYAN,
-            ))
+            if input("Use live Cloudflare roles for this install? [y/N] ").strip().lower() in ("y", "yes"):
+                try:
+                    manifest["cloud_accounts"] = _exo_registry(_hatcher_registry_cfg(cfg, load_hatcher_config()))
+                except (ValueError, OSError) as exc:
+                    print(col(str(exc), RED))
+                    pause()
+                    continue
+                print("Manual UID assignments override cloud roles. Unknown UIDs are skipped.")
+            else:
+                print("Manual UID assignments override ZIP groups. Remaining UIDs use Market.")
             print(col(
                 "  Merge: MASTER wins; only existing pet UUID/team identity is preserved",
                 CYAN,
