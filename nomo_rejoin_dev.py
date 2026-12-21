@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# V4.81.167 — Show only installed profiles in the Hatcher / Booster private link picker.
+#
 # V4.81.166 — Removed local verification gestures and their retry/reopen logic.
 # Advanced 9 now only reports detections. Third-party CAPTCHA settings are unchanged.
 #
@@ -2383,7 +2385,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.166"
+__version__ = "V4.81.167"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10058,6 +10060,7 @@ def set_hatcher_servers(main_cfg=None):
         multi=True,
         include_discovered=False,
         configured_only=True,
+        installed_only=True,
     )
     if not selected:
         return
