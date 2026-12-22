@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.11 EVENT ONLY
+--       v3.12 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.11-event-only"
+Config.Version = "v3.12-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -1157,6 +1157,20 @@ local lastGoodEggs = {}
 local WRITE_SEQ = 0
 local SCRIPT_START = os.time()
 
+-- Evidence from this game only. A connected session can be behind Android Home.
+local function gameSessionSignal()
+    if not game:IsLoaded() or game.JobId == "" or game.PlaceId <= 0
+        or Players.LocalPlayer ~= LocalPlayer or LocalPlayer.Parent ~= Players then
+        return "no_game"
+    end
+    local character = LocalPlayer.Character
+    if not character or not character:IsDescendantOf(workspace) then return "loading" end
+    local network = game:FindService("NetworkClient")
+    if not network then return "unknown" end
+    if not network:FindFirstChildOfClass("ClientReplicator") then return "no_game" end
+    return "linked"
+end
+
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
@@ -1183,6 +1197,7 @@ local function buildState()
     local privateServerId, privateServerOwnerId, isPrivate, serverType = getServerInfo()
 
     local disconnected, disconnectTitle, disconnectText, disconnectCode, disconnectReason = false, "", "", "", ""
+    local signalOk, signal = pcall(gameSessionSignal)
     local promptTexts = serviceTexts
     local okDetect, d, title, text, code, reason = pcall(function()
         if #promptTexts == 0 then return false end
@@ -1219,6 +1234,7 @@ local function buildState()
 
     return {
         counter_version = Config.Version,
+        session_signal = signalOk and signal or "unknown",
 
         username = LocalPlayer.Name,
         user_id = tostring(LocalPlayer.UserId),

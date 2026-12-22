@@ -84,9 +84,9 @@ class PrivateLinkLaunch(unittest.TestCase):
         tabs = [{"package": p, "server_link": "same"} for p in self.packages]
         states = {p: ({"age": 1, "job_id": "one"}, None) for p in self.packages}
         states[self.packages[-1]][0].update(age=180, job_id="two")
-        for age, note in [(180, "Same server"), (1, "Different servers")]:
+        for age, note in [(180, "Job match"), (1, "Job split")]:
             states[self.packages[-1]][0]["age"] = age
-            rows = [{"pkg": p, "status": "Ingame", "note": "ok"} for p in self.packages]
+            rows = [{"pkg": p, "status": "Linked", "note": "ok"} for p in self.packages]
             app.annotate_hatcher_sessions(rows, tabs, states)
             self.assertEqual(rows[0]["note"], note)
             self.assertEqual(rows[-1]["note"], "ok" if age == 180 else note)

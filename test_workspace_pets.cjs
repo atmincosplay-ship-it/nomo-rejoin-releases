@@ -6,7 +6,7 @@ const assert=require('node:assert/strict');
   try {
     const p=await browser.newPage();
     await p.route('**/*',r=>r.request().url()==='http://localhost/'
-      ? r.fulfill({path:'GAG_Workspace_V9_22.html',contentType:'text/html'}) : r.abort());
+      ? r.fulfill({path:'GAG_Workspace_V9_26.html',contentType:'text/html'}) : r.abort());
     await p.goto('http://localhost/');
     const result=await p.evaluate(()=>{
       const premium='Festive Winter Stag', ordinary='Winter Stag';

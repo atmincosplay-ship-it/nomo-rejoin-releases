@@ -1,0 +1,57 @@
+const {chromium}=require('playwright');
+const assert=require('node:assert/strict');
+(async()=>{
+ const b=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'/usr/bin/chromium'});
+ try{
+ const p=await b.newPage({viewport:{width:1280,height:800}});
+ p.setDefaultTimeout(5000);
+ p.on('pageerror',e=>console.log(e.message));
+ p.on('dialog',d=>d.accept());
+ let calls=0;
+ await p.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async v=>window.clip=v}}));
+ await p.route('**/*',r=>{
+   if(r.request().url()==='https://test.invalid/')return r.fulfill({path:'GAG_Workspace_V9_26.html',contentType:'text/html'});
+   if(!r.request().url().includes('/hatchers?'))return r.abort();
+   calls++;
+   const base={performance:{ts:Date.now()/1000,samples:4,cpu:[95,65,98],ram:[3000,2900,3100],ram_total:4096,clone_cpu:[120,110,140]},device_id:'d1',game_state:'Linked',server_link:'roblox://private',pet_count:100,egg_total:5,job_id:'1234567890',age_seconds:120,exo_version:3};
+   return r.fulfill({json:{ok:true,hatchers:[{...base,username:'HatchA'},{...base,username:'HatchB'},{...base,username:'HatchC',job_id:'another',age_seconds:5000},{username:'Legacy',game_state:'Ingame',job_id:'old',status:'online',age_seconds:100}]}});
+ });
+ await p.goto('https://test.invalid/');
+ await p.evaluate(()=>{document.querySelector('#registryHost').value=location.origin;document.querySelector('#registryHost').dispatchEvent(new Event('input'))});
+ await p.getByText('📊 Dashboard',{exact:true}).click();
+ await p.check('#fleetRemember');
+ await p.fill('#fleetPass','dummy');
+ await p.click('#fleetRefresh');
+ await p.waitForSelector('#fleetGroups tbody tr');
+ const rows=p.locator('#fleetGroups tbody tr');
+ assert.equal(await rows.count(),4);
+ assert.match(await p.locator('#fleet .fleetMetrics').innerText(),/95%/);
+ assert.match(await p.locator('#fleet .fleetMetrics').innerText(),/3000 MiB \/ 4096 MiB/);
+ assert.match(await rows.first().innerText(),/120%/);
+ assert.equal(await p.locator('#fleetGroups article').count(),3);
+ assert.match(await rows.nth(0).innerText(),/Game 1/);
+ assert.match(await rows.nth(1).innerText(),/Game 1/);
+ assert.match(await rows.nth(2).innerText(),/Reported/);
+ assert.doesNotMatch(await rows.nth(2).innerText(),/Game [0-9]/);
+ assert.deepEqual(await p.locator('#fleetSummary b').allTextContents(),['2','1','200','10','1']);
+ assert.equal(await p.locator('#fleetGroups details tr').last().isVisible(),false);
+ await p.click('#fleetGroups summary');
+ assert.match(await rows.nth(3).innerText(),/Game 2/);
+ await p.locator('[data-user]').first().click();
+ assert.equal(await p.evaluate(()=>window.clip),'HatchA');
+ assert.ok(!(await p.locator('#fleet').innerHTML()).includes('roblox://private'));
+ await p.locator('#fleetGroups button[data-copy]').first().click();
+ assert.equal(await p.evaluate(()=>window.clip),'roblox://private');
+ await p.check('#fleetFilter');
+ assert.equal(await rows.count(),2);
+ await p.click('#fleetClear');
+ assert.equal(await rows.count(),0);
+ await p.reload();
+ await p.evaluate(()=>{document.querySelector("#registryHost").value=location.origin;document.querySelector("#registryHost").dispatchEvent(new Event("input"))});
+ await p.getByText('📊 Dashboard',{exact:true}).click();
+ assert.equal(await p.inputValue('#fleetPass'),'dummy');
+ await p.uncheck('#fleetRemember');
+ assert.equal(await p.inputValue('#fleetPass'),'');
+ assert.equal(calls,1);
+ }finally{await b.close()}
+})();

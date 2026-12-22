@@ -31,7 +31,7 @@ try{
   p.on('dialog',d=>d.accept());
   await p.route('**/*',async r=>{
     const req=r.request();
-    if(req.url()==='https://test.invalid/')return r.fulfill({path:'GAG_Workspace_V9_22.html',contentType:'text/html'});
+    if(req.url()==='https://test.invalid/')return r.fulfill({path:'GAG_Workspace_V9_26.html',contentType:'text/html'});
     if(req.url().startsWith('https://test.invalid/accounts?')){
       const role=new URL(req.url()).searchParams.get('role');
       return r.fulfill({json:{accounts:[{role,username:'test_'+role,user_id:role==='market'?'123':'456'}]}});

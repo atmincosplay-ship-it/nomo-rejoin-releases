@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.177"
+__version__ = "V4.81.180"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3654,6 +3654,7 @@ DEFAULT_HATCHER_PROFILES = [
 DEFAULT_HATCHER_CONFIG = {
     "enabled": True,
 
+    "dashboard_metrics": True,
     # low-request reporting:
     # local state is checked every heartbeat_interval seconds;
     # JSONBin only uploads on status/config signature change, plus a slow forced heartbeat.
@@ -5436,9 +5437,17 @@ def refresh_process_list(cfg, max_age=4, force=False):
     """Populate a cached set of exact Android process names with one `ps`."""
     if not force and (now() - int(_PROC_CACHE.get("ts", 0) or 0)) <= max_age and _PROC_CACHE.get("ok"):
         return
-    code, out = shell_timeout("ps -A -o NAME 2>/dev/null", cfg, capture=True, timeout=5)
+    with_pids = cfg.get("_dashboard_pids", False)
+    columns = "PID,NAME" if with_pids else "NAME"
+    code, out = shell_timeout(f"ps -A -o {columns} 2>/dev/null", cfg, capture=True, timeout=5)
+    _PROC_CACHE["dashboard_pids"] = {}
+    if with_pids and code == 0 and out:
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit():
+                _PROC_CACHE["dashboard_pids"][parts[1]] = parts[0]
     if code == 0 and out:
-        _PROC_CACHE["names"] = set(x.strip() for x in out.split() if x.strip())
+        _PROC_CACHE["names"] = set(out.split())
         _PROC_CACHE["ok"] = True
     else:
         _PROC_CACHE["ok"] = False
@@ -8480,7 +8489,7 @@ def update_clone_session(rt_tab, status, cfg, state=None):
     carry an old server's timer forward.
     """
     s = str(status or "").strip().lower()
-    active = s in ("ingame", "online", "ready", "booster")
+    active = s in ("linked", "ingame", "online", "ready", "booster")
 
     if not active:
         rt_tab["session_start"] = 0
@@ -8607,6 +8616,8 @@ def read_state(tab):
             is_private = is_private.strip().lower() in ["1", "true", "yes", "y", "on", "private"]
 
         return {
+            "session_signal": data.get("session_signal"),
+            "user_id": data.get("user_id"),
             "username": data.get("username", tab.get("user_name", "")),
             "pet_count": pet_count,
             "age": age,
@@ -14492,14 +14503,36 @@ def _missing_activity_ready(core, pkg, final=False):
     return t - start >= 60, f"no activity {int(t - start)}/60s"
 
 
+def _hatcher_session_status(state, expected_place=None, runtime=None):
+    seen = int((runtime or {}).get("hatcher_visible_home_at") or 0)
+    if seen and 0 <= now() - seen <= 90:
+        return "Home", "Home recently seen"
+    if not state_timestamp_valid(state) or not 0 <= now() - int(state["ts"]) <= 45:
+        return "Check", "waiting for heartbeat"
+    if not state_is_clean(state):
+        return "Check", "session interrupted"
+    signal = state.get("session_signal")
+    if signal == "no_game" or not str(state.get("job_id") or "").strip():
+        return "No game", "no active connection"
+    if signal == "loading":
+        return "Loading", "character unavailable"
+    if expected_place and state.get("place_id") and str(state["place_id"]) != str(expected_place):
+        return "Check", "different place"
+    if signal == "linked":
+        return "Linked", "ok"
+    return "Reported", "screen unverified"
+
+
 def _hatcher_recovery_status(core, tab, process, state, health):
     """Cancel pending work on any contradictory evidence, including UNKNOWN."""
     pkg = tab["package"]
     rt_tab = core.runtime_tab(pkg)
     cfg = core.cfg
     fresh = state_is_fresh(state, cfg)
+    session = _hatcher_session_status(state, tab.get("expected_place_id"), rt_tab)
+    usable = session[0] in ("Linked", "Reported") and not health.get("bad")
     _observe_recovery_stability(
-        rt_tab, process == "ALIVE" and fresh and state_is_clean(state)
+        rt_tab, process == "ALIVE" and fresh and usable and state_is_clean(state)
         and state_timestamp_valid(state) and bool(state.get("job_id")) and not health.get("bad"),
         int(state["ts"]) if state_timestamp_valid(state) else 0,
     )
@@ -14524,7 +14557,7 @@ def _hatcher_recovery_status(core, tab, process, state, health):
             return "Stale", note
     elif process != "DEAD" or fresh:
         core.cancel(pkg)
-        if process == "ALIVE" and fresh and state_is_clean(state):
+        if process == "ALIVE" and fresh and usable and state_is_clean(state):
             core.observe_hatcher_game(pkg, process, state)
             if state_timestamp_valid(state) and int(state["ts"]) > int(rt_tab.get("last_open", 0)):
                 clear_hatcher_background_fresh_wait(rt_tab)
@@ -14532,7 +14565,9 @@ def _hatcher_recovery_status(core, tab, process, state, health):
             return "Unknown", "process unavailable; no restart"
         if process == "DEAD":
             return "Waiting", "recent heartbeat; no restart"
-        return health.get("status") or "Ingame", health.get("note") or "ok"
+        if health.get("bad") and health.get("status") not in (None, "Ingame", "Online", "Ready"):
+            return health["status"], health.get("note") or "check"
+        return ("Check", "health warning") if health.get("bad") else session
 
     held, note = recovery_manual_hold_active(rt_tab, cfg, pkg)
     if held or is_on_hold(pkg) or not cfg.get("rejoin_if_crash", True) or not tab.get("server_link"):
@@ -25797,6 +25832,9 @@ def hatcher_signature(hcfg, entry):
         "market_pet_bucket": "usable" if pets >= market_threshold else "low",
         "market_pet_threshold": market_threshold,
     }
+    if entry.get("device_id"):
+        for field in ("device_id", "job_id", "game_state", "exo_version", "user_id"):
+            sig[field] = entry.get(field)
     return json.dumps(sig, sort_keys=True, separators=(",", ":"))
 
 
@@ -25954,6 +25992,133 @@ def hatcher_transition_backend_mark_success(runtime, package, action):
         )
 
 
+class _DashboardSampler:
+    """Best-effort procfs counters, sampled only at report time. No shell or sleeps."""
+    def __init__(self, root="/proc"):
+        self.root = Path(root)
+        self.reset()
+
+    def reset(self):
+        self.previous = {}
+        self.history = []
+        self.last = None
+
+    def sample(self, packages, pids):
+        tick = time.monotonic()
+        if self.last is not None and tick - self.last < 60:
+            return self.history[-1][1]
+        elapsed = tick - self.last if self.last is not None else 0
+        prev = self.previous if 0 < elapsed <= 300 else {}
+        current, values = {}, {}
+        try:
+            with (self.root / "stat").open() as stream:
+                fields = stream.readline().split()
+            if fields[0] == "cpu" and len(fields) >= 6:
+                times = list(map(int, fields[1:9]))
+                total, idle = sum(times), sum(times[3:5])
+                current["cpu"] = total, idle
+                if "cpu" in prev:
+                    dt, di = total-prev["cpu"][0], idle-prev["cpu"][1]
+                    if dt > 0 and 0 <= di <= dt:
+                        values["cpu"] = round(100*(dt-di)/dt, 1)
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            mem = {}
+            for line in (self.root / "meminfo").read_text().splitlines():
+                name, value = line.split(":", 1)
+                if name in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                    mem[name] = int(value.split()[0])
+            for label, total, free in (("ram", "MemTotal", "MemAvailable"), ("swap", "SwapTotal", "SwapFree")):
+                if total in mem and free in mem and 0 <= mem[free] <= mem[total]:
+                    values[label] = round((mem[total]-mem[free])/1024)
+                    values[label+"_total"] = round(mem[total]/1024)
+        except (OSError, ValueError, IndexError):
+            pass
+
+        current["python"] = time.process_time()
+        if "python" in prev:
+            values["nomo_cpu"] = round(100*(current["python"]-prev["python"])/elapsed, 2)
+        for pkg in [None, *sorted(packages)]:
+            try:
+                pid = str(pids.get(pkg, "")) if pkg else "self"
+                if pkg and not pid.isdecimal():
+                    continue
+                folder = self.root / pid
+                if pkg and (folder / "cmdline").read_bytes().split(b"\0", 1)[0] != pkg.encode():
+                    continue
+                stat = (folder / "stat").read_text().rsplit(")", 1)[1].split()
+                prefix = "clone:"+pkg if pkg else "nomo"
+                values[prefix+"_ram"] = round(int(stat[21])*os.sysconf("SC_PAGE_SIZE")/1048576)
+                if pkg:
+                    ident = (pkg, pid, stat[19])
+                    ticks = int(stat[11])+int(stat[12])
+                    current[ident] = ticks
+                    if ident in prev and ticks >= prev[ident]:
+                        values[prefix+"_cpu"] = round(100*(ticks-prev[ident])/os.sysconf("SC_CLK_TCK")/elapsed, 1)
+            except (OSError, IndexError, ValueError, KeyError, AttributeError, ZeroDivisionError):
+                continue
+        self.previous, self.last = current, tick
+        self.history = [(t, v) for t, v in self.history if tick-t < 300]
+        values["ts"] = now()
+        self.history.append((tick, values))
+        return values
+
+    def summary(self):
+        if not self.history:
+            return ""
+        tick, data = self.history[-1]
+        def fmt(key, unit):
+            return f"{data[key]}{unit}" if key in data else "-"
+        return (f"CPU {fmt('cpu', '%')}  RAM {fmt('ram', 'MiB')}  "
+                f"NOMO {fmt('nomo_cpu', '%')} {fmt('nomo_ram', 'MiB')}  "
+                f"({int(time.monotonic()-tick)}s ago)")
+
+    def report(self, package):
+        if not self.history:
+            return None
+        latest = self.history[-1][1]
+        result = {}
+        for key, value in latest.items():
+            if key.startswith("clone:"):
+                if key not in ("clone:"+package+"_cpu", "clone:"+package+"_ram"):
+                    continue
+                name = "clone"+key[len("clone:"+package):]
+            else:
+                name = key
+            if name == "ts" or name.endswith("_total"):
+                result[name] = value
+            else:
+                samples = [v[key] for _, v in self.history if key in v]
+                result[name] = [value, round(sum(samples)/len(samples), 2), max(samples)]
+        result["samples"] = len(self.history)
+        return result
+
+
+_dashboard_sampler = _DashboardSampler()
+
+
+def _dashboard_metadata(verified=None, version=None):
+    """Local install ID and last verified EXO source by package and account."""
+    import secrets
+    path = BASE_DIR / "dashboard_device.json"
+    try:
+        data = load_json(path, {})
+        if not isinstance(data, dict) or not isinstance(data.get("versions"), dict):
+            data = {}
+        if not data.get("device"):
+            data = {"device": secrets.token_hex(5), "versions": {}}
+        elif verified is None:
+            return data
+        for item, passed, _ in verified or ():
+            versions = data["versions"].setdefault(item["pkg"], {})
+            versions[str(item["uid"])] = version if passed else None
+        _protected_json_atomic_write(path, data)
+        return data
+    except (OSError, TypeError, ValueError, AttributeError):
+        return {}
+
+
 def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
     hatcher_apply_main_backend_if_missing(hcfg, None, save=True)
 
@@ -25968,6 +26133,17 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
     if not profiles:
         return False, "no hatcher profiles"
 
+    dashboard = _dashboard_metadata() if provider == "cloudflare" else {}
+    metrics = False
+    if dashboard and hcfg.get("dashboard_metrics", True):
+        try:
+            packages = {p["package"] for p in profiles if p.get("enabled", True) and p.get("package")}
+            _dashboard_sampler.sample(packages, _PROC_CACHE.get("dashboard_pids", {}))
+            metrics = True
+        except Exception:
+            pass  # Diagnostics must never interrupt reporting or recovery.
+    else:
+        _dashboard_sampler.reset()
     updates = []
     removes = []
     skips = []
@@ -26074,6 +26250,21 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
                     report_state_err = "Exotic current-server failure: " + exotic_backend_note
 
         entry = hatcher_entry(eff, report_state, report_state_err)
+        if dashboard:
+            entry["device_id"] = dashboard["device"]
+            entry["performance"] = _dashboard_sampler.report(pkg) if metrics else None
+            entry["report_interval"] = hcfg.get("force_update_every_seconds", 3600)
+            uid = str(entry.get("user_id") or "")
+            versions = dashboard["versions"].get(pkg)
+            entry["exo_version"] = versions.get(uid) if isinstance(versions, dict) else None
+            label = _hatcher_session_status(state, hcfg.get("expected_place_id"), rt_tab)[0]
+            if not report_state and label != "Home":
+                label = "No state"
+            entry["game_state"] = label
+            if (entry.get("status") == "online" and label not in ("Linked", "Reported")
+                    or label == "Home" and entry.get("status") == "no_state"):
+                entry.update(status="check", selectable=False, job_id="", pet_count=0,
+                             egg_total=0, eggs={}, state_ts=0)
         status = str(entry.get("status", "")).lower()
 
         # During an event transition, publish one unavailable status and then
@@ -26564,6 +26755,7 @@ def hatcher_profile_to_tab(prof, hcfg=None, cfg=None, refresh_vip=False):
         "package": prof.get("package", ""),
         "user_name": prof.get("hatcher_name", prof.get("package", "hatcher")),
         "stat_file": prof.get("state_file", ""),
+        "expected_place_id": (hcfg or {}).get("expected_place_id"),
         "server_link": private_link,
         "restock_link": private_link,
     }
@@ -26578,7 +26770,7 @@ def annotate_hatcher_sessions(rows, tabs, states):
         route = routes.get(pkg)
         state = states.get(pkg, (None, None))[0] or {}
         job = str(state.get("job_id") or "").strip()
-        if (route and job and row["status"] in ("Ingame", "Ready", "Online")
+        if (route and job and row["status"] == "Linked"
                 and state_age_seconds(state) <= 45 and state_is_clean(state)):
             groups.setdefault(route, []).append((row, job))
     for group in groups.values():
@@ -26587,7 +26779,7 @@ def annotate_hatcher_sessions(rows, tabs, states):
         split = len({job for _, job in group}) > 1
         for row, _ in group:
             if row.get("note") in ("", "ok", None):
-                row["note"] = "Different servers" if split else "Same server"
+                row["note"] = "Job split" if split else "Job match"
 
 
 def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg=""):
@@ -26602,6 +26794,8 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
     else:
         print(f"  {col('BACKEND', DIM)}: jsonbin   {col('BIN', DIM)}: {hcfg.get('jsonbin_bin_id')}   {col('KEY', DIM)}: {mask_secret(hcfg.get('jsonbin_api_key'))}")
     print(f"  {col('REPORT', DIM)} : status-change only={hcfg.get('update_only_on_status_change')} force={format_age(hcfg.get('force_update_every_seconds'))}")
+    if hcfg.get("dashboard_metrics", True) and _dashboard_sampler.history:
+        print(col("  " + _dashboard_sampler.summary(), CYAN))
     print("")
 
     widths = [2,  13,   10,   4,  4,  9,     6,  7,   18]
@@ -26612,7 +26806,7 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
     table_rows = []
     for i, r in enumerate(rows, 1):
         status = r.get("status", "?")
-        if status in ["Ready", "Ingame", "Online"]:
+        if status in ["Linked", "Ready", "Ingame", "Online"]:
             st_code = GREEN
         elif status in ["Queued", "Loading", "Stale", "Event hold", "Return wait"]:
             st_code = YELLOW
@@ -27139,7 +27333,7 @@ def hatcher_global_settings(main_cfg=None):
         print(f"10.public_rejoin_delay  = {hcfg.get('public_server_rejoin_after_seconds')}")
         print(f"11.detect_wrong_place   = {hcfg.get('detect_wrong_place')}")
         print(f"12.expected_place_id    = {hcfg.get('expected_place_id')}")
-        print(col("13-18. Event hold system removed in V4.57", YELLOW))
+        print(f"M. Dashboard CPU/RAM sampling = {hcfg.get('dashboard_metrics', True)}")
         print("")
         print(col("Shared backend currently from Global config:", CYAN))
         if backend_provider(main_cfg) == "cloudflare":
@@ -27177,6 +27371,7 @@ def hatcher_global_settings(main_cfg=None):
             continue
 
         mapping = {
+            "m": "dashboard_metrics",
             "1": "enabled",
             "2": "update_only_on_status_change",
             "3": "force_update_every_seconds",
@@ -27348,7 +27543,7 @@ def should_queue_hatcher_teleport_rejoin(rt_tab, hcfg, cfg, problem_code):
     return True, "queue rejoin"
 
 def _hatcher_screen_key(rows, last_msg):
-    if not rows or any(r.get("status") not in ("Ingame", "Ready", "Online") for r in rows):
+    if not rows or any(r.get("status") not in ("Linked", "Ingame", "Ready", "Online") for r in rows):
         return None
     fields = ("user", "pkg", "status", "pets", "eggs", "ready_pet", "note")
     return (tuple(tuple(r.get(k) for k in fields) for r in rows),
@@ -27367,7 +27562,10 @@ def _hatcher_process_status(core, pkg, state):
             and any(_process_name_matches_package(name, pkg)
                     for name in _PROC_CACHE["names"])):
         return "ALIVE", "recent process and newer heartbeat"
-    return package_alive_status(pkg, core.cfg)
+    options = core.cfg
+    if getattr(core, "dashboard_pids", False):
+        options = dict(options, _dashboard_pids=True)
+    return package_alive_status(pkg, options)
 
 
 @_without_watchdog_scans
@@ -27378,6 +27576,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
     if isinstance(main_cfg, dict):
         cfg.update(main_cfg)
 
+    _dashboard_sampler.reset()
     cfg["hatcher_surgical_stable_policy"] = True
     cfg["hatcher_background_solver_probe_enabled"] = False
     cfg["hatcher_post_open_5m_recovery_enabled"] = False
@@ -27600,6 +27799,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                 log_activity(f"allowlist periodic check failed: {cut(exc, 80)}", "", YELLOW)
         rows = []
         core.set_hatcher_tabs(tabs)
+        core.dashboard_pids = hcfg.get("dashboard_metrics", True) and backend_provider(hcfg) == "cloudflare"
         enabled = {tab["package"] for tab in tabs}
         open_queue[:] = [item for item in open_queue if item.get("confirmed_closed_only")
                          and item["tab"]["package"] in enabled]
@@ -32237,6 +32437,9 @@ def workspace_zip_tools_menu(cfg):
                 ))
 
                 verify = _verify_exotic_install_plan(manifest, plan)
+                source = rev if choice == "10" else "local"
+                if not _dashboard_metadata(verify, source if stopped_ok else None):
+                    print(col("Could not record dashboard config version.", YELLOW))
                 failures = [entry for entry in verify if not entry[1]]
                 print("")
                 if stopped_ok and not failures:
@@ -33410,7 +33613,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.11 EVENT ONLY
+--       v3.12 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -33487,7 +33690,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.11-event-only"
+Config.Version = "v3.12-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -34567,6 +34770,20 @@ local lastGoodEggs = {}
 local WRITE_SEQ = 0
 local SCRIPT_START = os.time()
 
+-- Evidence from this game only. A connected session can be behind Android Home.
+local function gameSessionSignal()
+    if not game:IsLoaded() or game.JobId == "" or game.PlaceId <= 0
+        or Players.LocalPlayer ~= LocalPlayer or LocalPlayer.Parent ~= Players then
+        return "no_game"
+    end
+    local character = LocalPlayer.Character
+    if not character or not character:IsDescendantOf(workspace) then return "loading" end
+    local network = game:FindService("NetworkClient")
+    if not network then return "unknown" end
+    if not network:FindFirstChildOfClass("ClientReplicator") then return "no_game" end
+    return "linked"
+end
+
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
@@ -34593,6 +34810,7 @@ local function buildState()
     local privateServerId, privateServerOwnerId, isPrivate, serverType = getServerInfo()
 
     local disconnected, disconnectTitle, disconnectText, disconnectCode, disconnectReason = false, "", "", "", ""
+    local signalOk, signal = pcall(gameSessionSignal)
     local promptTexts = serviceTexts
     local okDetect, d, title, text, code, reason = pcall(function()
         if #promptTexts == 0 then return false end
@@ -34629,6 +34847,7 @@ local function buildState()
 
     return {
         counter_version = Config.Version,
+        session_signal = signalOk and signal or "unknown",
 
         username = LocalPlayer.Name,
         user_id = tostring(LocalPlayer.UserId),
@@ -37049,7 +37268,7 @@ def pet_counter_autoexec_source():
 
     return f'''-- NOMO Pet Counter updater/loader
 -- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.11
+-- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.12
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
