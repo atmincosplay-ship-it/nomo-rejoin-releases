@@ -49,3 +49,33 @@ class HatcherPerformance(unittest.TestCase):
             self.assertEqual(app.resolve_state_path(tab), other)
             path.write_text(other.read_text())
             self.assertEqual(app.resolve_state_path(tab), path)
+
+    def test_three_delta_profiles_resolve_each_path_once_per_read(self):
+        tabs = [dict(package=p, user_name=p,
+                     stat_file=str(app.DELTA_GLOBAL_STATE_DIR / f'{p}_state.json')) for p in 'abc']
+        with patch.object(app, 'load_json', return_value={'tabs': tabs}), \
+                patch.object(Path, 'resolve', autospec=True, side_effect=Path.resolve) as resolve:
+            for tab in tabs:
+                app.read_state(tab)
+            self.assertEqual(resolve.call_count, 6)
+            tabs[1]['user_name'] = 'a'
+            self.assertEqual(app.read_state(tabs[0])[1], 'Delta mapping conflict')
+
+    def test_healthy_display_skips_only_clock_changes(self):
+        row = dict(status='Ingame', age=1, session='1m', pets=20)
+        key = app._hatcher_screen_key([row], 'OK')
+        self.assertIsNotNone(key)
+        self.assertEqual(key, app._hatcher_screen_key([dict(row, age=5, session='2m')], 'OK'))
+        self.assertNotEqual(key, app._hatcher_screen_key([dict(row, pets=21)], 'OK'))
+        self.assertIsNone(app._hatcher_screen_key([dict(row, status='Stale')], 'OK'))
+
+    def test_counter_uses_service_events_without_ui_scans(self):
+        for source in (Path(__file__).with_name('nomo_pet_counter.lua').read_text(),
+                       app.PET_COUNTER_FALLBACK_TEMPLATE):
+            self.assertNotIn('collectVisibleTexts', source)
+            self.assertNotIn('collectRobloxPromptTexts', source)
+            self.assertNotIn(':GetDescendants()', source)
+            self.assertNotIn('scanTextObjects', source)
+            self.assertIn('ErrorMessageChanged:Connect(onServiceError)', source)
+            self.assertIn('errorConnection:Disconnect()', source)
+            self.assertNotIn('GuiService:', source.split('local function buildState()', 1)[1])

@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.176"
+__version__ = "V4.81.177"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -7982,12 +7982,16 @@ def _state_file_freshness(path):
 
 
 
-def _path_is_under(path_value, root_value):
+def _path_is_under(path_value, root_value, resolved=None):
     if not path_value or not root_value:
         return False
     try:
-        path = Path(str(path_value or "")).resolve(strict=False)
-        root = Path(str(root_value or "")).resolve(strict=False)
+        if resolved is None:
+            resolved = {}
+        for value in (path_value, root_value):
+            if value not in resolved:
+                resolved[value] = Path(str(value)).resolve(strict=False)
+        path, root = resolved[path_value], resolved[root_value]
         return path == root or root in path.parents
     except Exception:
         path = str(path_value or "").replace("\\", "/").rstrip("/")
@@ -7995,7 +7999,7 @@ def _path_is_under(path_value, root_value):
         return bool(path and root and (path == root or path.startswith(root + "/")))
 
 
-def is_delta_global_tab(tab):
+def is_delta_global_tab(tab, *, resolved=None):
     if not isinstance(tab, dict):
         return False
     if str(tab.get("executor_storage", "") or "").lower() == "delta_global":
@@ -8003,13 +8007,13 @@ def is_delta_global_tab(tab):
     state_path = str(tab.get("stat_file") or tab.get("state_file") or "")
     autoexec_path = str(tab.get("autoexec_path") or "")
     return (
-        _path_is_under(state_path, DELTA_GLOBAL_STATE_DIR)
-        or _path_is_under(state_path, DELTA_GLOBAL_WORKSPACE_DIR)
-        or _path_is_under(autoexec_path, DELTA_GLOBAL_AUTOEXEC_DIR)
+        _path_is_under(state_path, DELTA_GLOBAL_STATE_DIR, resolved)
+        or _path_is_under(state_path, DELTA_GLOBAL_WORKSPACE_DIR, resolved)
+        or _path_is_under(autoexec_path, DELTA_GLOBAL_AUTOEXEC_DIR, resolved)
     )
 
 
-def is_shared_global_executor_tab(tab):
+def is_shared_global_executor_tab(tab, *, resolved=None):
     if not isinstance(tab, dict):
         return False
     storage = str(tab.get("executor_storage", "") or "").lower()
@@ -8018,9 +8022,9 @@ def is_shared_global_executor_tab(tab):
     state_path = str(tab.get("stat_file") or tab.get("state_file") or "")
     autoexec_path = str(tab.get("autoexec_path") or "")
     return (
-        _path_is_under(state_path, ARCEUS_GLOBAL_STATE_DIR)
-        or _path_is_under(state_path, ARCEUS_GLOBAL_WORKSPACE_DIR)
-        or _path_is_under(autoexec_path, ARCEUS_GLOBAL_AUTOEXEC_DIR)
+        _path_is_under(state_path, ARCEUS_GLOBAL_STATE_DIR, resolved)
+        or _path_is_under(state_path, ARCEUS_GLOBAL_WORKSPACE_DIR, resolved)
+        or _path_is_under(autoexec_path, ARCEUS_GLOBAL_AUTOEXEC_DIR, resolved)
     )
 
 
@@ -8084,7 +8088,7 @@ def normalize_delta_global_mappings(cfg):
     return changed
 
 
-def delta_mapping_conflict_for_tab(tab, *, delta=None):
+def delta_mapping_conflict_for_tab(tab, *, delta=None, resolved=None):
     if delta is None:
         delta = is_delta_global_tab(tab)
     if not delta:
@@ -8106,9 +8110,9 @@ def delta_mapping_conflict_for_tab(tab, *, delta=None):
 
     packages = set()
     for other in raw_cfg.get("tabs", []):
-        if not isinstance(other, dict) or not is_delta_global_tab(other):
+        if not isinstance(other, dict) or _delta_username_key(other.get("user_name")) != key:
             continue
-        if _delta_username_key(other.get("user_name")) == key:
+        if is_delta_global_tab(other, resolved=resolved):
             packages.add(str(other.get("package") or ""))
 
     return len(packages) > 1 and (not package or package in packages)
@@ -8547,11 +8551,13 @@ def _read_state_json_stable(path, attempts=3, delay_seconds=0.04):
 
 
 def read_state(tab):
-    delta = is_delta_global_tab(tab)
-    if delta_mapping_conflict_for_tab(tab, delta=delta):
+    # Resolve each Android path once per read. Never cache across remounts or polls.
+    resolved = {}
+    delta = is_delta_global_tab(tab, resolved=resolved)
+    if delta_mapping_conflict_for_tab(tab, delta=delta, resolved=resolved):
         return None, "Delta mapping conflict"
 
-    shared = not delta and is_shared_global_executor_tab(tab)
+    shared = not delta and is_shared_global_executor_tab(tab, resolved=resolved)
     path = resolve_state_path(tab, delta=delta, shared=shared)
 
     if path is None or not path.exists():
@@ -27341,6 +27347,14 @@ def should_queue_hatcher_teleport_rejoin(rt_tab, hcfg, cfg, problem_code):
 
     return True, "queue rejoin"
 
+def _hatcher_screen_key(rows, last_msg):
+    if not rows or any(r.get("status") not in ("Ingame", "Ready", "Online") for r in rows):
+        return None
+    fields = ("user", "pkg", "status", "pets", "eggs", "ready_pet", "note")
+    return (tuple(tuple(r.get(k) for k in fields) for r in rows),
+            last_msg, tuple(_ACTIVITY_LOG[-6:]))
+
+
 def _hatcher_process_status(core, pkg, state):
     """Reuse only positive process evidence corroborated by a newer heartbeat."""
     sampled = int(_PROC_CACHE.get("ts") or 0)
@@ -27476,6 +27490,8 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
     last_report_at = 0
 
     synced_names = {}
+    last_screen = None
+    last_draw = 0.0
 
     def current_tabs():
         cur_hcfg = load_hatcher_config()
@@ -27674,10 +27690,16 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             last_report_at = now()
             tag = "OK" if ok else "ERR"
             last_msg = f"[{date_time_text()}] {tag}: {msg}"
-        hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
-        if core.waiting_package and core.has_work():
-            print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
-        print(col("  Missing activity for 60s: soft reopen. Targeted stop after 5m without reports.", GREEN))
+        # Keep polling at full speed. Only defer age/uptime-only redraws.
+        screen = _hatcher_screen_key(rows, last_msg)
+        draw_time = time.monotonic()
+        if (screen is None or screen != last_screen or core.has_work()
+                or core.waiting_package or draw_time - last_draw >= 30):
+            last_screen, last_draw = screen, draw_time
+            hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
+            if core.waiting_package and core.has_work():
+                print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
+            print(col("  Missing activity for 60s: soft reopen. Targeted stop after 5m without reports.", GREEN))
 
         try:
             exotic_key_manager_tick(cfg)
@@ -33388,7 +33410,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.9 RELEASE DATA COUNTS
+--       v3.11 EVENT ONLY
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -33416,7 +33438,6 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
-local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
 local VirtualInputManager = nil
 pcall(function()
@@ -33466,7 +33487,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.9-release-data-counts"
+Config.Version = "v3.11-event-only"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -34410,40 +34431,6 @@ end
 -- Disconnect popup detection
 --========================================================--
 
-local function scanTextObjects(root, output, limit)
-    limit = limit or 120
-
-    if not root or #output >= limit then
-        return
-    end
-
-    local descendants = {}
-    local ok = pcall(function()
-        descendants = root:GetDescendants()
-    end)
-
-    if not ok then
-        return
-    end
-
-    for _, obj in ipairs(descendants) do
-        if #output >= limit then
-            break
-        end
-
-        local class = obj.ClassName
-        if class == "TextLabel" or class == "TextButton" or class == "TextBox" then
-            local okText, text = pcall(function()
-                return obj.Text
-            end)
-
-            if okText and text and text ~= "" then
-                table.insert(output, tostring(text))
-            end
-        end
-    end
-end
-
 local function extractCode(msg)
     msg = tostring(msg or "")
     local code = string.match(msg, "[Ee]rror%s*[Cc]ode:%s*(%d+)")
@@ -34483,145 +34470,19 @@ local function isRealDisconnectText(msg)
     return false
 end
 
--- GuiService can expose the real Roblox error text on some executors.
-local NOMO_REAL_DISCONNECT = {
-    active = false,
-    text = "",
-    code = "",
-    reason = "",
-    ts = 0,
-    mono = 0,
-}
-
-local function markRealDisconnect(msg, reason)
-    msg = tostring(msg or "")
-    if msg == "" then
-        return
-    end
-
-    if not isRealDisconnectText(msg) then
-        return
-    end
-
-    NOMO_REAL_DISCONNECT.active = true
-    NOMO_REAL_DISCONNECT.text = msg
-    NOMO_REAL_DISCONNECT.code = extractCode(msg)
-    NOMO_REAL_DISCONNECT.reason = reason or "gui_service"
-    NOMO_REAL_DISCONNECT.ts = now()
-    NOMO_REAL_DISCONNECT.mono = os.clock()
+-- Use service notifications only. Never walk UI trees or poll for errors.
+local errorConnection
+local serviceTexts = {}
+local function onServiceError(message)
+    local text = tostring(message or "")
+    serviceTexts = text ~= "" and {text} or {}
 end
-
 pcall(function()
-    if GuiService.ErrorMessageChanged then
-        GuiService.ErrorMessageChanged:Connect(function(msg)
-            markRealDisconnect(msg, "gui_service_error_message")
-        end)
-    end
+    errorConnection = GuiService.ErrorMessageChanged:Connect(onServiceError)
+    onServiceError(GuiService:GetErrorMessage())
 end)
 
-task.spawn(function()
-    while Config.Enabled and not Config.Stop do
-        pcall(function()
-            local msg = ""
-
-            if type(GuiService.GetErrorMessage) == "function" then
-                msg = GuiService:GetErrorMessage()
-            elseif GuiService.ErrorMessage ~= nil then
-                msg = GuiService.ErrorMessage
-            end
-
-            if msg and tostring(msg) ~= "" and isRealDisconnectText(msg) then
-                markRealDisconnect(msg, "gui_service_error_poll")
-            elseif NOMO_REAL_DISCONNECT.active
-                and (os.clock() - tonumber(NOMO_REAL_DISCONNECT.mono or 0)) > 3 then
-                -- The current GuiService error disappeared. Expire the old
-                -- observation; visible RobloxPromptGui text is checked separately.
-                NOMO_REAL_DISCONNECT.active = false
-                NOMO_REAL_DISCONNECT.text = ""
-                NOMO_REAL_DISCONNECT.code = ""
-                NOMO_REAL_DISCONNECT.reason = ""
-                NOMO_REAL_DISCONNECT.ts = 0
-                NOMO_REAL_DISCONNECT.mono = 0
-            end
-        end)
-
-        task.wait(1)
-    end
-end)
-
-local function collectVisibleTexts(limit)
-    local texts = {}
-    limit = limit or 600
-
-    -- GuiService is the cheapest and most authoritative source when available.
-    pcall(function()
-        local msg = ""
-        if type(GuiService.GetErrorMessage) == "function" then
-            msg = GuiService:GetErrorMessage()
-        elseif GuiService.ErrorMessage ~= nil then
-            msg = GuiService.ErrorMessage
-        end
-        if msg and tostring(msg) ~= "" then
-            table.insert(texts, tostring(msg))
-        end
-    end)
-
-    local roots = {}
-    local seen = {}
-    local function addRoot(root)
-        if root and not seen[root] then
-            seen[root] = true
-            table.insert(roots, root)
-        end
-    end
-
-    local safeCoreGui = CoreGui
-    pcall(function()
-        if type(cloneref) == "function" then
-            safeCoreGui = cloneref(CoreGui)
-        end
-    end)
-
-    -- The native Roblox disconnect modal normally lives here. Scan it FIRST;
-    -- the previous generic CoreGui-first scan could hit its text limit before
-    -- ever reaching ErrorPrompt on UI-heavy clients.
-    pcall(function()
-        addRoot(safeCoreGui:FindFirstChild("RobloxPromptGui"))
-    end)
-    pcall(function()
-        local rg = safeCoreGui:FindFirstChild("RobloxGui")
-        if rg then
-            addRoot(rg:FindFirstChild("RobloxPromptGui", true))
-            addRoot(rg:FindFirstChild("ErrorPrompt", true))
-        end
-    end)
-
-    -- Some executors expose protected Roblox UI through gethui().
-    pcall(function()
-        if type(gethui) == "function" then
-            addRoot(gethui())
-        end
-    end)
-
-    pcall(function()
-        addRoot(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
-    end)
-    addRoot(safeCoreGui)
-
-    for _, root in ipairs(roots) do
-        if #texts >= limit then
-            break
-        end
-        pcall(function()
-            scanTextObjects(root, texts, limit)
-        end)
-    end
-
-    return texts
-end
-
-local function detectLoginChallenge()
-    local texts = collectVisibleTexts(600)
+local function detectLoginChallenge(texts)
     local joined = table.concat(texts, "\n")
     local l = lower(joined)
 
@@ -34657,71 +34518,7 @@ local function detectLoginChallenge()
     return false, "", ""
 end
 
-local function collectRobloxPromptTexts(limit)
-    local texts = {}
-    limit = limit or 250
-
-    -- GuiService current error is authoritative when non-empty.
-    pcall(function()
-        local msg = ""
-        if type(GuiService.GetErrorMessage) == "function" then
-            msg = GuiService:GetErrorMessage()
-        elseif GuiService.ErrorMessage ~= nil then
-            msg = GuiService.ErrorMessage
-        end
-        if msg and tostring(msg) ~= "" then
-            table.insert(texts, tostring(msg))
-        end
-    end)
-
-    local safeCoreGui = CoreGui
-    pcall(function()
-        if type(cloneref) == "function" then
-            safeCoreGui = cloneref(CoreGui)
-        end
-    end)
-
-    local roots = {}
-    local seen = {}
-    local function addRoot(root)
-        if root and not seen[root] then
-            seen[root] = true
-            table.insert(roots, root)
-        end
-    end
-
-    pcall(function()
-        addRoot(safeCoreGui:FindFirstChild("RobloxPromptGui"))
-    end)
-    pcall(function()
-        local rg = safeCoreGui:FindFirstChild("RobloxGui")
-        if rg then
-            addRoot(rg:FindFirstChild("RobloxPromptGui", true))
-            addRoot(rg:FindFirstChild("ErrorPrompt", true))
-        end
-    end)
-
-    for _, root in ipairs(roots) do
-        if #texts >= limit then break end
-        pcall(function()
-            scanTextObjects(root, texts, limit)
-        end)
-    end
-
-    return texts
-end
-
-local function detectDisconnectPopup()
-    if NOMO_REAL_DISCONNECT.active
-        and (os.clock() - tonumber(NOMO_REAL_DISCONNECT.mono or 0)) <= 3 then
-        return true,
-            "Roblox Disconnect",
-            NOMO_REAL_DISCONNECT.text or "",
-            NOMO_REAL_DISCONNECT.code or "",
-            NOMO_REAL_DISCONNECT.reason or "gui_service_real_disconnect"
-    end
-
-    local texts = collectRobloxPromptTexts(250)
+local function detectDisconnectPopup(texts)
     local joined = table.concat(texts, "\n")
     local l = lower(joined)
     local code = extractCode(joined)
@@ -34796,8 +34593,10 @@ local function buildState()
     local privateServerId, privateServerOwnerId, isPrivate, serverType = getServerInfo()
 
     local disconnected, disconnectTitle, disconnectText, disconnectCode, disconnectReason = false, "", "", "", ""
+    local promptTexts = serviceTexts
     local okDetect, d, title, text, code, reason = pcall(function()
-        return detectDisconnectPopup()
+        if #promptTexts == 0 then return false end
+        return detectDisconnectPopup(promptTexts)
     end)
 
     if okDetect then
@@ -34815,7 +34614,8 @@ local function buildState()
 
     local loginChallenge, loginChallengeText, loginChallengeReason = false, "", ""
     local okChallenge, cActive, cText, cReason = pcall(function()
-        return detectLoginChallenge()
+        if #promptTexts == 0 then return false end
+        return detectLoginChallenge(promptTexts)
     end)
     if okChallenge then
         loginChallenge = cActive == true
@@ -35038,6 +34838,7 @@ task.spawn(function()
 
     Config.Enabled = false
     Config.Stop = true
+    if errorConnection then errorConnection:Disconnect() end
     print("[NOMO PET COUNTER] stopped")
 end)
 '''
@@ -37248,7 +37049,7 @@ def pet_counter_autoexec_source():
 
     return f'''-- NOMO Pet Counter updater/loader
 -- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded stable v3.9
+-- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.11
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()

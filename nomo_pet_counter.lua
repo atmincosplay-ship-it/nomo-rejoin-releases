@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.9 RELEASE DATA COUNTS
+--       v3.11 EVENT ONLY
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -28,7 +28,6 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
-local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
 local VirtualInputManager = nil
 pcall(function()
@@ -78,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.9-release-data-counts"
+Config.Version = "v3.11-event-only"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -1022,40 +1021,6 @@ end
 -- Disconnect popup detection
 --========================================================--
 
-local function scanTextObjects(root, output, limit)
-    limit = limit or 120
-
-    if not root or #output >= limit then
-        return
-    end
-
-    local descendants = {}
-    local ok = pcall(function()
-        descendants = root:GetDescendants()
-    end)
-
-    if not ok then
-        return
-    end
-
-    for _, obj in ipairs(descendants) do
-        if #output >= limit then
-            break
-        end
-
-        local class = obj.ClassName
-        if class == "TextLabel" or class == "TextButton" or class == "TextBox" then
-            local okText, text = pcall(function()
-                return obj.Text
-            end)
-
-            if okText and text and text ~= "" then
-                table.insert(output, tostring(text))
-            end
-        end
-    end
-end
-
 local function extractCode(msg)
     msg = tostring(msg or "")
     local code = string.match(msg, "[Ee]rror%s*[Cc]ode:%s*(%d+)")
@@ -1095,145 +1060,19 @@ local function isRealDisconnectText(msg)
     return false
 end
 
--- GuiService can expose the real Roblox error text on some executors.
-local NOMO_REAL_DISCONNECT = {
-    active = false,
-    text = "",
-    code = "",
-    reason = "",
-    ts = 0,
-    mono = 0,
-}
-
-local function markRealDisconnect(msg, reason)
-    msg = tostring(msg or "")
-    if msg == "" then
-        return
-    end
-
-    if not isRealDisconnectText(msg) then
-        return
-    end
-
-    NOMO_REAL_DISCONNECT.active = true
-    NOMO_REAL_DISCONNECT.text = msg
-    NOMO_REAL_DISCONNECT.code = extractCode(msg)
-    NOMO_REAL_DISCONNECT.reason = reason or "gui_service"
-    NOMO_REAL_DISCONNECT.ts = now()
-    NOMO_REAL_DISCONNECT.mono = os.clock()
+-- Use service notifications only. Never walk UI trees or poll for errors.
+local errorConnection
+local serviceTexts = {}
+local function onServiceError(message)
+    local text = tostring(message or "")
+    serviceTexts = text ~= "" and {text} or {}
 end
-
 pcall(function()
-    if GuiService.ErrorMessageChanged then
-        GuiService.ErrorMessageChanged:Connect(function(msg)
-            markRealDisconnect(msg, "gui_service_error_message")
-        end)
-    end
+    errorConnection = GuiService.ErrorMessageChanged:Connect(onServiceError)
+    onServiceError(GuiService:GetErrorMessage())
 end)
 
-task.spawn(function()
-    while Config.Enabled and not Config.Stop do
-        pcall(function()
-            local msg = ""
-
-            if type(GuiService.GetErrorMessage) == "function" then
-                msg = GuiService:GetErrorMessage()
-            elseif GuiService.ErrorMessage ~= nil then
-                msg = GuiService.ErrorMessage
-            end
-
-            if msg and tostring(msg) ~= "" and isRealDisconnectText(msg) then
-                markRealDisconnect(msg, "gui_service_error_poll")
-            elseif NOMO_REAL_DISCONNECT.active
-                and (os.clock() - tonumber(NOMO_REAL_DISCONNECT.mono or 0)) > 3 then
-                -- The current GuiService error disappeared. Expire the old
-                -- observation; visible RobloxPromptGui text is checked separately.
-                NOMO_REAL_DISCONNECT.active = false
-                NOMO_REAL_DISCONNECT.text = ""
-                NOMO_REAL_DISCONNECT.code = ""
-                NOMO_REAL_DISCONNECT.reason = ""
-                NOMO_REAL_DISCONNECT.ts = 0
-                NOMO_REAL_DISCONNECT.mono = 0
-            end
-        end)
-
-        task.wait(1)
-    end
-end)
-
-local function collectVisibleTexts(limit)
-    local texts = {}
-    limit = limit or 600
-
-    -- GuiService is the cheapest and most authoritative source when available.
-    pcall(function()
-        local msg = ""
-        if type(GuiService.GetErrorMessage) == "function" then
-            msg = GuiService:GetErrorMessage()
-        elseif GuiService.ErrorMessage ~= nil then
-            msg = GuiService.ErrorMessage
-        end
-        if msg and tostring(msg) ~= "" then
-            table.insert(texts, tostring(msg))
-        end
-    end)
-
-    local roots = {}
-    local seen = {}
-    local function addRoot(root)
-        if root and not seen[root] then
-            seen[root] = true
-            table.insert(roots, root)
-        end
-    end
-
-    local safeCoreGui = CoreGui
-    pcall(function()
-        if type(cloneref) == "function" then
-            safeCoreGui = cloneref(CoreGui)
-        end
-    end)
-
-    -- The native Roblox disconnect modal normally lives here. Scan it FIRST;
-    -- the previous generic CoreGui-first scan could hit its text limit before
-    -- ever reaching ErrorPrompt on UI-heavy clients.
-    pcall(function()
-        addRoot(safeCoreGui:FindFirstChild("RobloxPromptGui"))
-    end)
-    pcall(function()
-        local rg = safeCoreGui:FindFirstChild("RobloxGui")
-        if rg then
-            addRoot(rg:FindFirstChild("RobloxPromptGui", true))
-            addRoot(rg:FindFirstChild("ErrorPrompt", true))
-        end
-    end)
-
-    -- Some executors expose protected Roblox UI through gethui().
-    pcall(function()
-        if type(gethui) == "function" then
-            addRoot(gethui())
-        end
-    end)
-
-    pcall(function()
-        addRoot(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
-    end)
-    addRoot(safeCoreGui)
-
-    for _, root in ipairs(roots) do
-        if #texts >= limit then
-            break
-        end
-        pcall(function()
-            scanTextObjects(root, texts, limit)
-        end)
-    end
-
-    return texts
-end
-
-local function detectLoginChallenge()
-    local texts = collectVisibleTexts(600)
+local function detectLoginChallenge(texts)
     local joined = table.concat(texts, "\n")
     local l = lower(joined)
 
@@ -1269,71 +1108,7 @@ local function detectLoginChallenge()
     return false, "", ""
 end
 
-local function collectRobloxPromptTexts(limit)
-    local texts = {}
-    limit = limit or 250
-
-    -- GuiService current error is authoritative when non-empty.
-    pcall(function()
-        local msg = ""
-        if type(GuiService.GetErrorMessage) == "function" then
-            msg = GuiService:GetErrorMessage()
-        elseif GuiService.ErrorMessage ~= nil then
-            msg = GuiService.ErrorMessage
-        end
-        if msg and tostring(msg) ~= "" then
-            table.insert(texts, tostring(msg))
-        end
-    end)
-
-    local safeCoreGui = CoreGui
-    pcall(function()
-        if type(cloneref) == "function" then
-            safeCoreGui = cloneref(CoreGui)
-        end
-    end)
-
-    local roots = {}
-    local seen = {}
-    local function addRoot(root)
-        if root and not seen[root] then
-            seen[root] = true
-            table.insert(roots, root)
-        end
-    end
-
-    pcall(function()
-        addRoot(safeCoreGui:FindFirstChild("RobloxPromptGui"))
-    end)
-    pcall(function()
-        local rg = safeCoreGui:FindFirstChild("RobloxGui")
-        if rg then
-            addRoot(rg:FindFirstChild("RobloxPromptGui", true))
-            addRoot(rg:FindFirstChild("ErrorPrompt", true))
-        end
-    end)
-
-    for _, root in ipairs(roots) do
-        if #texts >= limit then break end
-        pcall(function()
-            scanTextObjects(root, texts, limit)
-        end)
-    end
-
-    return texts
-end
-
-local function detectDisconnectPopup()
-    if NOMO_REAL_DISCONNECT.active
-        and (os.clock() - tonumber(NOMO_REAL_DISCONNECT.mono or 0)) <= 3 then
-        return true,
-            "Roblox Disconnect",
-            NOMO_REAL_DISCONNECT.text or "",
-            NOMO_REAL_DISCONNECT.code or "",
-            NOMO_REAL_DISCONNECT.reason or "gui_service_real_disconnect"
-    end
-
-    local texts = collectRobloxPromptTexts(250)
+local function detectDisconnectPopup(texts)
     local joined = table.concat(texts, "\n")
     local l = lower(joined)
     local code = extractCode(joined)
@@ -1408,8 +1183,10 @@ local function buildState()
     local privateServerId, privateServerOwnerId, isPrivate, serverType = getServerInfo()
 
     local disconnected, disconnectTitle, disconnectText, disconnectCode, disconnectReason = false, "", "", "", ""
+    local promptTexts = serviceTexts
     local okDetect, d, title, text, code, reason = pcall(function()
-        return detectDisconnectPopup()
+        if #promptTexts == 0 then return false end
+        return detectDisconnectPopup(promptTexts)
     end)
 
     if okDetect then
@@ -1427,7 +1204,8 @@ local function buildState()
 
     local loginChallenge, loginChallengeText, loginChallengeReason = false, "", ""
     local okChallenge, cActive, cText, cReason = pcall(function()
-        return detectLoginChallenge()
+        if #promptTexts == 0 then return false end
+        return detectLoginChallenge(promptTexts)
     end)
     if okChallenge then
         loginChallenge = cActive == true
@@ -1650,5 +1428,6 @@ task.spawn(function()
 
     Config.Enabled = false
     Config.Stop = true
+    if errorConnection then errorConnection:Disconnect() end
     print("[NOMO PET COUNTER] stopped")
 end)
