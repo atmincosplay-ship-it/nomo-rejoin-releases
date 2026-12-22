@@ -183,3 +183,24 @@ class ClosedRecoveryTests(unittest.TestCase):
                 cfg = {"_hatcher_stop_guard": lambda: allowed}
                 self.assertFalse(app.force_stop_package("a", cfg)[0])
             signal.assert_not_called()
+
+    def test_disconnect_soft_once_and_recheck(self):
+        self.pid.return_value = "ALIVE", ""
+        state = dict(self.fresh, session_signal="no_game")
+        self.read.return_value = state, None
+        start = app.now()
+        for t in range(0, 61, 10):
+            with patch.object(app, 'now', return_value=start+t):
+                state['ts'] = start+t
+                status = self.observe("ALIVE", state)[0]
+                self.assertEqual(status, "Queued" if t == 60 else "No game")
+        with patch.object(app, 'now', return_value=start+60):
+            self.read.return_value = dict(state, session_signal="linked"), None
+            self.assertFalse(app._open_closed_hatcher(self.core,self.tab,self.rt,no_game=True)[0])
+            self.launch.assert_not_called()
+            self.read.return_value = state, None
+            self.assertTrue(app._open_closed_hatcher(self.core,self.tab,self.rt,no_game=True)[0])
+            self.assertTrue(self.launch.call_args.kwargs['skip_force_stop'])
+            self.assertTrue(self.launch.call_args.kwargs['soft'])
+            self.assertEqual(self.observe("ALIVE",state)[0], "No game")
+            self.launch.assert_called_once()

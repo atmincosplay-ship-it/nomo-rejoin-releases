@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.12 SESSION
+--       v3.13 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.12-session"
+Config.Version = "v3.13-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -1165,10 +1165,17 @@ local function gameSessionSignal()
     end
     local character = LocalPlayer.Character
     if not character or not character:IsDescendantOf(workspace) then return "loading" end
-    local network = game:FindService("NetworkClient")
-    if not network then return "unknown" end
-    if not network:FindFirstChildOfClass("ClientReplicator") then return "no_game" end
-    return "linked"
+    local readable, replicator = pcall(function()
+        local network = game:FindService("NetworkClient")
+        if network then return network:FindFirstChildOfClass("ClientReplicator") ~= nil end
+    end)
+    if readable and replicator ~= nil then
+        return replicator and "linked" or "no_game"
+    end
+    -- Read the engine's existing latency estimate without issuing a network request.
+    local ok, ping = pcall(function() return LocalPlayer:GetNetworkPing() end)
+    if ok and type(ping) == "number" and ping > 0 then return "ping" end
+    return "unknown"
 end
 
 local function buildState()
