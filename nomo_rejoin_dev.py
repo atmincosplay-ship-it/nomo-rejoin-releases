@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.176 — Filter EXO installs to installed profiles and verify per-account team overlays.
 # V4.81.175 — Option 17 → 10 cloud EXO pull and install preview.
 # V4.81.174 — Option 17 → 9 reversible UID cleanup.
 #
@@ -2400,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.175"
+__version__ = "V4.81.176"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -31380,13 +31381,44 @@ def _exo_build_identity_safe_master(master_obj, existing_obj=None):
     if isinstance(existing_obj, dict):
         preserved = _exo_collect_pet_identity(existing_obj)
         for path, value in preserved.items():
+            # Never overwrite a normal setting with a legacy team path.
+            node = master_obj
+            for index, key in enumerate(path):
+                if key not in node:
+                    break
+                node = node[key]
+                if index == len(path) - 1:
+                    if _exo_pet_identity_container(path, node) or node in ([], "", None):
+                        break
+                elif isinstance(node, dict):
+                    continue
+                raise ValueError(f"Team conflicts with master setting at {'.'.join(path[:index+1])}")
             _exo_set_path(result, path, value)
 
     return result, preserved
 
 
-def _exo_strip_pet_identity_for_compare(obj):
-    return _exo_scrub_master_pet_identity(obj)
+def _exo_first_difference(expected, actual, path=()):
+    """Report the first differing JSON path without printing account values."""
+    if type(expected) is type(actual):
+        if isinstance(expected, dict):
+            for key in sorted(expected.keys() | actual.keys()):
+                child = path + (key,)
+                if key not in expected or key not in actual:
+                    return ".".join(child)
+                diff = _exo_first_difference(expected[key], actual[key], child)
+                if diff:
+                    return diff
+            return None
+        if isinstance(expected, list) and len(expected) == len(actual):
+            for i, (left, right) in enumerate(zip(expected, actual)):
+                diff = _exo_first_difference(left, right, path + (str(i),))
+                if diff:
+                    return diff
+            return None
+        elif not isinstance(expected, list) and expected == actual:
+            return None
+    return ".".join(path) or "<root>"
 
 
 def _exo_load_json_file(path):
@@ -31494,18 +31526,17 @@ def _verify_exotic_install_plan(manifest, plan):
             try:
                 actual = json.loads(target.read_text(encoding="utf-8-sig"))
 
-                # 1) Every normal setting must equal the master.
-                if (
-                    _exo_strip_pet_identity_for_compare(actual)
-                    != _exo_strip_pet_identity_for_compare(expected)
-                ):
-                    failures.append(
-                        f"{suffix}: non-pet-identity settings differ from master"
-                    )
-
-                # 2) Every preserved target-UID pet/team identity field must
-                # exactly match its pre-write value.
+                # Reconstruct from the master and the pre-write snapshot only.
+                # Target-only team paths (including their parents) are intentional.
                 preserved = snapshots.get(suffix, {}) or {}
+                merged = _exo_scrub_master_pet_identity(expected)
+                for path, value in preserved.items():
+                    _exo_set_path(merged, path, value)
+                difference = _exo_first_difference(merged, actual)
+                if difference:
+                    failures.append(f"{suffix}: installed settings differ at {difference}")
+
+                # Verify each saved identity independently.
                 for path, before_value in preserved.items():
                     exists, after_value = _exo_get_path(actual, path)
                     if not exists:
@@ -31821,10 +31852,10 @@ def install_exotic_master_plan(manifest, plan):
 
             target = exo_dir / f"{uid}{suffix}"
             existing_obj = _exo_load_json_file(target)
-            final_obj, preserved = _exo_build_identity_safe_master(
-                master_obj,
-                existing_obj,
-            )
+            try:
+                final_obj, preserved = _exo_build_identity_safe_master(master_obj, existing_obj)
+            except ValueError as exc:
+                return False, f"{target.name}: {exc}. Nothing written.", []
 
             item["preserved_identity_paths"][suffix] = [
                 ".".join(path) for path in sorted(preserved.keys())
@@ -31978,6 +32009,7 @@ def workspace_zip_tools_menu(cfg):
             selected = choose_packages_common(
                 cfg,
                 "EXOTIC MASTER INSTALL: SELECT PACKAGES",
+                installed_only=True,
                 multi=True,
                 include_discovered=False,
                 configured_only=True,
