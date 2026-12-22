@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# V4.81.174 — Option 17 → 9 reversible UID cleanup.
+#
+# V4.81.173 — Option 17 → 8 registers verified Hatchers immediately.
+#
 # V4.81.172 — Option 17 Cloudflare UID groups and Hatcher registration.
 #
 # V4.81.171 — Reduce Hatcher process polling and repeated state and config reads.
@@ -2395,7 +2399,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.172"
+__version__ = "V4.81.174"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -25303,6 +25307,11 @@ def cloudflare_read_accounts(cfg, role="market"):
     raw = data.get("accounts", [])
     if not isinstance(raw, list):
         return None, "bad accounts format"
+    try:
+        local = _local_cleanup(cfg)
+        remote = _cleanup_entries((data.get("cleanup") or {}).get("entries", {}))
+    except (OSError, ValueError, AttributeError):
+        return None, "Account exclusions unreadable"
     out = []
     seen = set()
     for item in raw:
@@ -25311,6 +25320,8 @@ def cloudflare_read_accounts(cfg, role="market"):
         username = str(item.get("username") or "").strip()
         user_id = str(item.get("user_id") or item.get("userId") or "").strip()
         if not username or not user_id.isdigit() or user_id in seen:
+            continue
+        if _excluded(local, user_id) or _excluded(remote, user_id):
             continue
         seen.add(user_id)
         out.append({
@@ -30660,6 +30671,7 @@ def _read_exotic_master_manifest(zip_path):
         "ungrouped": ungrouped,
         "all": all_uids,
         "grouping_mode": "uid_lists",
+        "excluded": uid_set("excluded"),
     }
 
 
@@ -30959,13 +30971,169 @@ def configure_exo_uid_groups_menu(cfg):
     pause()
 
 
-def _exo_registry(cfg):
+def _cleanup_path(cfg):
+    key = hashlib.sha256(cloudflare_base_url(cfg).encode()).hexdigest()[:20]
+    return BASE_DIR / f"account_cleanup_{key}.json"
+
+
+def _cleanup_entries(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("Unreadable account archive. Sync stopped.")
+    for uid, value in raw.items():
+        if (not re.fullmatch(r"[1-9][0-9]*", uid) or type(value) is not int or value < 0):
+            raise ValueError("Invalid account archive. Sync stopped.")
+    return raw
+
+
+def _local_cleanup(cfg):
+    path = _cleanup_path(cfg)
+    return _cleanup_entries(json.loads(path.read_text()) if path.exists() else {})
+
+
+def _excluded(entries, uid):
+    until = entries.get(uid)
+    return until is not None and (until == 0 or until > now())
+
+
+def _account_epoch(value):
+    try:
+        n = int(value)
+        if n > 10**12:
+            n //= 1000
+        return n if 946684800 <= n < 10**10 else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _account_advice(row):
+    # Registration/update dates are not gameplay evidence.
+    seen = max(_account_epoch(row.get(k)) for k in (
+        "last_online", "last_online_at", "last_online_ms", "last_online_at_ms",
+        "last_seen_at", "last_seen_at_ms", "last_active_at"))
+    if seen > now():
+        seen = 0
+    ban = str(row.get("ban_status") or "").lower()
+    until = _account_epoch(row.get("banned_until") or row.get("ban_until"))
+    if row.get("permanently_banned") is True or ban in ("permanent", "permanently_banned"):
+        return seen, "permanent ban", 0
+    if until > now():
+        return seen, "temporary ban", until
+    if ban in ("temporary", "temporarily_banned", "banned") and not until:
+        return seen, "check ban end", None
+    if not seen:
+        return 0, "unknown", None
+    days = (now() - seen) // 86400
+    if days >= 30:
+        return seen, f"inactive {days}d", 0
+    return seen, f"review {days}d" if days >= 7 else "active", None
+
+
+def _cleanup_snapshot(registry):
+    details = {}
+    accounts = _exo_registry(registry, details)
+    data, err = cloudflare_read_hatchers(registry)
+    if err:
+        print("Hatcher history unavailable. Missing dates remain unknown.")
+    else:
+        for row in data["hatchers"].values():
+            uid = str(row.get("user_id") or row.get("userId") or "")
+            if uid in accounts and row.get("job_id") and accounts[uid]["role"] == "hatcher":
+                ts = _account_epoch(row.get("state_ts"))
+                if ts and ts <= now():
+                    details["rows"][uid]["last_online"] = max(ts, _account_epoch(
+                        details["rows"][uid].get("last_online")))
+    return accounts, details
+
+
+def _cleanup_menu(cfg):
+    registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
+    accounts, info = _cleanup_snapshot(registry)
+    local = _local_cleanup(registry)
+    remote = info["remote"]
+    cloud = remote is not None
+    entries = dict(remote["entries"] if cloud else local)
+    if cloud and local:
+        print("Local exclusions also exist. L manages this device only.")
+        if input("Cloud [Enter] or local [L]? ").strip().lower() == "l":
+            cloud, entries = False, dict(local)
+    print("ACCOUNT CLEANUP • " + ("shared Cloudflare" if cloud else "this device only"))
+    print("No account deletions. Dates are UTC. Unknown dates require manual review.")
+    order = sorted(accounts, key=lambda u: accounts[u]["username"].lower())
+    suggested = {}
+    for i, uid in enumerate(order, 1):
+        user = accounts[uid]
+        seen, reason, proposal = _account_advice(info["rows"][uid])
+        date = time.strftime("%Y-%m-%d", time.gmtime(seen)) if seen else "unknown"
+        if _excluded(entries, uid):
+            reason = "archived" if not entries[uid] else "paused until " + time.strftime(
+                "%Y-%m-%d %H:%M", time.gmtime(entries[uid]))
+        elif proposal is not None:
+            suggested[uid] = proposal
+            reason += " *"
+        print(i, user["username"], uid, user["role"], date, reason)
+    action = input("S suggested (*) / A archive / P pause / R restore / Enter back: ").strip().lower()
+    if action == "s":
+        changes = suggested
+    elif action in ("a", "p", "r"):
+        indices = _parse_number_selection(input("Rows (1,3-5): "), len(order))
+        if not indices:
+            print("No valid rows selected.")
+            return
+        value = None if action == "r" else 0
+        if action == "p":
+            hours = int(input("Pause for how many hours (1–8760)? "))
+            if not 1 <= hours <= 8760:
+                raise ValueError("Invalid pause duration.")
+            value = now() + hours * 3600
+        changes = {order[i-1]: value for i in indices}
+    else:
+        return
+    updated = entries.copy()
+    for uid, value in changes.items():
+        if value is None:
+            updated.pop(uid, None)
+            label = "Restore"
+        else:
+            updated[uid] = value
+            label = "Archive" if not value else time.strftime("Pause until %Y-%m-%d %H:%M UTC", time.gmtime(value))
+        print(label, accounts[uid]["username"], uid)
+    if updated == entries:
+        print("No changes.")
+        return
+    if input("Apply these changes? [y/N] ").strip().lower() not in ("y", "yes"):
+        return
+    current, latest = _cleanup_snapshot(registry)
+    if (current != accounts or latest["remote"] != remote or _local_cleanup(registry) != local
+            or (action == "s" and any(_account_advice(latest["rows"][u])[2] != v
+                                      for u, v in changes.items()))):
+        raise ValueError("Accounts changed. Review the list again.")
+    if cloud:
+        result, err = cloudflare_request(registry, "POST", "/accounts/cleanup",
+                                         {"revision": remote["revision"], "entries": updated})
+        if err or not isinstance(result, dict) or result.get("ok") is not True:
+            raise ValueError("Cloud update unconfirmed. Reload cleanup before retrying.")
+    else:
+        save_json(_cleanup_path(registry), updated)
+    print("Saved. Use 17 → 7 for a fresh Workspace export. Existing server permissions stay unchanged.")
+
+
+def _exo_registry(cfg, details=None):
     """Read both role lists as one snapshot. Never infer a role from an empty response."""
     by_uid, names = {}, {}
+    local = _local_cleanup(cfg)
+    info = details if details is not None else {}
+    info["rows"] = {}
     for role in ("hatcher", "market"):
         data, err = cloudflare_request(cfg, "GET", f"/accounts?role={role}&limit=1000")
         if err or not isinstance(data, dict) or data.get("ok") is False:
             raise ValueError(f"Cannot read Cloudflare {role} accounts. Check Worker support and settings.")
+        remote = data.get("cleanup")
+        if remote is not None:
+            if not isinstance(remote, dict) or type(remote.get("revision")) is not int:
+                raise ValueError("Bad cloud archive.")
+            _cleanup_entries(remote.get("entries"))
+        if info.setdefault("remote", remote) != remote:
+            raise ValueError("Cloud archive changed. Retry sync.")
         rows = data.get("accounts")
         if not isinstance(rows, list) or len(rows) >= 1000 or data.get("has_more") or data.get("hasMore"):
             raise ValueError(f"Incomplete {role} account list.")
@@ -30979,6 +31147,9 @@ def _exo_registry(cfg):
             item = dict(user_id=uid, username=name, role=role)
             if by_uid.get(uid, item) != item or names.get(name.lower(), uid) != uid:
                 raise ValueError(f"Conflicting cloud identity for {name}.")
+            info["rows"][uid] = dict(row)
+            if _excluded(local, uid) or _excluded((remote or {}).get("entries", {}), uid):
+                item["excluded"] = True
             by_uid[uid] = item
             names[name.lower()] = uid
     return by_uid
@@ -31004,6 +31175,8 @@ def _exo_cloud_menu(cfg, publish):
             uid, name = str(row["uid"]), str(row["username"])
             if not re.fullmatch(r"[1-9][0-9]*", uid) or not re.fullmatch(r"[A-Za-z0-9_]+", name):
                 raise ValueError("Check the installed account identities.")
+            if accounts.get(uid, {}).get("excluded"):
+                continue
             if uid in local_market or (uid in accounts and accounts[uid]["role"] == "market"):
                 print("Skipping Market account", name)
                 continue
@@ -31018,8 +31191,6 @@ def _exo_cloud_menu(cfg, publish):
         if not pending:
             print("No new Hatcher accounts to register.")
             return
-        if input("Type REGISTER to publish the listed accounts to Cloudflare: ").strip() != "REGISTER":
-            return
         ok, _, _ = cloudflare_register_accounts(registry, pending)
         if not ok:
             raise ValueError("Registration failed. Check the Worker before retrying.")
@@ -31032,8 +31203,13 @@ def _exo_cloud_menu(cfg, publish):
     if not accounts:
         raise ValueError("Registry empty. No file written.")
     path = EXOTIC_MASTER_DEFAULT_IMPORT_ZIP.with_name("nomo_uid_groups.json")
-    save_json(path, {"accounts": list(accounts.values())})
-    print("Exported", len(accounts), "account names, UIDs and roles to", path)
+    active = [row for row in accounts.values() if not row.get("excluded")]
+    snapshot = {"accounts": active}
+    excluded = [row for row in accounts.values() if row.get("excluded")]
+    if excluded:
+        snapshot["excluded"] = excluded
+    save_json(path, snapshot)
+    print("Exported", len(active), "account names, UIDs and roles to", path)
 
 
 def _exotic_master_variant_for_uid(manifest, uid, local_groups=None):
@@ -31041,6 +31217,9 @@ def _exotic_master_variant_for_uid(manifest, uid, local_groups=None):
     uid = str(uid or "").strip()
     local_groups = local_groups or {"hatching": set(), "market": set()}
 
+    if (uid in manifest.get("excluded", set())
+            or manifest.get("cloud_accounts", {}).get(uid, {}).get("excluded")):
+        return None, None, "excluded"
     if uid in set(local_groups.get("hatching", set())):
         return "hatching", "file1_hatching.json", "local_uid"
     if uid in set(local_groups.get("market", set())):
@@ -31076,7 +31255,7 @@ def _exotic_master_install_plan(cfg, selected, manifest):
             local_groups,
         )
         if not variant:
-            unresolved.append((row["pkg"], "No cloud role. Assign manually in 17 → 2."))
+            unresolved.append((row["pkg"], "Archived or paused" if group_source == "excluded" else "No cloud role. Assign manually in 17 → 2."))
             continue
         file1_obj = parsed.get(file1_name)
         gift = file1_obj.get("giftpets", {}) if isinstance(file1_obj, dict) else {}
@@ -31726,13 +31905,22 @@ def workspace_zip_tools_menu(cfg):
         print("5. Show current executor Workspace paths")
         print("6. Show supported ZIP layouts")
         print("7. Download Cloudflare UID groups for GAG Workspace")
-        print("8. Register installed enabled Hatchers and download UID groups")
+        print("8. Register enabled installed Hatchers on Cloudflare now and download UID groups")
+        print("9. Account cleanup • archive, pause or restore")
         print("0. Back")
         drain_stdin()
         choice = clean_terminal_input(input("\nChoose: "))
 
         if choice == "0":
             return
+
+        if choice == "9":
+            try:
+                _cleanup_menu(cfg)
+            except (OSError, ValueError) as exc:
+                print(col(str(exc), RED))
+            pause()
+            continue
 
         if choice in ("7", "8"):
             try:
@@ -31795,6 +31983,13 @@ def workspace_zip_tools_menu(cfg):
                 CYAN,
             ))
 
+            try:
+                exclusions = _local_cleanup(_hatcher_registry_cfg(cfg, load_hatcher_config()))
+                manifest["excluded"].update(uid for uid in exclusions if _excluded(exclusions, uid))
+            except (OSError, ValueError) as exc:
+                print(col(str(exc), RED))
+                pause()
+                continue
             plan, unresolved = _exotic_master_install_plan(
                 cfg, selected, manifest
             )

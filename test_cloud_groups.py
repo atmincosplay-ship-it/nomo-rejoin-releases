@@ -37,7 +37,7 @@ class CloudGroups(unittest.TestCase):
                 patch.object(app, "_exo_registry", side_effect=[{"22":self.market},
                     {"11":self.hatch, "22":self.market}]), \
                 patch.object(app, "cloudflare_register_accounts", return_value=(True,"",{})) as post, \
-                patch("builtins.input", return_value="REGISTER"), patch("builtins.print"), \
+                patch("builtins.input", side_effect=AssertionError("Unexpected confirmation")), patch("builtins.print"), \
                 patch.object(app, "save_json") as save:
             app._exo_cloud_menu({}, True)
             self.assertEqual([a["user_id"] for a in post.call_args.args[1]], ["11"])
