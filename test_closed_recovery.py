@@ -204,3 +204,31 @@ class ClosedRecoveryTests(unittest.TestCase):
             self.assertTrue(self.launch.call_args.kwargs['soft'])
             self.assertEqual(self.observe("ALIVE",state)[0], "No game")
             self.launch.assert_called_once()
+
+    def test_stale_with_activity_soft_only_once(self):
+        self.pid.return_value = "ALIVE", ""
+        self.core.activity_snapshot = {"a", "b", "c"}
+        state = dict(self.fresh, ts=app.now()-900, age=900)
+        self.read.return_value = state, None
+        self.assertEqual(self.observe("ALIVE", state)[0], "Queued")
+        with patch.object(app, "_hatcher_activity_packages", return_value={"a", "b", "c"}), \
+                patch.object(self.core, "poll_solver_jobs"), \
+                patch.object(app, "direct_moderation_guard_before_open", return_value=(False, "")), \
+                patch.object(app, "api_precheck_before_rejoin", return_value=(False, "")), \
+                patch.object(app, "manual_login_blocked", return_value=False):
+            self.core.process()
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[0], "a")
+        self.assertTrue(self.launch.call_args.kwargs["soft"])
+        self.assertTrue(self.launch.call_args.kwargs["skip_force_stop"])
+        self.assertFalse(self.launch.call_args.kwargs["require_stop"])
+        self.rt["last_open"] = 0
+        self.assertEqual(self.observe("ALIVE", state)[0], "Stale")
+        self.assertFalse(self.core.has("a"))
+
+    def test_stale_activity_heartbeat_returns(self):
+        self.pid.return_value = "ALIVE", ""
+        self.read.return_value = self.fresh, None
+        self.assertFalse(app._open_closed_hatcher(
+            self.core, self.tab, self.rt, stalled_ts=app.now()-900)[0])
+        self.launch.assert_not_called()

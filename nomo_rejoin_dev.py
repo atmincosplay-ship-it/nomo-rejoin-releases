@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.181"
+__version__ = "V4.81.182"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -14520,6 +14520,17 @@ def _explicit_no_game(state, cfg):
             and 0 <= now() - int(state["ts"]) <= 20 and state_is_clean_fresh(state, cfg))
 
 
+def _stalled_activity_stamp(state, rt_tab):
+    # A Home window also owns an ActivityRecord. Permit one link delivery
+    # per frozen heartbeat, with a full startup grace after any recent open.
+    if not state_timestamp_valid(state):
+        return None
+    stamp = int(state["ts"])
+    if now() - max(stamp, int(rt_tab.get("last_open") or 0)) < 300:
+        return None
+    return stamp
+
+
 def _hatcher_recovery_status(core, tab, process, state, health):
     """Cancel pending work on any contradictory evidence, including UNKNOWN."""
     pkg = tab["package"]
@@ -14571,9 +14582,15 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         return "Queued", "soft reconnect"
     if core.has(pkg) and core.latest(pkg).get("no_game"):
         core.cancel(pkg)
+    stalled = None
     if shell:
         ready, note = _missing_activity_ready(core, pkg)
-        if not ready:
+        if core.activity_snapshot and pkg in core.activity_snapshot:
+            stalled = _stalled_activity_stamp(state, rt_tab)
+            if stalled and rt_tab.get("stalled_attempt_ts") == stalled:
+                core.cancel(pkg)
+                return "Stale", "retry sent; check manually"
+        if not ready and not stalled:
             core.cancel(pkg)
             return "Stale", note
     elif process != "DEAD" or fresh:
@@ -14605,19 +14622,22 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         if now() - ts < 300 or time.monotonic() - attempted < 60:
             core.cancel(pkg)
             return "Waiting", "soft reopen grace"
-    if core.has(pkg) and bool(core.latest(pkg).get("missing_activity")) != shell:
+    if core.has(pkg) and (core.latest(pkg).get("stalled_ts") != stalled
+                          or bool(core.latest(pkg).get("missing_activity")) != (shell and not stalled)):
         core.cancel(pkg)
     if not core.has(pkg):
         reason = "activity missing" if shell else "closed; recheck before open"
         if shell and pkg in core.soft_recovery:
             reason = "5m stop pending checks"
+        if stalled:
+            reason = "5m stale with activity"
         core.queue(tab, "hatcher", reason,
                    mode="soft" if shell else "hard", skip_if_alive=not shell,
-                   metadata={"confirmed_closed_only": True, "missing_activity": shell})
+                   metadata={"confirmed_closed_only": True, "missing_activity": shell and not stalled, "stalled_ts": stalled})
     return "Queued", "awaiting second process check"
 
 
-def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False):
+def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_ts=None):
     """Revalidate missing activity and any previous soft attempt after preflight."""
     pkg = tab["package"]
     cfg = core.cfg
@@ -14630,6 +14650,11 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False):
     core.missing_activity.pop(pkg, None)
     prior = core.soft_recovery.pop(pkg, None) if shell else None
     state, _ = read_state(tab)
+    if stalled_ts:
+        confirmed = (process == "ALIVE" and stalled_ts == _stalled_activity_stamp(state, rt_tab)
+                     and rt_tab.get("stalled_attempt_ts") != stalled_ts
+                     and cfg.get("rejoin_if_crash", True)
+                     and pkg in _hatcher_activity_packages(cfg))
     if no_game:
         confirmed = (process == "ALIVE" and _explicit_no_game(state, cfg)
                      and not rt_tab.get("no_game_attempted")
@@ -14642,6 +14667,9 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False):
         rt_tab["note"] = "open cancelled: activity, heartbeat or hold"
         core.save()
         return False, rt_tab["note"]
+    if stalled_ts:
+        rt_tab["stalled_attempt_ts"] = stalled_ts
+        shell, prior = True, None
     if no_game:
         rt_tab["no_game_attempted"] = True
         shell = True  # Soft link delivery only. Never escalate this signal to a stop.
@@ -14673,16 +14701,16 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False):
     core.save()
     ok, note = core_rejoin_package(
         pkg, link, launch_cfg, rt_tab=rt_tab,
-        reason="disconnected" if no_game else "stalled soft reopen" if prior else ("activity missing" if shell else "confirmed closed"),
+        reason="stale activity" if stalled_ts else "disconnected" if no_game else "stalled soft reopen" if prior else ("activity missing" if shell else "confirmed closed"),
         soft=shell and not prior, mode="hard" if prior else ("soft" if shell else "closed"),
         target="hatcher", require_stop=bool(prior), skip_force_stop=not prior,
     )
-    if shell and not no_game and not prior and state_timestamp_valid(state):
+    if shell and not stalled_ts and not no_game and not prior and state_timestamp_valid(state):
         core.soft_recovery[pkg] = (int(state["ts"]), time.monotonic())
     if ok:
         core.record_hatcher_open(pkg, opened_at)
     rt_tab["note"] = note
-    log_activity(("missing activity open: " if shell else "closed-only open: ") + str(note), pkg, GREEN if ok else YELLOW)
+    log_activity(("stale soft reopen: " if stalled_ts else "missing activity open: " if shell else "closed-only open: ") + str(note), pkg, GREEN if ok else YELLOW)
     core.save()
     return ok, note
 
@@ -21745,7 +21773,7 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
     if core.closed_only:
         if not item.get("confirmed_closed_only") or target != "hatcher":
             return False, "automatic recovery requires confirmed death"
-        return _open_closed_hatcher(core, tab, rt_tab, shell=bool(item.get("missing_activity")), no_game=bool(item.get("no_game")))
+        return _open_closed_hatcher(core, tab, rt_tab, shell=bool(item.get("missing_activity")), no_game=bool(item.get("no_game")), stalled_ts=item.get("stalled_ts"))
     display_mode = str(mode or "hard")
     if item.get("solver_success_requires_reopen"):
         display_mode = "solver-success-reopen"
@@ -27802,7 +27830,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
             if core.waiting_package and core.has_work():
                 print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
-            print(col("  Missing activity for 60s: soft reopen. Targeted stop after 5m without reports.", GREEN))
+            print(col("  Missing activity 60s: soft reopen. Activity present + frozen state 5m: one soft retry.", GREEN))
 
         try:
             exotic_key_manager_tick(cfg)
