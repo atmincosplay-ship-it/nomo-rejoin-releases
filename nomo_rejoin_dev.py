@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.175 — Option 17 → 10 cloud EXO pull and install preview.
 # V4.81.174 — Option 17 → 9 reversible UID cleanup.
 #
 # V4.81.173 — Option 17 → 8 registers verified Hatchers immediately.
@@ -2399,7 +2400,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.174"
+__version__ = "V4.81.175"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -25756,6 +25757,8 @@ def hatcher_entry(hcfg, state, err):
         entry["server_type"] = state.get("server_type", "")
         entry["state_age"] = state.get("age")
         entry["state_ts"] = state.get("ts")
+        if str(state.get("user_id", "")).isdigit():
+            entry["user_id"] = str(state["user_id"])
         entry["egg_total"] = int(state.get("egg_total", 0) or 0)
         entry["eggs"] = state.get("eggs", {}) if isinstance(state.get("eggs", {}), dict) else {}
     else:
@@ -31021,6 +31024,10 @@ def _account_advice(row):
     if ban in ("temporary", "temporarily_banned", "banned") and not until:
         return seen, "check ban end", None
     if not seen:
+        anchor = max(_account_epoch(row.get(k)) for k in ("first_observed", "last_reported"))
+        if 0 < anchor <= now():
+            days = (now() - anchor) // 86400
+            return 0, f"unreported {days}d", 0 if days >= 30 else None
         return 0, "unknown", None
     days = (now() - seen) // 86400
     if days >= 30:
@@ -31881,6 +31888,42 @@ def install_exotic_master_plan(manifest, plan):
     ), backups
 
 
+def _pull_exo_config(registry, version):
+    import base64
+    import io
+    import tempfile
+    if version and not re.fullmatch(r"[1-9][0-9]{0,15}", version):
+        raise ValueError("Expected a positive version number.")
+    if not cloudflare_base_url(registry).startswith("https://"):
+        raise ValueError("HTTPS Worker required.")
+    data, err = cloudflare_request(registry, "GET", "/exo/config" + ("?version=" + version if version else ""))
+    if err or not isinstance(data, dict) or data.get("ok") is not True:
+        raise ValueError("Cloud version unavailable. Check Worker setup and version.")
+    rev = data.get("version")
+    archive = data.get("archive")
+    if (type(rev) is not int or rev <= 0 or (version and str(rev) != version)
+            or not isinstance(archive, str) or len(archive) > 1400000):
+        raise ValueError("Invalid cloud config.")
+    raw = base64.b64decode(archive, validate=True)
+    with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+        names = bundle.namelist()
+        if (len(names) != len(set(names)) or not set(names) <= {
+                "groups.json", "file1_default.json", "file1_market.json", "file1_hatching.json",
+                "file2.json", "filesession.json", "gag2.json"}
+                or sum(f.file_size for f in bundle.infolist()) > 16000000):
+            raise ValueError("Unexpected cloud archive contents.")
+        for name in names:
+            if not isinstance(json.loads(bundle.read(name)), dict):
+                raise ValueError("Expected JSON objects.")
+    with tempfile.NamedTemporaryFile(suffix=".zip") as tmp:
+        tmp.write(raw)
+        tmp.flush()
+        ok, note, manifest = _read_exotic_master_manifest(tmp.name)
+        if not ok:
+            raise ValueError(note)
+    return rev, manifest
+
+
 def workspace_zip_tools_menu(cfg):
     symbols_ok, symbols_note = _exo_option17_runtime_symbol_check()
     if not symbols_ok:
@@ -31907,6 +31950,7 @@ def workspace_zip_tools_menu(cfg):
         print("7. Download Cloudflare UID groups for GAG Workspace")
         print("8. Register enabled installed Hatchers on Cloudflare now and download UID groups")
         print("9. Account cleanup • archive, pause or restore")
+        print("10. Pull EXO cloud version and preview offline install")
         print("0. Back")
         drain_stdin()
         choice = clean_terminal_input(input("\nChoose: "))
@@ -31930,7 +31974,7 @@ def workspace_zip_tools_menu(cfg):
             pause()
             continue
 
-        if choice == "1":
+        if choice in ("1", "10"):
             selected = choose_packages_common(
                 cfg,
                 "EXOTIC MASTER INSTALL: SELECT PACKAGES",
@@ -31941,19 +31985,30 @@ def workspace_zip_tools_menu(cfg):
             if not selected:
                 continue
 
-            auto_zip = _find_latest_exotic_master_zip()
-            print("")
-            print(col(f"Auto source: {auto_zip}", CYAN))
-            raw = clean_terminal_input(input(
-                "EXO master ZIP path [ENTER=auto source above]: "
-            ))
-            zip_path = Path(raw) if raw else auto_zip
+            if choice == "10":
+                try:
+                    registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
+                    version = input("Cloud version [ENTER latest]: ").strip()
+                    rev, manifest = _pull_exo_config(registry, version)
+                    zip_path = f"Cloud v{rev}"
+                except (ValueError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                    print(col(str(exc), RED))
+                    pause()
+                    continue
+            else:
+                auto_zip = _find_latest_exotic_master_zip()
+                print("")
+                print(col(f"Auto source: {auto_zip}", CYAN))
+                raw = clean_terminal_input(input(
+                    "EXO master ZIP path [ENTER=auto source above]: "
+                ))
+                zip_path = Path(raw) if raw else auto_zip
 
-            ok, note, manifest = _read_exotic_master_manifest(zip_path)
-            if not ok:
-                print(col(note, RED))
-                pause()
-                continue
+                ok, note, manifest = _read_exotic_master_manifest(zip_path)
+                if not ok:
+                    print(col(note, RED))
+                    pause()
+                    continue
 
             print("")
             print(col("EXOTIC MASTER:", BOLD))
@@ -34744,6 +34799,7 @@ local function buildState()
         counter_version = Config.Version,
 
         username = LocalPlayer.Name,
+        user_id = tostring(LocalPlayer.UserId),
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,

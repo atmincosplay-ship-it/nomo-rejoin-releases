@@ -1,0 +1,8 @@
+CREATE TABLE IF NOT EXISTS exo_versions (
+ version INTEGER PRIMARY KEY AUTOINCREMENT,
+ published INTEGER NOT NULL, archive TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nomo_activity (
+ uid TEXT PRIMARY KEY, first_observed INTEGER NOT NULL,
+ last_reported INTEGER DEFAULT 0, last_online INTEGER DEFAULT 0
+);

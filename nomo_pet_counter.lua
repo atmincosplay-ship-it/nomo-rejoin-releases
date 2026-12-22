@@ -1443,6 +1443,7 @@ local function buildState()
         counter_version = Config.Version,
 
         username = LocalPlayer.Name,
+        user_id = tostring(LocalPlayer.UserId),
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
