@@ -16,14 +16,14 @@ class WindowRecovery(unittest.TestCase):
         self.assertFalse(app._window_hidden("Permission Denial", self.pkg))
         self.assertFalse(app._window_hidden("mLastFocus=Window{abc u0 free.nokaA/.Main}", self.pkg))
 
-    def test_restore_only_lost_peers(self):
+    def test_restore_running_peers_even_when_visible(self):
         pair = ({"17"}, {"316"})
         with patch.object(app, "_configured_clone_packages", return_value=[]), patch.object(
                 app, "_window_dump", return_value=self.visible), patch.object(
                 app, "_rotation_restore_window", return_value="restored") as restore, patch.object(app, "log_activity"):
             app._restore_lost_windows("free.nokaC", {}, {self.pkg: pair, "free.nokaB": pair})
-            restore.assert_called_once()
-            self.assertEqual(restore.call_args.args[1], "free.nokaB")
+            self.assertEqual(restore.call_count, 2)
+            self.assertEqual(restore.call_args_list[-1].args[1], "free.nokaB")
             self.assertEqual(restore.call_args.kwargs["expected"], pair)
 
     def test_changed_task_never_focused(self):
@@ -58,7 +58,7 @@ class WindowRecovery(unittest.TestCase):
         before = {self.pkg: ({"17"}, {"316"})}
         target = "free.nokaC"
         with patch.object(app, "_configured_clone_packages", return_value=[]), patch.object(
-                app, "_visible_peer_tasks", return_value=before), patch.object(
+                app, "_running_peer_tasks", return_value=before), patch.object(
                 app, "_restore_lost_windows") as restore, patch.object(app, "log_activity"), patch.object(
                 app.time, "sleep"), patch.object(app, "package_pids_checked", side_effect=[
                     (True, [11], ""), (True, [11], ""), (True, [22], "")]), patch.object(

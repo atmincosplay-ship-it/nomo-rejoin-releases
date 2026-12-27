@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.214"
+__version__ = "V4.81.215"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -5566,17 +5566,16 @@ def _window_dump(cfg):
     return text
 
 
-def _visible_peer_tasks(pkg, cfg, siblings):
+def _running_peer_tasks(pkg, cfg, siblings):
     candidates = set(siblings) | set(cfg.get("_rotation_peers", ()))
     candidates.discard(pkg)
     if not candidates or not _is_noka_clone_package(pkg) or not cfg.get("minimized_window_detection_enabled", True):
         return {}
-    dump = _window_dump(cfg)
-    visible = [p for p in candidates if _is_noka_clone_package(p) and _window_visibility(dump, p)]
-    if not visible:
+    running = sorted(p for p in candidates if _is_noka_clone_package(p))
+    if not running:
         return {}
     snapshot = _rotation_snapshot(dict(cfg, _rotation_peers=sorted(candidates | {pkg})))
-    return {p: snapshot[p] for p in visible if snapshot[p][0] and len(snapshot[p][1] or ()) == 1}
+    return {p: snapshot[p] for p in running if snapshot[p][0] and len(snapshot[p][1] or ()) == 1}
 
 
 def _window_hidden(dump, pkg):
@@ -5588,16 +5587,9 @@ def _window_hidden(dump, pkg):
 
 
 def _restore_lost_windows(pkg, cfg, before):
-    if not before:
-        return
     peers = set(cfg.get("_rotation_peers", ())) | set(_configured_clone_packages(cfg)) | {pkg} | set(before)
-    check = dict(cfg, _rotation_peers=sorted(peers))
-    for peer, identity in before.items():
-        dump = _window_dump(cfg)
-        if _window_hidden(dump, peer):
-            result = _rotation_restore_window(check, peer, expected=identity)
-            log_activity("Sibling window: " + result, peer, CYAN)
-            print(result, flush=True)
+    time.sleep(1)
+    _restore_peer_tasks(dict(cfg, _rotation_peers=sorted(peers)), before)
 
 
 def _wake_session(tab, cfg, target, runtime):
@@ -6299,6 +6291,8 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         original = rotation_stop.setdefault("original", frozenset(initial))
         new = set(ids) - original
         if new:
+            if not original.intersection(ids):
+                rotation_stop["replacement"] = set(map(str, new))
             return (f"New PID detected for {pkg}. Original {sorted(original)}, "
                     f"new {sorted(new)}. Leaving new processes running.")
         return ""
@@ -6343,8 +6337,8 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         return True, "stopped (exact PID; sibling PIDs+tasks verified)"
 
     restore_rotation = rotation_stop is not None and "restore_peers" in rotation_stop
-    visible_peers = (rotation_stop["restore_peers"] if restore_rotation
-                     else _visible_peer_tasks(pkg, cfg, sibling_before))
+    peer_tasks = (rotation_stop["restore_peers"] if restore_rotation
+                  else _running_peer_tasks(pkg, cfg, sibling_before))
     signalled = False
     try:
         for _ in range(max(1, int(tries or 1))):
@@ -6385,14 +6379,10 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         log_activity(msg, pkg, RED)
         return False, msg
     finally:
-        if signalled and visible_peers:
+        if signalled and peer_tasks:
             try:
-                if restore_rotation:
-                    # Floating windows can disappear without a WindowManager flag change.
-                    time.sleep(1)
-                    _restore_rotation_peers(cfg, visible_peers)
-                else:
-                    _restore_lost_windows(pkg, cfg, visible_peers)
+                # Floating windows can disappear without a WindowManager flag change.
+                _restore_lost_windows(pkg, cfg, peer_tasks)
             except Exception as exc:
                 log_activity("Window restore unavailable: " + type(exc).__name__, pkg, YELLOW)
 
@@ -9080,6 +9070,96 @@ def _rotation_result(state, baseline, completed):
     return None
 
 
+def _rotation_route(tab, profiles, cfg):
+    """Use only this package's locally saved Garden invite, never a shared restock pool."""
+    pkg, name = tab["package"], str(tab.get("user_name") or "").strip().casefold()
+    garden = "126884695634066"
+    for profile in [*profiles, tab]:
+        if profile.get("package") != pkg:
+            continue
+        saved = str(profile.get("server_link") or "").strip()
+        if not (is_private_restock_route(saved) or is_roblox_server_share_route(saved)
+                or any(profile.get("private_server_" + key)
+                       for key in ("id", "access_code", "link_code", "browser_link"))):
+            continue
+        account = str(profile.get("hatcher_name") or profile.get("user_name") or "").strip().casefold()
+        owner = str(profile.get("private_server_owner_id") or "")
+        uid = str(tab.get("user_id") or tab.get("roblox_user_id") or "")
+        if owner and not uid:
+            state, err = read_state(tab)
+            if not err:
+                uid = _rotation_identity(tab, state)
+        if (account and account != name) or (owner and uid and owner != uid):
+            raise ValueError(f"{pkg} private server account mismatch. Check the Hatcher profile.")
+        link = hatcher_profile_private_link(profile, hcfg={"expected_place_id": garden}, cfg=cfg,
+                                            refresh_vip=False)
+        if (not is_private_restock_route(link)
+                or any(str(place) != garden for place in (
+                    profile.get("private_server_place_id"), profile.get("private_server_actual_place_id"),
+                    extract_place_id_from_link(link)) if place)):
+            raise ValueError(f"{pkg} needs a valid saved Garden private server. No public fallback.")
+        return link
+    return DEFAULT_RESTOCK_LINK
+
+
+def _rotation_background(pkg, cfg, replacement):
+    """Accept a stable taskless replacement only after the account counter goes quiet."""
+    tab = cfg.get("_rotation_tabs", {}).get(pkg)
+    if not tab or not replacement:
+        return False
+    stamp = None
+    for delay in (0, 5, 10, 15, 5):
+        if delay and not _rejoin_only_sleep(delay):
+            raise ValueError("Rotation stopped during background check.")
+        ids, tasks = _rotation_snapshot(dict(cfg, _rotation_peers=[pkg]))[pkg]
+        if ids is None:
+            return False
+        if not ids:
+            return True
+        if ids != replacement or tasks != set():
+            return False
+        dump = _window_dump(cfg)
+        if not re.search(r"Window #\d+ Window\{", dump) or pkg + "/" in dump:
+            return False
+        state, error = read_state(tab)
+        if (error or not state_timestamp_valid(state) or not _rotation_identity(tab, state)
+                or int(state["ts"]) > now()):
+            return False
+        current = (state["ts"], state.get("write_seq"), state.get("job_id"))
+        if stamp is not None and stamp != current:
+            return False
+        stamp = current
+        if delay >= 5 and now() - int(state["ts"]) >= 30:
+            cfg.setdefault("_rotation_idle", {})[pkg] = (ids, current)
+            print(f"{pkg} background PID {sorted(ids)} • no task, window or new heartbeat. Left running.")
+            return True
+    return False
+
+
+def _rotation_idle_matches(pkg, cfg, ids, tasks):
+    record = cfg.get("_rotation_idle", {}).get(pkg)
+    if not record:
+        return False
+    if ids == set():
+        cfg["_rotation_idle"].pop(pkg)
+        return False
+    state, err = read_state(cfg["_rotation_tabs"][pkg])
+    dump = _window_dump(cfg)
+    if (ids != record[0] or tasks != set() or err or not state
+            or (state.get("ts"), state.get("write_seq"), state.get("job_id")) != record[1]
+            or not re.search(r"Window #\d+ Window\{", dump) or pkg + "/" in dump):
+        raise ValueError(f"Rotation halted. Background state changed for {pkg}.")
+    return True
+
+
+def _rotation_available(pkg, cfg):
+    if pkg in cfg.get("_rotation_idle", {}):
+        ids, tasks = _rotation_snapshot(dict(cfg, _rotation_peers=[pkg]))[pkg]
+        if _rotation_idle_matches(pkg, cfg, ids, tasks):
+            return True
+    return package_alive_status(pkg, cfg, fresh=True)[0] == "DEAD"
+
+
 def _rotation_check_peers(cfg, targets, before=None):
     """Track other clones across a visit or shutdown, including retries."""
     if not set(cfg.get("_rotation_peers", ())) - targets:
@@ -9087,7 +9167,7 @@ def _rotation_check_peers(cfg, targets, before=None):
     snapshot = _rotation_snapshot(cfg)
     peers = {}
     for peer, (pids, tasks) in snapshot.items():
-        if peer in targets:
+        if peer in targets or _rotation_idle_matches(peer, cfg, pids, tasks):
             continue
         if pids is None or (pids and tasks is None):
             raise ValueError(f"Rotation halted. Cannot verify PIDs or tasks for {peer}.")
@@ -9109,7 +9189,7 @@ def _rotation_check_peers(cfg, targets, before=None):
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     global _STOP_REQUESTED
     pkg = tab["package"]
-    if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+    if not _rotation_available(pkg, cfg):
         raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
     peers = _rotation_check_peers(cfg, {pkg})
     started = now()
@@ -9117,9 +9197,12 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     baseline = None
     if uid and all(type(previous.get(k)) is int for k in ("total_rebirths", "garden_coins")):
         baseline = previous["total_rebirths"], previous["garden_coins"]
-    print(f"Opening {pkg} • {tab['user_name']} • waiting for a fresh garden report", flush=True)
+    link = tab.get("_rotation_link", DEFAULT_RESTOCK_LINK)
+    route = "PRIVATE" if link != DEFAULT_RESTOCK_LINK else "PUBLIC"
+    print(f"Opening {pkg} • {tab['user_name']} • {route} request • waiting for a fresh garden report", flush=True)
+    cfg.get("_rotation_idle", {}).pop(pkg, None)
     try:
-        ok, note = open_roblox(pkg, DEFAULT_RESTOCK_LINK, cfg, soft=True, require_stop=False,
+        ok, note = open_roblox(pkg, link, cfg, soft=True, require_stop=False,
                                reason="ascension rotation")
         if not ok:
             print("Launch failed", note)
@@ -9143,6 +9226,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
             if (str(state.get("place_id")) != "126884695634066" or not state.get("job_id")
                     or state.get("disconnected")):
                 continue
+            if route == "PRIVATE" and state.get("private_server_known"):
+                owner = str(state.get("private_server_owner_id") or "")
+                if state.get("is_private_server") is False or (owner and owner != uid):
+                    return "Check private server", now() + 900
             if testing:
                 coins = state.get("garden_coins")
                 timer = garden_cooldown(state)
@@ -9172,7 +9259,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
             _rotation_check_peers(cfg, {pkg}, peers)
 
 
-def _restore_rotation_peers(cfg, peers):
+def _restore_peer_tasks(cfg, peers):
     for peer, identity in peers.items():
         try:
             if len(identity[1]) != 1:
@@ -9197,6 +9284,11 @@ def _rotation_close(pkg, cfg, peers=None):
         ok, note = force_stop_package(pkg, cfg, rotation_stop=rotation_stop)
         _rotation_check_peers(cfg, {pkg}, peers)
         if not ok:
+            if rotation_stop.get("replacement"):
+                print(f"{pkg} replacement PID detected. Checking for an active session...", flush=True)
+                if _rotation_background(pkg, cfg, rotation_stop["replacement"]):
+                    _rotation_check_peers(cfg, {pkg}, peers)
+                    return
             raise ValueError(f"Rotation halted. Could not verify {pkg} closed. {note}")
         for delay in (0, 0.5, 1):
             if delay:
@@ -9330,6 +9422,13 @@ def garden_rotation_menu(cfg):
                 print(_rotation_restore_window(cfg, tab["package"]))
             pause()
             return
+        profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
+        selected = [dict(tab, _rotation_link=_rotation_route(tab, profiles, cfg)) for tab in selected]
+        cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
+        cfg["_rotation_idle"] = {}
+        for tab in selected:
+            label = "PUBLIC (no saved private server)" if tab["_rotation_link"] == DEFAULT_RESTOCK_LINK else "PRIVATE"
+            print(f"{tab['package']} • requested route {label}")
         print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
         if mode == "t":
             _test_garden_rotation(cfg, selected)
@@ -9381,7 +9480,7 @@ def _rotation_prepare(cfg, tabs):
     if running and len(tabs) > 1:
         for tab in tabs:
             pkg = tab["package"]
-            if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+            if not _rotation_available(pkg, cfg):
                 raise ValueError(f"Could not verify {pkg} stayed closed. Check other rejoiners.")
 
 
