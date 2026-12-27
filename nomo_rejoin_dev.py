@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.203"
+__version__ = "V4.81.204"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8894,19 +8894,20 @@ def ascension_progress(state):
     return count, count * 10, f"{count + 1}T"
 
 
-def garden_cooldown(state):
+def garden_cooldown(state, *, estimate=False):
     if not state:
         return "-"
     seconds, age = state.get("ascension_cooldown"), state.get("age")
     if type(seconds) is not int or seconds < 0:
         return "-"
-    if type(age) is not int or not 0 <= age <= 60:
+    if type(age) is not int or age < 0 or (age > 60 and not estimate):
         return "Stale"
+    prefix = "~" if age > 60 else ""
     left = seconds - age
     if left <= 0:
-        return "Clear"
+        return prefix + "Clear"
     hours, rest = divmod(left, 3600)
-    return f"{hours:02}:{rest // 60:02}:{rest % 60:02}"
+    return f"{prefix}{hours:02}:{rest // 60:02}:{rest % 60:02}"
 
 
 def garden_tracker_tabs(cfg):
@@ -9177,7 +9178,7 @@ def garden_coin_tracker(cfg):
             state, error = read_state(tab)
             name, balance, left, status, age, source = garden_coin_row(tab, state, completed)
             count, earned, cost = ascension_progress(None if status == "Mismatch" else state)
-            timer = garden_cooldown(None if status == "Mismatch" else state)
+            timer = garden_cooldown(None if status == "Mismatch" else state, estimate=True)
             progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True),
                              (cost, WHITE, True), (timer, GREEN if timer == "Clear" else CYAN)])
             rows.append([(name, WHITE), (balance, CYAN, True), (left, WHITE, True),
@@ -9192,6 +9193,7 @@ def garden_coin_tracker(cfg):
         draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
+        print("~ = estimated from the last report. ~Clear needs a fresh check.")
         print("Done = observed 400 balance. Clear = cooldown expired. R refreshes. Funds need counter v3.18.")
         if input("R refresh | Enter back: ").strip().lower() != "r":
             return

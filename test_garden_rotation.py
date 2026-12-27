@@ -11,6 +11,13 @@ class Rotation(unittest.TestCase):
     state = dict(username="Alice", user_id="1", place_id="126884695634066", job_id="garden",
                  ts=1001, age=1, garden_coins=330, total_rebirths=33, ascension_cooldown=0)
 
+    def test_tracker_estimates_only(self):
+        for age, expected in [(60, "00:59:00"), (61, "~00:58:59"), (3600, "~Clear"),
+                              (86400, "~Clear"), (-1, "Stale"), (None, "Stale")]:
+            state = dict(ascension_cooldown=3600, age=age)
+            self.assertEqual(app.garden_cooldown(state, estimate=True), expected)
+            self.assertEqual(app.garden_cooldown(state), expected if age == 60 else "Stale")
+
     def test_result(self):
         with patch.object(app, "now", return_value=1000):
             self.assertIsNone(app._rotation_result(self.state, None, {}))
