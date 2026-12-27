@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.218"
+__version__ = "V4.81.219"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -7214,6 +7214,7 @@ def open_roblox_protocol_activity_nudge(pkg, link, cfg, rt_tab=None):
     if not pkg or not link:
         return False, "missing package/link"
 
+    _exotic_before_launch()
     process_status, process_note = package_alive_status(pkg, cfg, fresh=True)
     if process_status != "ALIVE":
         return False, (
@@ -7455,6 +7456,7 @@ def open_package_launcher(pkg, cfg):
     if not pkg:
         return False, "no package"
 
+    _exotic_before_launch()
     code, output = shell_timeout(
         f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1",
         cfg,
@@ -7764,6 +7766,7 @@ def open_roblox(pkg, link, cfg, soft=False, rt_tab=None, reason="", require_stop
     if not link or str(link).startswith("PUT_"):
         return False, "no link"
 
+    _exotic_before_launch()
     link = android_launch_roblox_link(link, cfg)
 
     hard_launch_peer_diag = False
@@ -37095,7 +37098,53 @@ def _start_exotic_key_job(cfg, mode):
     return True
 
 
+_EXOTIC_TICK_LOCK = threading.Lock()
+_EXOTIC_SERVICE = None
+
+
+def _exotic_service_tick():
+    try:
+        cfg = _nomo_read_all().get(_MERGED_SECTIONS[str(CONFIG_FILE)])
+        if isinstance(cfg, dict) and cfg:
+            return exotic_key_manager_tick(cfg)
+    except Exception as exc:
+        log_activity(f"EXO scheduled check failed ({type(exc).__name__})", "", YELLOW)
+
+
+def _exotic_service_loop():
+    while True:
+        time.sleep(30)
+        _exotic_service_tick()
+
+
+def _start_exotic_service():
+    global _EXOTIC_SERVICE
+    if _EXOTIC_SERVICE is None or not _EXOTIC_SERVICE.is_alive():
+        _EXOTIC_SERVICE = threading.Thread(target=_exotic_service_loop, name="nomo-exo", daemon=True)
+        _EXOTIC_SERVICE.start()
+
+
+def _exotic_before_launch():
+    """Allow a due sync to finish before AutoExec reads the workspace."""
+    if _EXOTIC_SERVICE is None or _exotic_service_tick() == "disabled":
+        return
+    deadline = time.monotonic() + 15
+    while True:
+        with _EXOTIC_KEY_JOB_LOCK:
+            if not _EXOTIC_KEY_JOB.get("running"):
+                return
+        if time.monotonic() >= deadline:
+            print("EXO sync still pending after 15s. Launching with existing local files.", flush=True)
+            return
+        time.sleep(0.25)
+
+
 def exotic_key_manager_tick(cfg, force_read=False, force_generate=False):
+    with _EXOTIC_TICK_LOCK:
+        return _exotic_tick_locked(cfg, force_read, force_generate)
+
+
+def _exotic_tick_locked(cfg, force_read=False, force_generate=False):
     """One non-blocking device key-manager tick; safe every dashboard loop."""
     global _EXOTIC_KEY_LAST_TICK
     if not bool(cfg.get("exotic_key_manager_enabled", True)):
@@ -53394,6 +53443,7 @@ def main():
     except Exception as exc:
         log_activity(f"Exotic key manager startup failed: {cut(exc, 90)}", "", YELLOW)
 
+    _start_exotic_service()
     while True:
         reset_terminal()
         drain_stdin()
