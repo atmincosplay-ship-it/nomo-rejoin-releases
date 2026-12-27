@@ -236,7 +236,7 @@ class WindowRestore(unittest.TestCase):
     def test_existing_task_only(self):
         snapshot = {"free.nokaA": ({"12042"}, {"316"}), "free.nokaB": ({"29182"}, {"322"})}
         for line, expected in [("mCurrentFocus=Window{abc u0 free.nokaA/.Main}", "Android focused"),
-                               ("Window{abc u0 free.nokaA/.Main}", "unconfirmed")]:
+                               ("Window{abc u0 free.nokaA/.Main}", "did not confirm visibility")]:
             with patch.object(app, "_rotation_snapshot", return_value=snapshot), patch.object(
                     app.time, "sleep"), patch.object(app, "shell_timeout", side_effect=[(0, ""), (0, line)]) as cmd:
                 self.assertIn(expected, app._rotation_restore_window({}, "free.nokaA"))

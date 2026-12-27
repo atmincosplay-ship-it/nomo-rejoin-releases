@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.212"
+__version__ = "V4.81.213"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -5541,6 +5541,95 @@ def package_activity_status(pkg, cfg):
 _WINDOW_DUMP_CACHE = {"ts": 0, "text": "", "ok": False}
 
 
+def _window_visibility(text, pkg):
+    """Only trust focus or explicit visibility flags on exact app windows."""
+    match = r"\s" + re.escape(pkg) + "/"
+    if re.search(r"mCurrentFocus=[^\n]*" + match, text):
+        return True
+    hidden = False
+    for block in re.split(r"(?m)^\s*Window #\d+ Window\{", text)[1:]:
+        if not re.search(match, block.partition("\n")[0]):
+            continue
+        flag = re.search(r"\bisVisible=(true|false)\b", block)
+        if not flag:
+            flag = re.search(r"\bisOnScreen=(true|false)\b", block)
+        if flag and flag[1] == "true":
+            return True
+        hidden |= bool(flag or "mHasSurface=false" in block)
+    return False if hidden else None
+
+
+def _window_dump(cfg):
+    rc, text = shell_timeout("dumpsys window windows", cfg, capture=True, timeout=5)
+    if rc or not text or "Permission Denial" in text:
+        return ""
+    return text
+
+
+def _visible_peer_tasks(pkg, cfg, siblings):
+    candidates = set(siblings) | set(cfg.get("_rotation_peers", ()))
+    candidates.discard(pkg)
+    if not candidates or not _is_noka_clone_package(pkg) or not cfg.get("minimized_window_detection_enabled", True):
+        return {}
+    dump = _window_dump(cfg)
+    visible = [p for p in candidates if _is_noka_clone_package(p) and _window_visibility(dump, p)]
+    if not visible:
+        return {}
+    snapshot = _rotation_snapshot(dict(cfg, _rotation_peers=sorted(candidates | {pkg})))
+    return {p: snapshot[p] for p in visible if snapshot[p][0] and len(snapshot[p][1] or ()) == 1}
+
+
+def _window_hidden(dump, pkg):
+    visible = _window_visibility(dump, pkg)
+    if visible is not None:
+        return not visible
+    # A missing record is meaningful only in a recognizable window listing.
+    return bool(re.search(r"Window #\d+ Window\{", dump) and pkg + "/" not in dump)
+
+
+def _restore_lost_windows(pkg, cfg, before):
+    if not before:
+        return
+    peers = set(cfg.get("_rotation_peers", ())) | set(_configured_clone_packages(cfg)) | {pkg} | set(before)
+    check = dict(cfg, _rotation_peers=sorted(peers))
+    for peer, identity in before.items():
+        dump = _window_dump(cfg)
+        if _window_hidden(dump, peer):
+            result = _rotation_restore_window(check, peer, expected=identity)
+            log_activity("Sibling window: " + result, peer, CYAN)
+            print(result, flush=True)
+
+
+def _wake_session(tab, cfg, target, runtime):
+    """Offer a hidden task one chance to resume before ordinary join recovery."""
+    pkg = tab["package"]
+    if (not _is_noka_clone_package(pkg) or not cfg.get("minimized_window_detection_enabled", True)
+            or now() - runtime.get("window_wake_at", 0) < 60
+            or runtime.get("manual_login_needed") or runtime.get("face_lock_detected")
+            or runtime.get("captcha_ui_visible") or is_on_hold(pkg)):
+        return False
+    if not _window_hidden(_window_dump(cfg), pkg):
+        return False
+    peers = set(cfg.get("_rotation_peers", ())) | set(_configured_clone_packages(cfg)) | {pkg}
+    check = dict(cfg, _rotation_peers=sorted(peers))
+    runtime["window_wake_at"] = now()
+    requested, result = _focus_existing_task(check, pkg)
+    log_activity("Window recovery: " + result, pkg, CYAN)
+    start = now()
+    if not requested:
+        return False
+    place = "129954712878723" if target == "market" else str(tab.get("expected_place_id") or "126884695634066")
+    for _ in range(6):
+        time.sleep(2)
+        state, err = read_state(tab)
+        if (not err and state_timestamp_valid(state) and start < int(state["ts"]) <= now()
+                and _rotation_identity(tab, state) and str(state.get("place_id")) == place
+                and _hatcher_session_status(state, place, runtime)[0] in ("Linked", "Reported")
+                and not state.get("disconnected")):
+            return True
+    return False
+
+
 def package_visible_window(pkg, cfg):
     """Best-effort visible-window check for minimized/floating clone icons."""
     if not cfg.get("minimized_window_detection_enabled", True):
@@ -5560,10 +5649,8 @@ def package_visible_window(pkg, cfg):
     if not _WINDOW_DUMP_CACHE.get("ok"):
         return None, "window dump unavailable"
 
-    low = str(_WINDOW_DUMP_CACHE.get("text", "")).lower()
-    if pkg.lower() in low:
-        return True, "visible window"
-    return False, "minimized/no visible window"
+    visible = _window_visibility(str(_WINDOW_DUMP_CACHE["text"]), pkg)
+    return visible, {True: "visible window", False: "hidden window", None: "visibility unknown"}[visible]
 
 
 def _kill_exact_package_pids(pkg, pids, signal_name, cfg):
@@ -6255,42 +6342,53 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         log_activity("PID-only stopped", pkg, YELLOW)
         return True, "stopped (exact PID; sibling PIDs+tasks verified)"
 
-    for _ in range(max(1, int(tries or 1))):
-        pids, err = checked_ids("before signal")
-        if pids is None:
-            return False, err
-        if not pids:
-            return finish_success()
+    visible_peers = _visible_peer_tasks(pkg, cfg, sibling_before)
+    signalled = False
+    try:
+        for _ in range(max(1, int(tries or 1))):
+            pids, err = checked_ids("before signal")
+            if pids is None:
+                return False, err
+            if not pids:
+                return finish_success()
 
-        guard = cfg.get("_hatcher_stop_guard")
-        if guard and (not callable(guard) or set(pids) != set(initial) or not guard()):
-            return False, "target changed before stop"
-        _kill_exact_package_pids(pkg, pids, "TERM", cfg)
-        time.sleep(float(wait_after or 0.8))
+            guard = cfg.get("_hatcher_stop_guard")
+            if guard and (not callable(guard) or set(pids) != set(initial) or not guard()):
+                return False, "target changed before stop"
+            signalled = True
+            _kill_exact_package_pids(pkg, pids, "TERM", cfg)
+            time.sleep(float(wait_after or 0.8))
 
-        survivors, err = checked_ids("after TERM")
-        if survivors is None:
-            return False, err
-        if survivors:
-            if guard and (not set(survivors).issubset(initial) or not guard()):
-                return False, "target changed after TERM"
-            _kill_exact_package_pids(pkg, survivors, "KILL", cfg)
-            time.sleep(0.6)
-
-        for _wait in range(6):
-            survivors, err = checked_ids("while confirming stop")
+            survivors, err = checked_ids("after TERM")
             if survivors is None:
                 return False, err
-            if not survivors:
-                return finish_success()
-            time.sleep(0.4)
+            if survivors:
+                if guard and (not set(survivors).issubset(initial) or not guard()):
+                    return False, "target changed after TERM"
+                _kill_exact_package_pids(pkg, survivors, "KILL", cfg)
+                time.sleep(0.6)
 
-    survivors, err = checked_ids("after stop retries")
-    if survivors is None:
-        return False, err
-    msg = "PID stop failed; survivors=" + ",".join(map(str, survivors))
-    log_activity(msg, pkg, RED)
-    return False, msg
+            for _wait in range(6):
+                survivors, err = checked_ids("while confirming stop")
+                if survivors is None:
+                    return False, err
+                if not survivors:
+                    return finish_success()
+                time.sleep(0.4)
+
+        survivors, err = checked_ids("after stop retries")
+        if survivors is None:
+            return False, err
+        msg = "PID stop failed; survivors=" + ",".join(map(str, survivors))
+        log_activity(msg, pkg, RED)
+        return False, msg
+    finally:
+        if signalled and visible_peers:
+            try:
+                _restore_lost_windows(pkg, cfg, visible_peers)
+            except Exception as exc:
+                log_activity("Window restore unavailable: " + type(exc).__name__, pkg, YELLOW)
+
 
 
 
@@ -9021,11 +9119,15 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
             return "Launch failed", now() + 900
         deadline = time.monotonic() + 120
         waiting = False
+        wake_checked = False
         while time.monotonic() < deadline:
             if not _rejoin_only_sleep(5):
                 return "Stopped", 0
             state, err = read_state(tab)
             if err or not state or state["ts"] <= started or not 0 <= state["age"] <= 30:
+                if not waiting and not wake_checked and now() - started >= 45:
+                    wake_checked = True
+                    _wake_session(tab, cfg, "hatcher", {})
                 continue
             actual = _rotation_identity(tab, state)
             if not actual or (uid and actual != uid):
@@ -9144,31 +9246,36 @@ def _rotation_diagnostics(cfg, tabs):
             return
 
 
-def _rotation_restore_window(cfg, pkg):
+def _rotation_restore_window(cfg, pkg, expected=None):
+    return _focus_existing_task(cfg, pkg, expected)[1]
+
+
+def _focus_existing_task(cfg, pkg, expected=None):
     """Request focus for one existing task without a launcher or rejoin intent."""
     before = _rotation_snapshot(cfg)
     pids, tasks = before[pkg]
+    if expected is not None and before[pkg] != expected:
+        return False, f"{pkg} PID or task changed. No action taken."
     if not pids or not tasks or len(tasks) != 1:
-        return f"{pkg} needs a running process and one identifiable task. No action taken."
+        return False, f"{pkg} needs a running process and one identifiable task. No action taken."
     task = next(iter(tasks))
     if not re.fullmatch(r"[0-9]+", task) or int(task) <= 0:
-        return "Invalid Android task ID. No action taken."
+        return False, "Invalid Android task ID. No action taken."
     for other, (ids, other_tasks) in before.items():
         if other != pkg and (other_tasks is None or task in other_tasks or ids is None or ids & pids):
-            return f"Cannot verify isolation from {other}. No action taken."
+            return False, f"Cannot verify isolation from {other}. No action taken."
     rc, out = shell_timeout(f"am task focus {task}", cfg, capture=True, timeout=6)
     if rc or re.search(r"unknown command|exception|error:|permission denial", out or "", re.I):
-        return f"Android could not focus task {task}. Try selecting {pkg} in Recents."
+        return False, f"Android could not focus task {task}. Try selecting {pkg} in Recents."
     time.sleep(1)
     rc, dump = shell_timeout("dumpsys window windows", cfg, capture=True, timeout=5)
     after = _rotation_snapshot(cfg)
     if after.get(pkg) != before[pkg]:
-        return f"{pkg} PID or task changed or became unreadable. Check option 24 D."
-    focused = any("mCurrentFocus=" in line and re.search(r"\s" + re.escape(pkg) + "/", line)
-                  for line in (dump or "").splitlines())
-    if rc or not focused:
-        return f"Task {task} focus unconfirmed. Check the window or try Android Recents."
-    return f"Android focused {pkg} task {task}. PID unchanged. Check the game window."
+        return False, f"{pkg} PID or task changed or became unreadable. Check option 24 D."
+    _WINDOW_DUMP_CACHE["ts"] = 0
+    if not rc and _window_visibility(dump or "", pkg):
+        return True, f"Android focused or displayed {pkg} task {task}. PID unchanged. Check the game window."
+    return True, f"Task {task} focus requested. PID unchanged. Android did not confirm visibility."
 
 
 def garden_rotation_menu(cfg):
@@ -22400,6 +22507,15 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
         core.save()
         log_activity(f"open held by manual verification: {cut(manual_note, 70)}", pkg, YELLOW)
         return False, manual_note
+    if (target in ("hatcher", "market") and not manual_hold
+            and (item.get("manual_option6") or item.get("stalled_ts") or item.get("no_game")
+                 or (not core.closed_only and mode in ("soft", "route") and not item.get("force")))
+            and not any(item.get(k) for k in ("scheduled", "solver_recovery", "auth_result_recovery",
+                                             "manual_auth_open", "manual_booster_route", "solver_success_requires_reopen"))
+            and _wake_session(tab, cfg, target, rt_tab)):
+        rt_tab["note"] = "Window restored, fresh game report"
+        core.save()
+        return True, rt_tab["note"]
     if core.closed_only:
         if not item.get("confirmed_closed_only") or target != "hatcher":
             return False, "automatic recovery requires confirmed death"
