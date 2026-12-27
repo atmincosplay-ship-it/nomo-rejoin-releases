@@ -50,6 +50,24 @@ class Rotation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "halted"):
             self.visit([], False)
 
+    def test_close_recheck(self):
+        for statuses, stops, error in [
+            (["UNKNOWN", "DEAD"], 1, None),
+            (["ALIVE"] * 3 + ["DEAD"], 2, None),
+            (["UNKNOWN"] * 3, 1, "UNKNOWN"),
+            (["ALIVE"] * 6, 2, "still running"),
+        ]:
+            with patch.object(app.time, "sleep"), patch.object(
+                app, "force_stop_package", return_value=(True, "stopped")
+            ) as stop, patch.object(app, "package_alive_status",
+                                    side_effect=[(x, "query") for x in statuses]):
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        app._rotation_close("free.nokaA", {})
+                else:
+                    app._rotation_close("free.nokaA", {})
+                self.assertEqual(stop.call_count, stops)
+
     def test_queue_and_restart(self):
         with TemporaryDirectory() as folder, patch("builtins.input",return_value="y"), \
                 patch.object(app, "package_alive_status", return_value=("DEAD","")), \

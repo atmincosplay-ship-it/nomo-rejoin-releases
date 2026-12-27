@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.202"
+__version__ = "V4.81.203"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9003,9 +9003,26 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
         return ("Unconfirmed" if waiting else "No fresh data"), now() + 900
     finally:
         if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
-            ok, note = force_stop_package(pkg, cfg)
-            if not ok or package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
-                raise ValueError(f"Rotation halted. Could not verify {pkg} closed. {note}")
+            _rotation_close(pkg, cfg)
+
+
+def _rotation_close(pkg, cfg):
+    """Allow one verified retry if Android brings the selected app back."""
+    for attempt in range(2):
+        ok, note = force_stop_package(pkg, cfg)
+        if not ok:
+            raise ValueError(f"Rotation halted. Could not verify {pkg} closed. {note}")
+        for delay in (0, 0.5, 1):
+            if delay:
+                time.sleep(delay)
+            status, detail = package_alive_status(pkg, cfg, fresh=True)
+            if status == "DEAD":
+                return
+        if status != "ALIVE":
+            raise ValueError(f"Rotation halted. {pkg} status {status}. {detail}")
+        if not attempt:
+            print(f"{pkg} still running after stop. Retrying once.", flush=True)
+    raise ValueError(f"Rotation halted. {pkg} still running after two stops. Check other rejoiners.")
 
 
 def garden_rotation_menu(cfg):
