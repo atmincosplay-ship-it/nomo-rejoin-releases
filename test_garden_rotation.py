@@ -111,22 +111,32 @@ class Rotation(unittest.TestCase):
             sleep.assert_called_with(559)
             self.assertEqual(json.loads((root/"garden-400.json").read_text()),{"1":True})
 
-    def test_protect_unselected_clone(self):
-        cfg = {"_rotation_peers": ["free.nokaA", "free.nokaC"]}
-        with patch.object(app, "package_alive_status", return_value=("ALIVE", "")), patch.object(
-                app, "force_stop_package") as stop:
-            with self.assertRaisesRegex(ValueError, "protect free.nokaA"):
-                app._rotation_prepare(cfg, [{"package": "free.nokaC"}])
-            stop.assert_not_called()
-
-    def test_peer_appears_before_retry(self):
-        cfg = {"_rotation_peers": ["free.nokaA", "free.nokaC"]}
-        with patch.object(app.time, "sleep"), patch.object(app, "package_alive_status",
-                side_effect=[("DEAD", "")] + [("ALIVE", "")]*4), patch.object(
+    def test_prepare_only_c_with_live_peers(self):
+        snap = {"A": ({"11"}, {"1"}), "B": ({"22"}, {"2"}), "C": ({"33"}, {"3"})}
+        cfg = {"_rotation_peers": list(snap)}
+        with patch.object(app, "_rotation_snapshot", return_value=snap), patch.object(
+                app, "package_alive_status", side_effect=[("ALIVE", ""), ("DEAD", "")]), patch.object(
                 app, "force_stop_package", return_value=(True, "")) as stop:
-            with self.assertRaisesRegex(ValueError, "protect free.nokaA"):
-                app._rotation_close("free.nokaC", cfg)
-            stop.assert_called_once_with("free.nokaC", cfg, rotation_stop={})
+            app._rotation_prepare(cfg, [{"package": "C"}])
+            stop.assert_called_once_with("C", cfg, rotation_stop={})
+
+    def test_peer_loss_blocks_retry(self):
+        snap = {"A": ({"11"}, {"1"}), "C": ({"33"}, {"3"})}
+        for changed, msg in [((set(), set()), "lost PID"), (({"11"}, set()), "lost task"),
+                             ((None, None), "Cannot verify")]:
+            with patch.object(app, "_rotation_snapshot", side_effect=[snap, dict(snap, A=changed)]), patch.object(
+                    app, "force_stop_package", return_value=(True, "")) as stop:
+                with self.assertRaisesRegex(ValueError, msg):
+                    app._rotation_close("C", {"_rotation_peers": list(snap)})
+                self.assertEqual(stop.call_count, 1)
+
+    def test_shared_task_blocks_stop(self):
+        snap = {"A": ({"11"}, {"3"}), "C": ({"33"}, {"3"})}
+        with patch.object(app, "_rotation_snapshot", return_value=snap), patch.object(
+                app, "force_stop_package") as stop:
+            with self.assertRaisesRegex(ValueError, "shares"):
+                app._rotation_close("C", {"_rotation_peers": list(snap)})
+            stop.assert_not_called()
 
     def test_prepare_while_running(self):
         tabs = [self.tab, {"package":"free.nokaB"}, {"package":"free.nokaC"}]

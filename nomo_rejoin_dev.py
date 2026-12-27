@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.210"
+__version__ = "V4.81.211"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8975,16 +8975,30 @@ def _rotation_result(state, baseline, completed):
     return None
 
 
-def _rotation_check_peers(cfg, allowed):
-    """Avoid closing a shared Android window group while other clones are active."""
-    for peer in cfg.get("_rotation_peers", ()):
-        if peer in allowed:
+def _rotation_check_peers(cfg, targets, before=None):
+    """Track other clones across a visit or shutdown, including retries."""
+    if not set(cfg.get("_rotation_peers", ())) - targets:
+        return {}
+    snapshot = _rotation_snapshot(cfg)
+    peers = {}
+    for peer, (pids, tasks) in snapshot.items():
+        if peer in targets:
             continue
-        status, note = package_alive_status(peer, cfg, fresh=True)
-        if status == "ALIVE":
-            raise ValueError(f"Rotation halted to protect {peer}. Close it manually before restarting option 24.")
-        if status != "DEAD":
-            raise ValueError(f"Rotation halted. Cannot verify {peer}. {note}")
+        if pids is None or (pids and tasks is None):
+            raise ValueError(f"Rotation halted. Cannot verify PIDs or tasks for {peer}.")
+        for target in targets:
+            target_ids, target_tasks = snapshot.get(target, (None, None))
+            if pids and (target_ids is None or target_tasks is None):
+                raise ValueError(f"Rotation halted. Cannot verify isolation of {target}.")
+            if pids and (pids & target_ids or tasks & target_tasks):
+                raise ValueError(f"Rotation halted. {target} shares a PID or task with {peer}.")
+        peers[peer] = (pids, tasks or set())
+    for peer, pair in (before or {}).items():
+        for label, old, current in zip(("PID", "task"), pair, peers.get(peer, (set(), set()))):
+            missing = old - current
+            if missing:
+                raise ValueError(f"Rotation halted. {peer} lost {label} {sorted(missing)}.")
+    return peers
 
 
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
@@ -8992,7 +9006,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     pkg = tab["package"]
     if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
         raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
-    _rotation_check_peers(cfg, {pkg})
+    peers = _rotation_check_peers(cfg, {pkg})
     started = now()
     uid = _rotation_identity(tab, previous)
     baseline = None
@@ -9044,15 +9058,18 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
         return ("Unconfirmed" if waiting else "No fresh data"), now() + 900
     finally:
         if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
-            _rotation_close(pkg, cfg)
+            _rotation_close(pkg, cfg, peers)
+        else:
+            _rotation_check_peers(cfg, {pkg}, peers)
 
 
-def _rotation_close(pkg, cfg, selected=None):
+def _rotation_close(pkg, cfg, peers=None):
     """Keep the original PID set across both attempts for this package only."""
     rotation_stop = {}
     for attempt in range(2):
-        _rotation_check_peers(cfg, selected or {pkg})
+        peers = _rotation_check_peers(cfg, {pkg}, peers)
         ok, note = force_stop_package(pkg, cfg, rotation_stop=rotation_stop)
+        _rotation_check_peers(cfg, {pkg}, peers)
         if not ok:
             raise ValueError(f"Rotation halted. Could not verify {pkg} closed. {note}")
         for delay in (0, 0.5, 1):
@@ -9060,7 +9077,12 @@ def _rotation_close(pkg, cfg, selected=None):
                 time.sleep(delay)
             status, detail = package_alive_status(pkg, cfg, fresh=True)
             if status == "DEAD":
-                return
+                break
+        _rotation_check_peers(cfg, {pkg}, peers)
+        if status == "DEAD":
+            if any(ids for ids, _ in peers.values()):
+                print(f"{pkg} closed. Other clone PIDs and tasks verified.", flush=True)
+            return
         if status != "ALIVE":
             raise ValueError(f"Rotation halted. {pkg} status {status}. {detail}")
         if not attempt:
@@ -9141,7 +9163,7 @@ def garden_rotation_menu(cfg):
         return _rotation_diagnostics(cfg, tabs)
     if mode not in ("", "t"):
         return
-    print("Close unselected Noka clones first. Rotation stops if another clone is active.")
+    print("Other clones may stay open. Rotation stops if their PIDs or tasks disappear.")
     root = Path.home() / ".nomo"
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
@@ -9179,7 +9201,7 @@ def _test_garden_rotation(cfg, tabs):
 
 def _rotation_prepare(cfg, tabs):
     selected = {tab["package"] for tab in tabs}
-    _rotation_check_peers(cfg, selected)
+    baseline = _rotation_check_peers(cfg, selected)
     running = []
     for tab in tabs:
         pkg = tab["package"]
@@ -9190,7 +9212,8 @@ def _rotation_prepare(cfg, tabs):
             raise ValueError(f"Cannot verify {pkg}. Check process access. {note}")
     for pkg in running:
         print(f"Closing {pkg}...", flush=True)
-        _rotation_close(pkg, cfg, selected)
+        _rotation_close(pkg, cfg)
+        _rotation_check_peers(cfg, selected, baseline)
     # Earlier packages may restart while later ones are closing.
     if running and len(tabs) > 1:
         for tab in tabs:
