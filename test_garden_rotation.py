@@ -34,7 +34,7 @@ class Rotation(unittest.TestCase):
             self.assertEqual(link, app.DEFAULT_RESTOCK_LINK)
             events.append(("open", pkg))
             return True, ""
-        def stop(pkg, cfg):
+        def stop(pkg, cfg, *, rotation_stop):
             events.append(("close", pkg))
             return stopped, "test"
         with patch.object(app, "now", return_value=1000), patch.object(app, "open_roblox", launch), \
@@ -126,7 +126,7 @@ class Rotation(unittest.TestCase):
                 app, "force_stop_package", return_value=(True, "")) as stop:
             with self.assertRaisesRegex(ValueError, "protect free.nokaA"):
                 app._rotation_close("free.nokaC", cfg)
-            stop.assert_called_once_with("free.nokaC", cfg)
+            stop.assert_called_once_with("free.nokaC", cfg, rotation_stop={})
 
     def test_prepare_while_running(self):
         tabs = [self.tab, {"package":"free.nokaB"}, {"package":"free.nokaC"}]
@@ -203,3 +203,20 @@ class CloneDiagnostics(unittest.TestCase):
             self.assertIn("Shared task with A", out.getvalue())
             stop.assert_not_called()
             launch.assert_not_called()
+
+
+class RotationPidSafety(unittest.TestCase):
+    def test_replacements_never_signalled(self):
+        # Before TERM, between TERM and KILL, and after a successful first stop.
+        for samples, signals in [([[11], [22]], []),
+                                 ([[11], [11], [11, 22]], ["TERM"]),
+                                 ([[11], [11], [], [], [22]], ["TERM"])]:
+            with self.subTest(samples=samples), patch.object(app.time, "sleep"), patch.object(
+                    app, "package_pids_checked", side_effect=[(True, ids, "") for ids in samples]), patch.object(
+                    app, "package_alive_status", return_value=("ALIVE", "")), patch.object(
+                    app, "_configured_clone_packages", return_value=[]), patch.object(
+                    app, "log_activity"), patch.object(app, "_kill_exact_package_pids") as kill:
+                with self.assertRaisesRegex(ValueError, "New PID.*22"):
+                    app._rotation_close("free.nokaB", {})
+                self.assertEqual([(c.args[1], c.args[2]) for c in kill.call_args_list],
+                                 [([11], signal) for signal in signals])
