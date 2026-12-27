@@ -21,7 +21,7 @@ class Rotation(unittest.TestCase):
             self.assertEqual(app._rotation_result(post, (32, 310), {}), ("Cooldown", 1561))
             self.assertIsNone(app._rotation_result(dict(post, garden_coins=None), None, {}))
 
-    def visit(self, states, stopped=True):
+    def visit(self, states, stopped=True, testing=False):
         events = []
         def launch(pkg, link, cfg, **kw):
             self.assertEqual(link, app.DEFAULT_RESTOCK_LINK)
@@ -36,7 +36,7 @@ class Rotation(unittest.TestCase):
                 patch.object(app, "_rejoin_only_sleep", side_effect=[True]*len(states)+[False]), \
                 patch.object(app, "read_state", side_effect=[(s,None) for s in states]):
             try:
-                return app._rotation_visit(self.tab, {}, {}, None)
+                return app._rotation_visit(self.tab, {}, {}, None, testing=testing)
             finally:
                 self.assertEqual(events, [("open","free.nokaA"),("close","free.nokaA")])
 
@@ -77,3 +77,48 @@ class Rotation(unittest.TestCase):
             visit.assert_not_called()
             sleep.assert_called_with(559)
             self.assertEqual(json.loads((root/"garden-400.json").read_text()),{"1":True})
+
+    def test_prepare_while_running(self):
+        tabs = [self.tab, {"package":"free.nokaB"}, {"package":"free.nokaC"}]
+        dead, alive = ("DEAD",""), ("ALIVE","")
+        with patch.object(app,"package_alive_status",side_effect=[alive,dead,alive,dead,dead,dead]), \
+                patch.object(app,"force_stop_package",return_value=(True,"")) as stop:
+            app._rotation_prepare({},tabs)
+            self.assertEqual([c.args[0] for c in stop.call_args_list], ["free.nokaA","free.nokaC"])
+
+    def test_prepare_unknown_or_respawn(self):
+        with patch.object(app,"package_alive_status",side_effect=[("ALIVE",""),("UNKNOWN","")]), \
+                patch.object(app,"force_stop_package") as stop:
+            with self.assertRaisesRegex(ValueError,"process access"):
+                app._rotation_prepare({},[self.tab,{"package":"free.nokaB"}])
+            stop.assert_not_called()
+        with patch.object(app,"package_alive_status",return_value=("ALIVE","")), \
+                patch.object(app,"force_stop_package",return_value=(True,"")):
+            with self.assertRaisesRegex(ValueError,"stayed closed"):
+                app._rotation_prepare({},[self.tab])
+
+    def test_immediate_report(self):
+        for seconds in (0, 14400):
+            status, due = self.visit([dict(self.state, ts=990), dict(self.state, ascension_cooldown=seconds)], testing=True)
+            self.assertIn("Report OK", status)
+            self.assertEqual(due, 0)
+        self.assertEqual(self.visit([dict(self.state, username="Other")], testing=True), ("Check account", 0))
+
+    def test_single_pass_ignores_waits(self):
+        tabs = [self.tab, dict(package="free.nokaB", user_name="Bob")]
+        with patch("builtins.input",return_value="y"), patch.object(app,"_rotation_prepare") as prep, \
+                patch.object(app,"_rejoin_only_poll_stop",return_value=False), \
+                patch.object(app,"read_state",return_value=(dict(self.state, garden_coins=400, ascension_cooldown=14400), None)), \
+                patch.object(app,"_rotation_visit",side_effect=[("Launch failed",9999),("Report OK",0)]) as visit, \
+                patch.object(app,"_protected_json_atomic_write") as write, patch.object(app,"_rejoin_only_sleep") as sleep:
+            app._test_garden_rotation({}, tabs)
+            prep.assert_called_once_with({}, tabs)
+            self.assertEqual([c.args[0] for c in visit.call_args_list], tabs)
+            self.assertTrue(all(c.kwargs["testing"] for c in visit.call_args_list))
+            write.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_cancel_test_run(self):
+        with patch("builtins.input", return_value=""), patch.object(app,"_rotation_prepare") as prepare:
+            app._test_garden_rotation({}, [self.tab])
+            prepare.assert_not_called()

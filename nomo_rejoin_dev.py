@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.200"
+__version__ = "V4.81.202"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8953,7 +8953,7 @@ def _rotation_result(state, baseline, completed):
     return None
 
 
-def _rotation_visit(tab, cfg, completed, previous):
+def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     pkg = tab["package"]
     if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
         raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
@@ -8984,6 +8984,14 @@ def _rotation_visit(tab, cfg, completed, previous):
             if (str(state.get("place_id")) != "126884695634066" or not state.get("job_id")
                     or state.get("disconnected")):
                 continue
+            if testing:
+                coins = state.get("garden_coins")
+                timer = garden_cooldown(state)
+                if type(coins) is not int or coins < 0 or timer in ("-", "Stale"):
+                    continue
+                funded = state.get("garden_funded")
+                funds = "Enough" if funded is True else "Low" if funded is False else "Unknown"
+                return f"Report OK • {coins} coins • cooldown {timer} • Sheckles {funds}", 0
             result = _rotation_result(state, baseline, completed)
             if result:
                 return result
@@ -9015,7 +9023,57 @@ def garden_rotation_menu(cfg):
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _run_garden_rotation(cfg, selected, root)
+        mode = input("Enter normal rotation | T test once now | 0 back: ").strip().lower()
+        if mode == "t":
+            _test_garden_rotation(cfg, selected)
+        elif not mode:
+            _run_garden_rotation(cfg, selected, root)
+
+
+def _test_garden_rotation(cfg, tabs):
+    print("TEST • One pass, ignoring saved waits and completion. No schedule changes.")
+    print("Stop other rejoiners first. EXO / Pandora may still auto-ascend eligible accounts.")
+    for tab in tabs:
+        print(tab["package"], tab.get("user_name"))
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", str(tab.get("user_name") or "").strip()):
+            raise ValueError(f"Refresh the Roblox username for {tab['package']} first.")
+    if input("Close these packages, then open and close each once? [y/N] ").strip().lower() != "y":
+        return
+    _rotation_prepare(cfg, tabs)
+    print("Q + Enter to stop. Waiting up to 120s per package for fresh data.")
+    results = []
+    for tab in tabs:
+        if _rejoin_only_poll_stop():
+            break
+        previous, _ = read_state(tab)
+        status, _ = _rotation_visit(tab, cfg, {}, previous, testing=True)
+        print(tab["user_name"], status, flush=True)
+        results.append(status)
+        if status == "Stopped":
+            break
+    passed = sum(status.startswith("Report OK") for status in results)
+    print(f"Test ended • {passed}/{len(tabs)} selected accounts returned fresh reports.")
+
+
+def _rotation_prepare(cfg, tabs):
+    running = []
+    for tab in tabs:
+        pkg = tab["package"]
+        status, note = package_alive_status(pkg, cfg, fresh=True)
+        if status == "ALIVE":
+            running.append(pkg)
+        elif status != "DEAD":
+            raise ValueError(f"Cannot verify {pkg}. Check process access. {note}")
+    for pkg in running:
+        print(f"Closing {pkg}...", flush=True)
+        ok, note = force_stop_package(pkg, cfg)
+        if not ok:
+            raise ValueError(f"Could not close {pkg}. {note}")
+    if running:
+        for tab in tabs:
+            pkg = tab["package"]
+            if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+                raise ValueError(f"Could not verify {pkg} stayed closed. Check other rejoiners.")
 
 
 def _run_garden_rotation(cfg, tabs, root):
@@ -9054,12 +9112,10 @@ def _run_garden_rotation(cfg, tabs, root):
         print("All selected accounts reached 400.")
         _protected_json_atomic_write(history, completed)
         return
-    print("One at a time. Close selected apps first. EXO / Pandora must handle ascension.")
-    if input("Open and close selected packages automatically? [y/N] ").strip().lower() != "y":
+    print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
+    if input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
         return
-    for tab in tabs:
-        if package_alive_status(tab["package"], cfg, fresh=True)[0] != "DEAD":
-            raise ValueError(f"Close {tab['package']} first or check process access.")
+    _rotation_prepare(cfg, tabs)
     _protected_json_atomic_write(history, completed)
     print("Q + Enter to stop. Low funds retry in 24h. Other failures retry in 15m.")
     while queue and not _rejoin_only_poll_stop():
