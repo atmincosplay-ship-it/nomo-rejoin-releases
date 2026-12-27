@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.211"
+__version__ = "V4.81.212"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9144,6 +9144,33 @@ def _rotation_diagnostics(cfg, tabs):
             return
 
 
+def _rotation_restore_window(cfg, pkg):
+    """Request focus for one existing task without a launcher or rejoin intent."""
+    before = _rotation_snapshot(cfg)
+    pids, tasks = before[pkg]
+    if not pids or not tasks or len(tasks) != 1:
+        return f"{pkg} needs a running process and one identifiable task. No action taken."
+    task = next(iter(tasks))
+    if not re.fullmatch(r"[0-9]+", task) or int(task) <= 0:
+        return "Invalid Android task ID. No action taken."
+    for other, (ids, other_tasks) in before.items():
+        if other != pkg and (other_tasks is None or task in other_tasks or ids is None or ids & pids):
+            return f"Cannot verify isolation from {other}. No action taken."
+    rc, out = shell_timeout(f"am task focus {task}", cfg, capture=True, timeout=6)
+    if rc or re.search(r"unknown command|exception|error:|permission denial", out or "", re.I):
+        return f"Android could not focus task {task}. Try selecting {pkg} in Recents."
+    time.sleep(1)
+    rc, dump = shell_timeout("dumpsys window windows", cfg, capture=True, timeout=5)
+    after = _rotation_snapshot(cfg)
+    if after.get(pkg) != before[pkg]:
+        return f"{pkg} PID or task changed or became unreadable. Check option 24 D."
+    focused = any("mCurrentFocus=" in line and re.search(r"\s" + re.escape(pkg) + "/", line)
+                  for line in (dump or "").splitlines())
+    if rc or not focused:
+        return f"Task {task} focus unconfirmed. Check the window or try Android Recents."
+    return f"Android focused {pkg} task {task}. PID unchanged. Check the game window."
+
+
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -9158,16 +9185,23 @@ def garden_rotation_menu(cfg):
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers))
-    mode = input("Enter normal rotation | T test once now | D compare all clone PIDs | 0 back: ").strip().lower()
+    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | 0 back: ").strip().lower()
     if mode == "d":
         return _rotation_diagnostics(cfg, tabs)
-    if mode not in ("", "t"):
+    if mode not in ("", "t", "w"):
         return
-    print("Other clones may stay open. Rotation stops if their PIDs or tasks disappear.")
     root = Path.home() / ".nomo"
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode == "w":
+            if len(selected) != 1:
+                print("Select only the missing clone for window restore.")
+            else:
+                print(_rotation_restore_window(cfg, selected[0]["package"]))
+            pause()
+            return
+        print("Other clones may stay open. Rotation stops if their PIDs or tasks disappear.")
         if mode == "t":
             _test_garden_rotation(cfg, selected)
         elif not mode:

@@ -230,3 +230,22 @@ class RotationPidSafety(unittest.TestCase):
                     app._rotation_close("free.nokaB", {})
                 self.assertEqual([(c.args[1], c.args[2]) for c in kill.call_args_list],
                                  [([11], signal) for signal in signals])
+
+
+class WindowRestore(unittest.TestCase):
+    def test_existing_task_only(self):
+        snapshot = {"free.nokaA": ({"12042"}, {"316"}), "free.nokaB": ({"29182"}, {"322"})}
+        for line, expected in [("mCurrentFocus=Window{abc u0 free.nokaA/.Main}", "Android focused"),
+                               ("Window{abc u0 free.nokaA/.Main}", "unconfirmed")]:
+            with patch.object(app, "_rotation_snapshot", return_value=snapshot), patch.object(
+                    app.time, "sleep"), patch.object(app, "shell_timeout", side_effect=[(0, ""), (0, line)]) as cmd:
+                self.assertIn(expected, app._rotation_restore_window({}, "free.nokaA"))
+                self.assertEqual([c.args[0] for c in cmd.call_args_list],
+                                 ["am task focus 316", "dumpsys window windows"])
+
+    def test_missing_or_shared_task(self):
+        for tasks in (None, set(), {"1", "2"}, {"2"}):
+            with patch.object(app, "_rotation_snapshot", return_value={
+                    "A": ({"11"}, tasks), "B": ({"22"}, {"2"})}), patch.object(app, "shell_timeout") as cmd:
+                self.assertIn("No action", app._rotation_restore_window({}, "A"))
+                cmd.assert_not_called()
