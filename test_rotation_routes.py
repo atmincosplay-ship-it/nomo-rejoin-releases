@@ -15,7 +15,28 @@ class Routes(TestCase):
 
     def test_no_private_link(self):
         self.assertEqual(app._rotation_route(self.tab, [dict(self.profile, package="free.nokaA")], {}),
-                         app.DEFAULT_RESTOCK_LINK)
+                         "")
+
+    def test_unselected_first_host_and_own_preference(self):
+        a = dict(package="free.nokaA", user_name="Alice", user_id="1",
+                 server_link="roblox://placeId=126884695634066&linkCode=111")
+        b = dict(a, package="free.nokaB", user_name="Bob", user_id="2",
+                 server_link="roblox://placeId=126884695634066&linkCode=222")
+        tabs = [a, b, self.tab]
+        shared, = app._rotation_private_plan(tabs, [self.tab], [], {"use_su":True})
+        self.assertEqual(shared["_rotation_host"], a["package"])
+        self.assertEqual(shared["_rotation_owner"], "1")
+        self.assertEqual(shared["_rotation_link"], a["server_link"])
+        own, = app._rotation_private_plan(tabs, [self.tab], [self.profile], {"use_su":True})
+        self.assertEqual(own["_rotation_host"], self.tab["package"])
+
+    def test_no_host_blocks_public(self):
+        with self.assertRaisesRegex(ValueError, "No valid"):
+            app._rotation_private_plan([self.tab], [self.tab], [], {})
+        with patch.object(app, "package_alive_status", return_value=("DEAD","")), patch.object(
+                app, "open_roblox") as launch, self.assertRaisesRegex(ValueError, "Public joins disabled"):
+            app._rotation_visit(dict(self.tab, _rotation_link=app.DEFAULT_RESTOCK_LINK), {}, {}, None)
+        launch.assert_not_called()
 
     def test_bad_private_does_not_fall_back(self):
         for change in [dict(private_server_place_id="999"), dict(private_server_owner_id="2"),
@@ -51,10 +72,29 @@ class Replacement(TestCase):
 
     def test_confirm_then_recheck(self):
         self.assertTrue(app._rotation_background(self.pkg, self.cfg, {"8265"}))
-        self.assertTrue(app._rotation_available(self.pkg, self.cfg))
+        with patch.object(app, "package_alive_status", return_value=("ALIVE", "")):
+            self.assertEqual(app._rotation_preflight(self.pkg, self.cfg), "")
         self.reporter.return_value = dict(self.report, write_seq=8), None
         with self.assertRaisesRegex(ValueError, "Background state changed"):
-            app._rotation_available(self.pkg, self.cfg)
+            app._rotation_idle_matches(self.pkg, self.cfg, {"8265"}, set())
+
+    def test_late_respawn_without_previous_stop_record(self):
+        with patch.object(app, "package_alive_status", return_value=("ALIVE", "")):
+            self.assertEqual(app._rotation_preflight(self.pkg, self.cfg), "")
+            self.assertIn(self.pkg, self.cfg["_rotation_idle"])
+
+    def test_active_and_unknown_defer_without_closing(self):
+        self.snapshot.return_value = {self.pkg: ({"8265"}, {"332"})}
+        for status in ("ALIVE", "UNKNOWN"):
+            with patch.object(app, "package_alive_status", return_value=(status, "")), patch.object(
+                    app, "open_roblox") as launch, patch.object(app, "force_stop_package") as stop:
+                self.assertEqual(app._rotation_visit(Routes.tab, self.cfg, {}, None), ("Deferred", 1800000940))
+                launch.assert_not_called()
+                stop.assert_not_called()
+
+    def test_transient_query_retried(self):
+        with patch.object(app, "package_alive_status", side_effect=[("UNKNOWN", ""), ("DEAD", "")]):
+            self.assertEqual(app._rotation_preflight(self.pkg, self.cfg), "")
 
     def test_block_task_unreadable_or_different_process(self):
         for ids, tasks in [({"8265"}, {"12"}), ({"8265"}, None), (None, None), ({"1"}, set())]:

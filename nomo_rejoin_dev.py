@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.215"
+__version__ = "V4.81.217"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9099,7 +9099,34 @@ def _rotation_route(tab, profiles, cfg):
                     extract_place_id_from_link(link)) if place)):
             raise ValueError(f"{pkg} needs a valid saved Garden private server. No public fallback.")
         return link
-    return DEFAULT_RESTOCK_LINK
+    return ""
+
+
+def _rotation_private_plan(tabs, selected, profiles, cfg):
+    """Resolve private routes before touching any apps, in account list order."""
+    routes = {}
+    for host in tabs:
+        pkg = host["package"]
+        try:
+            link = _rotation_route(host, profiles, cfg)
+        except ValueError as exc:
+            print(f"Skipping {pkg} as a host. {exc}")
+            continue
+        if link:
+            owner = host.get("user_id") or host.get("roblox_user_id")
+            if not owner:
+                owner = next((p.get("private_server_owner_id") for p in profiles
+                              if p.get("package") == pkg and p.get("private_server_owner_id")), "")
+            routes[pkg] = (link, str(owner or ""))
+    if not routes:
+        raise ValueError("No valid Garden private server. Save one in a Hatcher profile first. No apps closed.")
+    first = next(iter(routes))
+    plan = []
+    for tab in selected:
+        host = tab["package"] if tab["package"] in routes else first
+        link, owner = routes[host]
+        plan.append(dict(tab, _rotation_link=link, _rotation_host=host, _rotation_owner=owner))
+    return plan
 
 
 def _rotation_background(pkg, cfg, replacement):
@@ -9136,6 +9163,10 @@ def _rotation_background(pkg, cfg, replacement):
     return False
 
 
+class _RotationConflict(ValueError):
+    """Unsafe to launch. Only a pre-launch check may defer the visit."""
+
+
 def _rotation_idle_matches(pkg, cfg, ids, tasks):
     record = cfg.get("_rotation_idle", {}).get(pkg)
     if not record:
@@ -9148,16 +9179,36 @@ def _rotation_idle_matches(pkg, cfg, ids, tasks):
     if (ids != record[0] or tasks != set() or err or not state
             or (state.get("ts"), state.get("write_seq"), state.get("job_id")) != record[1]
             or not re.search(r"Window #\d+ Window\{", dump) or pkg + "/" in dump):
-        raise ValueError(f"Rotation halted. Background state changed for {pkg}.")
+        raise _RotationConflict(f"Rotation halted. Background state changed for {pkg}.")
     return True
 
 
-def _rotation_available(pkg, cfg):
-    if pkg in cfg.get("_rotation_idle", {}):
-        ids, tasks = _rotation_snapshot(dict(cfg, _rotation_peers=[pkg]))[pkg]
-        if _rotation_idle_matches(pkg, cfg, ids, tasks):
-            return True
-    return package_alive_status(pkg, cfg, fresh=True)[0] == "DEAD"
+def _rotation_preflight(pkg, cfg):
+    """Recheck late Android respawns without signalling any running process."""
+    status, detail = package_alive_status(pkg, cfg, fresh=True)
+    if status == "UNKNOWN":
+        if not _rejoin_only_sleep(2):
+            raise ValueError("Rotation stopped during process check.")
+        status, detail = package_alive_status(pkg, cfg, fresh=True)
+    idle = cfg.get("_rotation_idle", {})
+    if status == "DEAD":
+        idle.pop(pkg, None)
+        return ""
+    if status != "ALIVE":
+        return f"{pkg} process status {status}. {detail}"
+    ids, tasks = _rotation_snapshot(dict(cfg, _rotation_peers=[pkg]))[pkg]
+    if ids is None or tasks is None:
+        return f"{pkg} PID or task query unavailable"
+    if tasks:
+        return f"{pkg} active Android task {sorted(tasks)}"
+    if not ids:
+        return f"{pkg} process changed during check"
+    if pkg in idle and ids == idle[pkg][0] and _rotation_idle_matches(pkg, cfg, ids, tasks):
+        return ""
+    print(f"{pkg} late PID {sorted(ids)}. Checking for a background process...", flush=True)
+    if _rotation_background(pkg, cfg, ids):
+        return ""
+    return f"{pkg} PID {sorted(ids)} could not be confirmed idle"
 
 
 def _rotation_check_peers(cfg, targets, before=None):
@@ -9170,35 +9221,45 @@ def _rotation_check_peers(cfg, targets, before=None):
         if peer in targets or _rotation_idle_matches(peer, cfg, pids, tasks):
             continue
         if pids is None or (pids and tasks is None):
-            raise ValueError(f"Rotation halted. Cannot verify PIDs or tasks for {peer}.")
+            raise _RotationConflict(f"Rotation halted. Cannot verify PIDs or tasks for {peer}.")
         for target in targets:
             target_ids, target_tasks = snapshot.get(target, (None, None))
             if pids and (target_ids is None or target_tasks is None):
-                raise ValueError(f"Rotation halted. Cannot verify isolation of {target}.")
+                raise _RotationConflict(f"Rotation halted. Cannot verify isolation of {target}.")
             if pids and (pids & target_ids or tasks & target_tasks):
-                raise ValueError(f"Rotation halted. {target} shares a PID or task with {peer}.")
+                raise _RotationConflict(f"Rotation halted. {target} shares a PID or task with {peer}.")
         peers[peer] = (pids, tasks or set())
     for peer, pair in (before or {}).items():
         for label, old, current in zip(("PID", "task"), pair, peers.get(peer, (set(), set()))):
             missing = old - current
             if missing:
-                raise ValueError(f"Rotation halted. {peer} lost {label} {sorted(missing)}.")
+                raise _RotationConflict(f"Rotation halted. {peer} lost {label} {sorted(missing)}.")
     return peers
 
 
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     global _STOP_REQUESTED
     pkg = tab["package"]
-    if not _rotation_available(pkg, cfg):
-        raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
-    peers = _rotation_check_peers(cfg, {pkg})
+    try:
+        reason = _rotation_preflight(pkg, cfg)
+        if not reason:
+            peers = _rotation_check_peers(cfg, {pkg})
+    except _RotationConflict as exc:
+        reason = str(exc).removeprefix("Rotation halted. ")
+    if reason:
+        cfg.get("_rotation_idle", {}).pop(pkg, None)
+        print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry in 15m"), flush=True)
+        return "Deferred", now() + 900
     started = now()
     uid = _rotation_identity(tab, previous)
     baseline = None
     if uid and all(type(previous.get(k)) is int for k in ("total_rebirths", "garden_coins")):
         baseline = previous["total_rebirths"], previous["garden_coins"]
-    link = tab.get("_rotation_link", DEFAULT_RESTOCK_LINK)
-    route = "PRIVATE" if link != DEFAULT_RESTOCK_LINK else "PUBLIC"
+    link = tab.get("_rotation_link")
+    if not is_private_restock_route(link):
+        raise ValueError(f"{pkg} requires a private Garden link. Public joins disabled.")
+    host = tab.get("_rotation_host", pkg)
+    route = f"PRIVATE via {host}"
     print(f"Opening {pkg} • {tab['user_name']} • {route} request • waiting for a fresh garden report", flush=True)
     cfg.get("_rotation_idle", {}).pop(pkg, None)
     try:
@@ -9226,9 +9287,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
             if (str(state.get("place_id")) != "126884695634066" or not state.get("job_id")
                     or state.get("disconnected")):
                 continue
-            if route == "PRIVATE" and state.get("private_server_known"):
+            if state.get("private_server_known"):
                 owner = str(state.get("private_server_owner_id") or "")
-                if state.get("is_private_server") is False or (owner and owner != uid):
+                expected_owner = uid if host == pkg else tab.get("_rotation_owner")
+                if state.get("is_private_server") is False or (owner and expected_owner and owner != expected_owner):
                     return "Check private server", now() + 900
             if testing:
                 coins = state.get("garden_coins")
@@ -9423,11 +9485,11 @@ def garden_rotation_menu(cfg):
             pause()
             return
         profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
-        selected = [dict(tab, _rotation_link=_rotation_route(tab, profiles, cfg)) for tab in selected]
+        selected = _rotation_private_plan(tabs, selected, profiles, cfg)
         cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
         cfg["_rotation_idle"] = {}
         for tab in selected:
-            label = "PUBLIC (no saved private server)" if tab["_rotation_link"] == DEFAULT_RESTOCK_LINK else "PRIVATE"
+            label = "PRIVATE via " + tab["_rotation_host"]
             print(f"{tab['package']} • requested route {label}")
         print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
         if mode == "t":
@@ -9480,8 +9542,9 @@ def _rotation_prepare(cfg, tabs):
     if running and len(tabs) > 1:
         for tab in tabs:
             pkg = tab["package"]
-            if not _rotation_available(pkg, cfg):
-                raise ValueError(f"Could not verify {pkg} stayed closed. Check other rejoiners.")
+            reason = _rotation_preflight(pkg, cfg)
+            if reason:
+                raise ValueError(f"Startup check failed. {reason}")
 
 
 def _run_garden_rotation(cfg, tabs, root):

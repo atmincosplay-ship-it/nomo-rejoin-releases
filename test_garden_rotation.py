@@ -7,7 +7,7 @@ import nomo_rejoin_dev as app
 
 
 class Rotation(unittest.TestCase):
-    tab = dict(package="free.nokaA", user_name="Alice")
+    tab = dict(package="free.nokaA", user_name="Alice", _rotation_link="roblox://placeId=126884695634066&linkCode=123")
     state = dict(username="Alice", user_id="1", place_id="126884695634066", job_id="garden",
                  ts=1001, age=1, garden_coins=330, total_rebirths=33, ascension_cooldown=0)
 
@@ -31,7 +31,7 @@ class Rotation(unittest.TestCase):
     def visit(self, states, stopped=True, testing=False, shopping=False):
         events = []
         def launch(pkg, link, cfg, **kw):
-            self.assertEqual(link, app.DEFAULT_RESTOCK_LINK)
+            self.assertEqual(link, self.tab["_rotation_link"])
             events.append(("open", pkg))
             return True, ""
         def stop(pkg, cfg, *, rotation_stop):
@@ -96,6 +96,24 @@ class Rotation(unittest.TestCase):
                 app._run_garden_rotation({},tabs,root)
             self.assertEqual([c.args[0] for c in visit.call_args_list], tabs)
             sleep.assert_called_with(1998)
+
+    def test_busy_b_retries_and_c_still_launches(self):
+        tabs = [dict(self.tab, package="free.nokaB", user_name="Bob"),
+                dict(self.tab, package="free.nokaC", user_name="Cora")]
+        with TemporaryDirectory() as folder, patch("builtins.input", return_value="y"), patch.object(
+                app, "_rotation_prepare"), patch.object(app, "read_state", return_value=(None, "missing")), patch.object(
+                app, "_rejoin_only_poll_stop", side_effect=[False, False, True]), patch.object(
+                app, "now", return_value=1000), patch.object(app, "_rotation_snapshot",
+                return_value={"free.nokaB": ({"23"}, {"32"})}), patch.object(
+                app, "package_alive_status", side_effect=[("ALIVE", ""), ("DEAD", ""), ("DEAD", "")]), patch.object(
+                app, "open_roblox", return_value=(False, "offline")) as launch, patch.object(
+                app, "force_stop_package") as stop:
+            app._run_garden_rotation({}, tabs, Path(folder))
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], "free.nokaC")
+            stop.assert_not_called()
+            saved = json.loads((Path(folder) / "garden-rotation.json").read_text())
+            self.assertEqual(saved["free.nokaB/bob"], {"status":"Deferred", "due":1900})
 
     def test_completion_and_cooldown_skip(self):
         with TemporaryDirectory() as folder, patch("builtins.input",return_value="y"), \
