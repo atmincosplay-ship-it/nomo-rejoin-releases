@@ -53,7 +53,20 @@ class ManualRestock(unittest.TestCase):
 
     def test_stale_status(self):
         self.row.update(updated_at=1, status="online")
-        self.assertIn("stale", self.menu(["0"]))
+        self.assertIn("No recent Hatcher reports", self.menu(["0"]))
+        self.row.update(updated_at=app.now(), status="stale")
+        self.assertNotIn("Test", self.menu(["0"]))
+
+    def test_old_accounts_removed_before_numbering(self):
+        reports = {"old": dict(self.row, username="Gone", updated_at=app.now()-139*3600)}
+        reports["current"] = dict(self.row, username="spirithatch", updated_at=app.now()-840)
+        with patch.object(app, "backend_read_hatchers", return_value=({"hatchers": reports}, None)), \
+                patch("builtins.input", side_effect=["1", "1", "0", "0"]), \
+                patch("sys.stdout", new_callable=io.StringIO) as out, patch.object(app, "_manual_join") as join:
+            app.manual_restock_menu({})
+            self.assertNotIn("Gone", out.getvalue())
+            self.assertIn("1 spirithatch", out.getvalue())
+            join.assert_called_once_with({}, reports["current"])
 
     def test_market_config_dispatch(self):
         with patch.object(app, "manual_restock_menu") as menu, patch.object(app, "save_config"), patch.object(app, "load_config", return_value={}), patch.object(app, "clear"), patch.object(app, "drain_stdin"), patch.object(app, "reset_terminal"), patch("builtins.input", side_effect=["5","5","0","0"]), patch("sys.stdout", new_callable=io.StringIO):

@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.190"
+__version__ = "V4.81.191"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -28399,7 +28399,7 @@ def manual_restock_menu(cfg):
             print("Refresh failed", err)
             pause()
             return
-        rows = []
+        reports = []
         for key, row in ((data or {}).get("hatchers") or {}).items():
             if not isinstance(row, dict) or not row.get("enabled", True) or row.get("status") == "disabled":
                 continue
@@ -28407,19 +28407,23 @@ def manual_restock_menu(cfg):
                 continue
             counts = _divine_counts(row)
             total = sum(counts.values()) if counts is not None else -1
-            rows.append((total, row.get("username") or row.get("name") or key, row))
-        rows.sort(key=lambda item: -item[0])
+            reports.append((total, row.get("username") or row.get("name") or key, row))
+        reports.sort(key=lambda item: -item[0])
+        stale_after = max(60, _int_cfg(cfg.get("jsonbin_stale_seconds"), 7200) or 7200)
         while True:
-            print("Manual restock | Last report | No automatic routing")
-            print("No  Hatcher  Divine  Eggs  Status  Age")
+            cutoff = now() - stale_after
+            rows = [entry for entry in reports
+                    if _int_cfg(entry[2].get("updated_at"), 0) >= cutoff
+                    and str(entry[2].get("status")).strip().lower() != "stale"]
+            print("Manual restock | Recent reports")
+            if rows:
+                print("No  Hatcher  Divine  Eggs  Status  Age")
+            else:
+                print("No recent Hatcher reports. Press R to refresh.")
             for i, (total, name, row) in enumerate(rows, 1):
                 stamp = _int_cfg(row.get("updated_at"), 0)
-                age = format_age(max(0, now()-stamp)) if stamp else "-"
-                stale_after = max(60, _int_cfg(cfg.get("jsonbin_stale_seconds"), 7200) or 7200)
-                status = row.get("status", "-") if stamp else "unknown"
-                if stamp and now() - stamp > stale_after:
-                    status = "stale"
-                print(i, name, total if total >= 0 else "-", row.get("egg_total", "-"), status, age)
+                age = format_age(max(0, now() - stamp))
+                print(i, name, total if total >= 0 else "-", row.get("egg_total", "-"), row.get("status", "-"), age)
             choice = input("Hatcher number, R refresh, 0 back: ").strip().lower()
             if choice == "0":
                 return
