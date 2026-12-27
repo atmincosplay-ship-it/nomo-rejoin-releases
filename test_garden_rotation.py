@@ -269,3 +269,45 @@ class WindowRestore(unittest.TestCase):
                     "A": ({"11"}, tasks), "B": ({"22"}, {"2"})}), patch.object(app, "shell_timeout") as cmd:
                 self.assertIn("No action", app._rotation_restore_window({}, "A"))
                 cmd.assert_not_called()
+
+class RotationDashboard(unittest.TestCase):
+    def test_wait_precision(self):
+        self.assertEqual(app._rotation_wait_text(3*3600 + 47*60), "3h 47m")
+        self.assertEqual(app._rotation_wait_text(3600), "1h 00m")
+        self.assertEqual(app._rotation_wait_text(62), "1m 02s")
+        self.assertEqual(app._rotation_wait_text(0), "Now")
+
+    def test_shopping_clock_and_stop(self):
+        frames = []
+        with patch.object(app.time, "monotonic", side_effect=[0, 0, 1, 60]), patch.object(
+                app, "_rejoin_only_sleep", return_value=True):
+            self.assertTrue(app._rotation_shopping(lambda s, r, t: frames.append(t), {}, None))
+        self.assertEqual(frames, [60, 59])
+        with patch.object(app, "_rejoin_only_sleep", return_value=False):
+            self.assertFalse(app._rotation_shopping(lambda *_: None, {}, None))
+
+    def test_coin_and_schedule_display(self):
+        with patch.object(app, "now", return_value=100), patch.object(app, "draw_table") as draw, patch("builtins.print"):
+            app._rotation_dashboard({}, {"a": ["pkg", "Alice", 340, "Verified +10", 12100]}, [], "Next")
+            self.assertEqual([v for v, _ in draw.call_args.args[1][0]][2:], ["340", "60", "Verified +10", "3h 20m"])
+
+    def test_live_rotation_handoff(self):
+        tabs = [Rotation.tab, dict(Rotation.tab, package="free.nokaB", user_name="Bob")]
+        def visit(tab, cfg, completed, previous, progress):
+            if tab == tabs[0]:
+                progress({"garden_coins": 340}, ("Verified +10", 13000), 59)
+                return "Verified +10", 13000
+            return "Cooldown", 15000
+
+        with TemporaryDirectory() as folder, patch("builtins.input", return_value="y"), patch.object(
+                app, "_rotation_prepare"), patch.object(app, "read_state", return_value=(None, "missing")), patch.object(
+                app, "_rejoin_only_poll_stop", return_value=False), patch.object(app, "now", return_value=1000), patch.object(
+                app, "_rotation_visit", side_effect=visit), patch.object(app.sys.stdout, "isatty", return_value=True), patch.object(
+                app, "_rejoin_only_sleep", return_value=False) as sleep, patch("builtins.print") as output:
+            app._run_garden_rotation({}, tabs, Path(folder))
+            lines = [str(c.args[0]) for c in output.call_args_list if c.args]
+            self.assertTrue(any("Shopping 59s" in line and "Next: Bob queued" in line for line in lines))
+            self.assertIn("Next: Alice in 3h 20m", lines)
+            sleep.assert_called_with(2)
+            saved = json.loads((Path(folder) / "garden-rotation.json").read_text())
+            self.assertEqual(saved["free.nokaA/alice"]["due"], 13000)

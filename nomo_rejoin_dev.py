@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.219"
+__version__ = "V4.81.220"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9258,7 +9258,20 @@ def _rotation_ready(pkg, cfg, testing=False):
     return None, ("Deferred", now() + 300)
 
 
-def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
+def _rotation_shopping(progress, state, result):
+    if progress is None:
+        return _rejoin_only_sleep(60)
+    end = time.monotonic() + 60
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return True
+        progress(state, result, int(remaining + 0.999))
+        if not _rejoin_only_sleep(min(1, remaining)):
+            return False
+
+
+def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=None):
     global _STOP_REQUESTED
     pkg = tab["package"]
     peers, outcome = _rotation_ready(pkg, cfg, testing)
@@ -9315,10 +9328,12 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
                 funds = "Enough" if funded is True else "Low" if funded is False else "Unknown"
                 return f"Report OK • {coins} coins • cooldown {timer} • Sheckles {funds}", 0
             result = _rotation_result(state, baseline, completed)
+            if progress:
+                progress(state, result)
             if result:
                 if _rotation_verified(state, baseline):
                     print(f"{pkg} ascended (+10). Waiting 60s for shopping. Q + Enter to stop.", flush=True)
-                    if not _rejoin_only_sleep(60):
+                    if not _rotation_shopping(progress, state, result):
                         # Save the successful visit before exiting the rotation.
                         _STOP_REQUESTED = True
                 return result
@@ -9561,6 +9576,36 @@ def _rotation_prepare(cfg, tabs):
                 raise ValueError(f"Startup check failed. {reason}")
 
 
+def _rotation_wait_text(seconds):
+    if seconds <= 0:
+        return "Now"
+    minutes, sec = divmod(int(seconds), 60)
+    hours, minute = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minute:02d}m"
+    return f"{minute}m {sec:02d}s" if minutes else f"{sec}s"
+
+
+def _rotation_dashboard(cfg, accounts, recent, headline):
+    stamp = now()
+    rows = []
+    done = 0
+    for pkg, name, coins, status, due in accounts.values():
+        done += status == "Done"
+        known = type(coins) is int and coins >= 0
+        wait = _rotation_wait_text(due - stamp) if due else ("Now" if status == "Check" else "-")
+        color = GREEN if status in ("Done", "Verified +10") else CYAN if status == "Cooldown" else YELLOW
+        rows.append([(pkg, CYAN), (name, WHITE), (str(coins) if known else "-", WHITE),
+                     (str(max(0, 400 - coins)) if known else "-", WHITE), (status, color), (wait, CYAN)])
+    print("\033[H\033[2J", end="")
+    print(f"ASCENSION ROTATION   |   {done}/{len(rows)} reached 400   |   Last reported coins")
+    draw_table(["Package", "Account", "Coins", "Left", "Status", "Wait"], rows, [12, 20, 5, 5, 20, 8], cfg)
+    print(headline)
+    for entry in recent[-3:]:
+        print(entry)
+    print("Wait includes the 60s cooldown buffer. Q + Enter to stop.", flush=True)
+
+
 def _run_garden_rotation(cfg, tabs, root):
     history = root / "garden-400.json"
     schedule = root / "garden-rotation.json"
@@ -9568,6 +9613,8 @@ def _run_garden_rotation(cfg, tabs, root):
     if not isinstance(completed, dict) or not isinstance(saved, dict):
         raise ValueError("Invalid local rotation history.")
     queue, rows = {}, []
+    accounts, recent = {}, []
+    live = sys.stdout.isatty()
     for tab in tabs:
         pkg = tab["package"]
         name = str(tab.get("user_name") or "").strip()
@@ -9590,8 +9637,9 @@ def _run_garden_rotation(cfg, tabs, root):
                 status, due = "Cooldown", state["ts"] + seconds + 60
         if status != "Done":
             queue[key] = (due, tab)
+        accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
-                     (format_age(max(0, due - now())) if due > now() else "-", WHITE)])
+                     (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
     draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg)
     if not queue:
         print("All selected accounts reached 400.")
@@ -9608,17 +9656,50 @@ def _run_garden_rotation(cfg, tabs, root):
         due, tab = queue[key]
         delay = due - now()
         if delay > 0:
-            print(f"Next: {tab['user_name']} in {format_age(delay)}", flush=True)
-            if not _rejoin_only_sleep(delay):
-                break
+            if live:
+                while delay > 0:
+                    _rotation_dashboard(cfg, accounts, recent,
+                                        f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
+                    if not _rejoin_only_sleep(min(delay, 2)):
+                        return
+                    delay = due - now()
+            else:
+                print(f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}", flush=True)
+                if not _rejoin_only_sleep(delay):
+                    break
         previous, _ = read_state(tab)
-        status, due = _rotation_visit(tab, cfg, completed, previous)
+        row = accounts[key]
+        row[3:] = ["Checking", 0]
+        def show_active(message):
+            upcoming = [(when, other["user_name"]) for k, (when, other) in queue.items() if k != key]
+            if row[4]:
+                upcoming.append((row[4], row[1]))
+            if upcoming:
+                when, name = min(upcoming, key=lambda item: item[0])
+                wait = f"in {_rotation_wait_text(when - now())}" if when > now() else "queued"
+                message += f"  |  Next: {name} {wait}"
+            _rotation_dashboard(cfg, accounts, recent, message)
+
+        def progress(state, result, shopping=None):
+            row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
+            message = f"{row[1]} • {row[3]}"
+            if shopping is not None:
+                message += f" • Shopping {shopping}s"
+            show_active(message)
+
+        if live:
+            show_active(f"Checking {row[1]} • private request")
+        status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live else None)
         if status == "Stopped":
             break
         print(f"{tab['user_name']} • {status}", flush=True)
         _protected_json_atomic_write(history, completed)
         saved[key] = {"due": due, "status": status}
         _protected_json_atomic_write(schedule, saved)
+        row[3:] = [status, due]
+        recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
+        if live and len(queue) == 1 and not due:
+            _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
         if due:
             queue[key] = due, tab
         else:
