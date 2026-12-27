@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.221"
+__version__ = "V4.81.222"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9499,15 +9499,17 @@ def garden_rotation_menu(cfg):
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=[t["package"] for t in selected])
-    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | 0 back: ").strip().lower()
+    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | N Discord | 0 back: ").strip().lower()
     if mode == "d":
         return _rotation_diagnostics(cfg, tabs)
-    if mode not in ("", "t", "w"):
+    if mode not in ("", "t", "w", "n"):
         return
     root = Path.home() / ".nomo"
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode == "n":
+            return _rotation_discord_settings(root / "rotation-discord.url")
         if mode == "w":
             for tab in selected:
                 print(_rotation_restore_window(cfg, tab["package"]))
@@ -9632,7 +9634,100 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
     print("Wait includes the 60s cooldown buffer. Q + Enter to stop.", flush=True)
 
 
+def _rotation_hook_valid(url):
+    return bool(re.fullmatch(r"https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_.-]+", url))
+
+
+def _rotation_discord_settings(path):
+    import getpass
+    import tempfile
+    print("Rotation Discord alerts • " + ("Configured" if path.exists() else "Off"))
+    print("Shares account names, coin progress, status and a summary every 6h.")
+    choice = input("1 Set webhook and enable | 2 Disable and delete | Enter back: ").strip()
+    if choice == "2":
+        path.unlink(missing_ok=True)
+        print("Rotation alerts off.")
+    elif choice == "1":
+        url = getpass.getpass("Discord webhook URL (hidden): ").strip()
+        if not _rotation_hook_valid(url):
+            print("Expected a discord.com webhook URL. Settings unchanged.")
+        else:
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+                out.write(url)
+            os.replace(out.name, path)
+            print("Alerts enabled for normal rotation.")
+    pause()
+
+
+class _RotationAlerts:
+    interval = 6 * 3600
+
+    def __init__(self, root):
+        self.url = ""
+        self.sent = {}
+        self.failures = {}
+        self.next_summary = now() + self.interval
+        try:
+            url = (root / "rotation-discord.url").read_text().strip()
+            if _rotation_hook_valid(url):
+                self.url = url
+        except (OSError, UnicodeError):
+            pass
+
+    def send(self, token, message):
+        if not self.url or self.sent.get(token, -1) > now():
+            return
+        payload = {"content": "**NOMO • Ascension**\n" + message[:1900], "allowed_mentions": {"parse": []}}
+        try:
+            req = urllib.request.Request(self.url, data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json", "User-Agent": "NOMO-Rejoin/1.0"})
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+            self.sent[token] = now() + self.interval
+        except Exception:
+            self.sent[token] = now() + 300
+            print("Discord delivery failed. Check the rotation webhook.")
+
+    def result(self, row):
+        pkg, name, coins, status, due = row
+        key = (pkg, name)
+        if status in ("Done", "Verified +10", "Cooldown", "Low funds", "Check account"):
+            self.failures.pop(key, None)
+            if status == "Cooldown":
+                return
+            label = {"Done": "🏆 Reached 400 Garden Coins", "Verified +10": "🟢 Ascended +10",
+                     "Low funds": "🟠 Insufficient Sheckles", "Check account": "🔴 Check account"}[status]
+            token = (key, status, due if status == "Verified +10" else 0)
+        else:
+            self.failures[key] = self.failures.get(key, 0) + 1
+            if self.failures[key] < 2:
+                return
+            label = f"🔴 {self.failures[key]} consecutive failures • {status}"
+            token = (key, "failure")
+        balance = f" • Last report {coins}/400" if type(coins) is int else ""
+        wait = f" • Next check in {_rotation_wait_text(due - now())}" if due > now() else ""
+        self.send(token, f"{label} • `{name}`{balance}{wait}")
+
+    def summary(self, accounts):
+        if not self.url or now() < self.next_summary:
+            return
+        self.next_summary = now() + self.interval
+        lines = [f"`{name}` • {coins if type(coins) is int else '-'}/400 • {status}"
+                 for _, name, coins, status, _ in accounts.values()]
+        self.send("summary", "📊 Six-hour progress • last reported coins\n" + "\n".join(lines))
+
+
 def _run_garden_rotation(cfg, tabs, root):
+    alerts = _RotationAlerts(root)
+    try:
+        _rotation_loop(cfg, tabs, root, alerts)
+    except Exception:
+        if not _STOP_REQUESTED:
+            alerts.send("halt", "🔴 Rotation halted. Check the NOMO terminal for details.")
+        raise
+
+
+def _rotation_loop(cfg, tabs, root, alerts):
     history = root / "garden-400.json"
     schedule = root / "garden-rotation.json"
     completed, saved = [json.loads(p.read_text()) if p.exists() else {} for p in (history, schedule)]
@@ -9640,6 +9735,7 @@ def _run_garden_rotation(cfg, tabs, root):
         raise ValueError("Invalid local rotation history.")
     queue, rows = {}, []
     accounts, recent = {}, []
+    reached = []
     live = sys.stdout.isatty()
     for tab in tabs:
         pkg = tab["package"]
@@ -9658,6 +9754,7 @@ def _run_garden_rotation(cfg, tabs, root):
             seconds = state.get("ascension_cooldown")
             if type(state.get("garden_coins")) is int and state["garden_coins"] >= 400:
                 completed[uid] = True
+                reached.append(key)
                 status, due = "Done", 0
             elif type(seconds) is int and seconds > 0 and state["ts"] + seconds + 60 > now():
                 status, due = "Cooldown", state["ts"] + seconds + 60
@@ -9669,21 +9766,26 @@ def _run_garden_rotation(cfg, tabs, root):
     draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg)
     if not queue:
         print("All selected accounts reached 400.")
-        _protected_json_atomic_write(history, completed)
-        return
-    print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
-    if input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
-        return
-    _rotation_prepare(cfg, tabs)
+    else:
+        print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
+        if input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
+            return
+        _rotation_prepare(cfg, tabs)
     _protected_json_atomic_write(history, completed)
+    for key in reached:
+        alerts.result(accounts[key])
+    if not queue:
+        return
     print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
     while queue and not _rejoin_only_poll_stop():
+        alerts.summary(accounts)
         key = min(queue, key=lambda k: queue[k][0])
         due, tab = queue[key]
         delay = due - now()
         if delay > 0:
             if live:
                 while delay > 0:
+                    alerts.summary(accounts)
                     _rotation_dashboard(cfg, accounts, recent,
                                         f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
                     if not _rejoin_only_sleep(min(delay, 2)):
@@ -9691,6 +9793,10 @@ def _run_garden_rotation(cfg, tabs, root):
                     delay = due - now()
             else:
                 print(f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}", flush=True)
+                if alerts.url and delay > alerts.next_summary - now():
+                    if not _rejoin_only_sleep(max(1, alerts.next_summary - now())):
+                        break
+                    continue
                 if not _rejoin_only_sleep(delay):
                     break
         previous, _ = read_state(tab)
@@ -9708,6 +9814,8 @@ def _run_garden_rotation(cfg, tabs, root):
 
         def progress(state, result, shopping=None):
             row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
+            if not live:
+                return
             message = f"{row[1]} • {row[3]}"
             if shopping is not None:
                 message += f" • Shopping {shopping}s"
@@ -9715,7 +9823,7 @@ def _run_garden_rotation(cfg, tabs, root):
 
         if live:
             show_active(f"Checking {row[1]} • private request")
-        status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live else None)
+        status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
         if status == "Stopped":
             break
         print(f"{tab['user_name']} • {status}", flush=True)
@@ -9723,6 +9831,7 @@ def _run_garden_rotation(cfg, tabs, root):
         saved[key] = {"due": due, "status": status}
         _protected_json_atomic_write(schedule, saved)
         row[3:] = [status, due]
+        alerts.result(row)
         recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
         if live and len(queue) == 1 and not due:
             _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
