@@ -111,6 +111,23 @@ class Rotation(unittest.TestCase):
             sleep.assert_called_with(559)
             self.assertEqual(json.loads((root/"garden-400.json").read_text()),{"1":True})
 
+    def test_protect_unselected_clone(self):
+        cfg = {"_rotation_peers": ["free.nokaA", "free.nokaC"]}
+        with patch.object(app, "package_alive_status", return_value=("ALIVE", "")), patch.object(
+                app, "force_stop_package") as stop:
+            with self.assertRaisesRegex(ValueError, "protect free.nokaA"):
+                app._rotation_prepare(cfg, [{"package": "free.nokaC"}])
+            stop.assert_not_called()
+
+    def test_peer_appears_before_retry(self):
+        cfg = {"_rotation_peers": ["free.nokaA", "free.nokaC"]}
+        with patch.object(app.time, "sleep"), patch.object(app, "package_alive_status",
+                side_effect=[("DEAD", "")] + [("ALIVE", "")]*4), patch.object(
+                app, "force_stop_package", return_value=(True, "")) as stop:
+            with self.assertRaisesRegex(ValueError, "protect free.nokaA"):
+                app._rotation_close("free.nokaC", cfg)
+            stop.assert_called_once_with("free.nokaC", cfg)
+
     def test_prepare_while_running(self):
         tabs = [self.tab, {"package":"free.nokaB"}, {"package":"free.nokaC"}]
         dead, alive = ("DEAD",""), ("ALIVE","")

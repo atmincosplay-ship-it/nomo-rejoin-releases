@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.207"
+__version__ = "V4.81.208"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8959,11 +8959,24 @@ def _rotation_result(state, baseline, completed):
     return None
 
 
+def _rotation_check_peers(cfg, allowed):
+    """Avoid closing a shared Android window group while other clones are active."""
+    for peer in cfg.get("_rotation_peers", ()):
+        if peer in allowed:
+            continue
+        status, note = package_alive_status(peer, cfg, fresh=True)
+        if status == "ALIVE":
+            raise ValueError(f"Rotation halted to protect {peer}. Close it manually before restarting option 24.")
+        if status != "DEAD":
+            raise ValueError(f"Rotation halted. Cannot verify {peer}. {note}")
+
+
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     global _STOP_REQUESTED
     pkg = tab["package"]
     if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
         raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
+    _rotation_check_peers(cfg, {pkg})
     started = now()
     uid = _rotation_identity(tab, previous)
     baseline = None
@@ -9018,9 +9031,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
             _rotation_close(pkg, cfg)
 
 
-def _rotation_close(pkg, cfg):
+def _rotation_close(pkg, cfg, selected=None):
     """Allow one verified retry if Android brings the selected app back."""
     for attempt in range(2):
+        _rotation_check_peers(cfg, selected or {pkg})
         ok, note = force_stop_package(pkg, cfg)
         if not ok:
             raise ValueError(f"Rotation halted. Could not verify {pkg} closed. {note}")
@@ -9048,6 +9062,10 @@ def garden_rotation_menu(cfg):
     selected = [t for t in tabs if t["package"] in choices]
     if not selected:
         return
+    peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
+    peers.update(t["package"] for t in tabs)
+    cfg = dict(cfg, _rotation_peers=sorted(peers))
+    print("Close unselected Noka clones first. Rotation stops if another clone is active.")
     root = Path.home() / ".nomo"
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
@@ -9085,6 +9103,8 @@ def _test_garden_rotation(cfg, tabs):
 
 
 def _rotation_prepare(cfg, tabs):
+    selected = {tab["package"] for tab in tabs}
+    _rotation_check_peers(cfg, selected)
     running = []
     for tab in tabs:
         pkg = tab["package"]
@@ -9095,7 +9115,7 @@ def _rotation_prepare(cfg, tabs):
             raise ValueError(f"Cannot verify {pkg}. Check process access. {note}")
     for pkg in running:
         print(f"Closing {pkg}...", flush=True)
-        _rotation_close(pkg, cfg)
+        _rotation_close(pkg, cfg, selected)
     # Earlier packages may restart while later ones are closing.
     if running and len(tabs) > 1:
         for tab in tabs:
