@@ -28,7 +28,7 @@ class Rotation(unittest.TestCase):
             self.assertEqual(app._rotation_result(post, (32, 310), {}), ("Cooldown", 1561))
             self.assertIsNone(app._rotation_result(dict(post, garden_coins=None), None, {}))
 
-    def visit(self, states, stopped=True, testing=False):
+    def visit(self, states, stopped=True, testing=False, shopping=False):
         events = []
         def launch(pkg, link, cfg, **kw):
             self.assertEqual(link, app.DEFAULT_RESTOCK_LINK)
@@ -40,22 +40,30 @@ class Rotation(unittest.TestCase):
         with patch.object(app, "now", return_value=1000), patch.object(app, "open_roblox", launch), \
                 patch.object(app, "force_stop_package", stop), \
                 patch.object(app, "package_alive_status", side_effect=[("DEAD",""),("ALIVE",""),("DEAD","")]), \
-                patch.object(app, "_rejoin_only_sleep", side_effect=[True]*len(states)+[False]), \
+                patch.object(app, "_rejoin_only_sleep", side_effect=[True]*(len(states)+int(shopping))+[False]) as sleep, \
                 patch.object(app, "read_state", side_effect=[(s,None) for s in states]):
             try:
                 return app._rotation_visit(self.tab, {}, {}, None, testing=testing)
             finally:
+                self.assertEqual(60 in [c.args[0] for c in sleep.call_args_list], shopping)
                 self.assertEqual(events, [("open","free.nokaA"),("close","free.nokaA")])
 
     def test_fresh_only(self):
         states = [dict(self.state, ts=990, garden_coins=410),
                   dict(self.state, place_id="other", garden_coins=410),
                   self.state, dict(self.state, total_rebirths=34, garden_coins=340, ascension_cooldown=14400)]
-        self.assertEqual(self.visit(states), ("Verified +10", 15461))
+        self.assertEqual(self.visit(states, shopping=True), ("Verified +10", 15461))
         self.assertEqual(self.visit([dict(self.state, username="Other")]), ("Check account", 0))
         self.assertEqual(self.visit([]), ("Stopped", 0))
         with self.assertRaisesRegex(ValueError, "halted"):
             self.visit([], False)
+
+    def test_shopping_on_final_ascension_only_with_evidence(self):
+        post = dict(self.state, total_rebirths=40, garden_coins=400, ascension_cooldown=14400)
+        pre = dict(self.state, total_rebirths=39, garden_coins=390)
+        self.assertEqual(self.visit([pre, post], shopping=True), ("Done", 0))
+        self.assertEqual(self.visit([post]), ("Done", 0))
+        self.assertEqual(self.visit([dict(post, garden_coins=390)]), ("Cooldown", 15461))
 
     def test_close_recheck(self):
         for statuses, stops, error in [

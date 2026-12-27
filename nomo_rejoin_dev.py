@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.205"
+__version__ = "V4.81.206"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8937,6 +8937,11 @@ def _rotation_identity(tab, state):
     return uid if not expected or str(expected) == uid else ""
 
 
+def _rotation_verified(state, baseline):
+    return (baseline is not None and (state.get("total_rebirths"), state.get("garden_coins"))
+            == (baseline[0] + 1, baseline[1] + 10))
+
+
 def _rotation_result(state, baseline, completed):
     """Return a status and absolute next check, or None while awaiting evidence."""
     uid = str(state["user_id"])
@@ -8947,7 +8952,7 @@ def _rotation_result(state, baseline, completed):
     if any(type(v) is not int or v < 0 for v in (coins, count, seconds)):
         return None
     if seconds:
-        verified = (baseline and count == baseline[0] + 1 and coins == baseline[1] + 10)
+        verified = _rotation_verified(state, baseline)
         return ("Verified +10" if verified else "Cooldown"), state["ts"] + seconds + 60
     if state.get("garden_funded") is False:
         return "Low funds", now() + 86400
@@ -8955,6 +8960,7 @@ def _rotation_result(state, baseline, completed):
 
 
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
+    global _STOP_REQUESTED
     pkg = tab["package"]
     if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
         raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
@@ -8995,6 +9001,11 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
                 return f"Report OK • {coins} coins • cooldown {timer} • Sheckles {funds}", 0
             result = _rotation_result(state, baseline, completed)
             if result:
+                if _rotation_verified(state, baseline):
+                    print(f"{pkg} ascended (+10). Waiting 60s for shopping. Q + Enter to stop.", flush=True)
+                    if not _rejoin_only_sleep(60):
+                        # Save the successful visit before exiting the rotation.
+                        _STOP_REQUESTED = True
                 return result
             if not waiting and garden_cooldown(state) == "Clear" and ascension_progress(state)[0] != "-" and type(state.get("garden_coins")) is int:
                 baseline = state["total_rebirths"], state["garden_coins"]
