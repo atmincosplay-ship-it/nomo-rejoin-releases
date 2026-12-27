@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.204"
+__version__ = "V4.81.205"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9165,7 +9165,8 @@ def garden_coin_tracker(cfg):
         raise ValueError("Invalid Garden Coin completion history")
     tabs = garden_tracker_tabs(cfg)
     while True:
-        clear()
+        if sys.stdout.isatty():
+            print("\033[H\033[2J", end="")
         print("Garden Coins | Pet 200 + Egg 200 | Last counter readings")
         if not tabs:
             print("No enabled accounts. Configure a package or Hatcher profile first.")
@@ -9194,8 +9195,13 @@ def garden_coin_tracker(cfg):
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
         print("~ = estimated from the last report. ~Clear needs a fresh check.")
-        print("Done = observed 400 balance. Clear = cooldown expired. R refreshes. Funds need counter v3.18.")
-        if input("R refresh | Enter back: ").strip().lower() != "r":
+        print("Done = observed 400 balance. Clear = cooldown expired. Funds need counter v3.18.")
+        print("Auto-refresh 2s | R + Enter refresh | Enter back", end=" ", flush=True)
+        try:
+            ready, _, _ = select.select([sys.stdin], [], [], 2)
+        except (OSError, ValueError, TypeError):
+            ready = True  # Fall back to blocking input on unsupported terminals.
+        if ready and sys.stdin.readline().strip().lower() != "r":
             return
 
 

@@ -4,6 +4,19 @@ import nomo_rejoin_dev as app
 
 
 class CoinTracker(unittest.TestCase):
+    def test_auto_refresh_and_enter(self):
+        from unittest.mock import patch
+        from io import StringIO
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(app, "garden_tracker_tabs", return_value=[dict(user_name="Noka")]), \
+                patch.object(app, "read_state", return_value=(None, "missing")) as read, \
+                patch.object(app, "draw_table"), patch.object(app.sys, "stdout", StringIO()), \
+                patch.object(app.sys, "stdin", StringIO("r\n\n")), \
+                patch.object(app.select, "select", side_effect=[([], [], []), ([1], [], []), ([1], [], [])]):
+            app.garden_coin_tracker({})
+            self.assertEqual(read.call_count, 3)
+
     def test_progress(self):
         done = {}
         state = dict(username="Noka", user_id="123", age=3, ts=1)
