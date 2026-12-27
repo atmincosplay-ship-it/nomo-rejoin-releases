@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.198"
+__version__ = "V4.81.199"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8602,6 +8602,7 @@ def read_state(tab):
             "garden_coins": data.get("garden_coins"),
             "garden_coin_source": data.get("garden_coin_source"),
             "total_rebirths": data.get("total_rebirths"),
+            "ascension_cooldown": data.get("ascension_cooldown"),
             "age": age,
             "ts": state_ts,
             "write_seq": int(data.get("write_seq", 0) or 0),
@@ -8891,6 +8892,21 @@ def ascension_progress(state):
     return count, count * 10, f"{count + 1}T"
 
 
+def garden_cooldown(state):
+    if not state:
+        return "-"
+    seconds, age = state.get("ascension_cooldown"), state.get("age")
+    if type(seconds) is not int or seconds < 0:
+        return "-"
+    if type(age) is not int or not 0 <= age <= 60:
+        return "Stale"
+    left = seconds - age
+    if left <= 0:
+        return "Clear"
+    hours, rest = divmod(left, 3600)
+    return f"{hours:02}:{rest // 60:02}:{rest % 60:02}"
+
+
 def garden_tracker_tabs(cfg):
     def eligible(tab):
         return tab.get("enabled", True) and tab.get("package")
@@ -8925,7 +8941,9 @@ def garden_coin_tracker(cfg):
             state, error = read_state(tab)
             name, balance, left, status, age, source = garden_coin_row(tab, state, completed)
             count, earned, cost = ascension_progress(None if status == "Mismatch" else state)
-            progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True), (cost, WHITE, True)])
+            timer = garden_cooldown(None if status == "Mismatch" else state)
+            progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True),
+                             (cost, WHITE, True), (timer, GREEN if timer == "Clear" else CYAN)])
             rows.append([(name, WHITE), (balance, CYAN, True), (left, WHITE, True),
                          (status, GREEN if status == "Done" else WHITE), (age, DIM)])
             version = (state or {}).get("counter_version") or "unknown"
@@ -8934,9 +8952,9 @@ def garden_coin_tracker(cfg):
         if before != completed:
             _protected_json_atomic_write(path, completed)
         draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
-        draw_table(["Account", "Ascends", "Earned", "Est. next"], progress, [20, 7, 8, 10], cfg)
+        draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
-        print("Done = observed 400 balance. Use counter v3.16 for ascension data.")
+        print("Done = observed 400 balance. Clear = cooldown expired. R refreshes the timer (counter v3.17).")
         if input("R refresh | Enter back: ").strip().lower() != "r":
             return
 
@@ -34185,7 +34203,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.16 SESSION
+--       v3.17 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -34262,7 +34280,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.16-session"
+Config.Version = "v3.17-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -35086,6 +35104,35 @@ local function countPetsAndEggsFromTools(eggs)
     return countTable(petsSeen)
 end
 
+local resetSeconds, resetLookupAt = nil, nil
+local function cooldownSeconds(data)
+    local r = type(data) == "table" and data.RebirthData
+    local last = type(r) == "table" and tonumber(r.LastRebirthTime)
+    if not last or not (last >= 0 and last < math.huge) then return nil end
+    if not resetSeconds then
+        -- A loading module must never stall the counter heartbeat.
+        local clock = os.clock()
+        if not resetLookupAt or clock - resetLookupAt >= 30 then
+            resetLookupAt = clock
+            task.spawn(function()
+                local ok, seconds = pcall(function()
+                    local folder = ReplicatedStorage:FindFirstChild("Data")
+                    local mod = folder and folder:FindFirstChild("RebirthConfigData")
+                    if mod then return tonumber(require(mod).RESET_TIME) end
+                end)
+                if ok and seconds and seconds > 0 and seconds < math.huge then
+                    resetSeconds = seconds
+                end
+            end)
+        end
+        if not resetSeconds then return nil end
+    end
+    local ok, server = pcall(function() return workspace:GetServerTimeNow() end)
+    if not ok or type(server) ~= "number" or not (server > 0 and server < math.huge)
+        or last > server then return nil end
+    return math.max(0, math.ceil(last + resetSeconds - math.floor(server)))
+end
+
 local function ascensionCount(data)
     local r = type(data) == "table" and data.RebirthData
     if type(r) ~= "table" then return nil end
@@ -35146,7 +35193,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), gardenBalance(data)
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenBalance(data)
 end
 
 --========================================================--
@@ -35424,7 +35471,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details, ascensions, coins, coinSource = pcall(function()
+    local okCount, a, b, c, details, ascensions, cooldown, coins, coinSource = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -35495,6 +35542,7 @@ local function buildState()
         garden_coins = coins,
         garden_coin_source = coinSource,
         total_rebirths = ascensions,
+        ascension_cooldown = cooldown,
         divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,
@@ -37910,7 +37958,7 @@ def pet_counter_autoexec_source():
 
     return f'''-- NOMO Pet Counter updater/loader
 -- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.16
+-- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.17
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()

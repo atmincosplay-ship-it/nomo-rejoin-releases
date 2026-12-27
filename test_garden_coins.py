@@ -46,3 +46,9 @@ class CoinTracker(unittest.TestCase):
             cfg["tabs"].append(dict(package="premium.nokaB", user_name="MySeller"))
             self.assertEqual(app.garden_tracker_tabs(cfg)[0]["user_name"], "MySeller")
             self.assertEqual(len(cfg["tabs"]), 1)
+
+    def test_cooldown_refresh(self):
+        for seconds, age, expected in [(14400, 5, "03:59:55"), (3, 3, "Clear"),
+                                       (0, 0, "Clear"), (0, 61, "Stale"),
+                                       (0, -1, "Stale"), (None, 3, "-"), (False, 3, "-")]:
+            self.assertEqual(app.garden_cooldown(dict(ascension_cooldown=seconds, age=age)), expected)

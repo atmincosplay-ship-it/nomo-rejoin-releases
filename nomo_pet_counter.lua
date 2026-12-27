@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.16 SESSION
+--       v3.17 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.16-session"
+Config.Version = "v3.17-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -901,6 +901,35 @@ local function countPetsAndEggsFromTools(eggs)
     return countTable(petsSeen)
 end
 
+local resetSeconds, resetLookupAt = nil, nil
+local function cooldownSeconds(data)
+    local r = type(data) == "table" and data.RebirthData
+    local last = type(r) == "table" and tonumber(r.LastRebirthTime)
+    if not last or not (last >= 0 and last < math.huge) then return nil end
+    if not resetSeconds then
+        -- A loading module must never stall the counter heartbeat.
+        local clock = os.clock()
+        if not resetLookupAt or clock - resetLookupAt >= 30 then
+            resetLookupAt = clock
+            task.spawn(function()
+                local ok, seconds = pcall(function()
+                    local folder = ReplicatedStorage:FindFirstChild("Data")
+                    local mod = folder and folder:FindFirstChild("RebirthConfigData")
+                    if mod then return tonumber(require(mod).RESET_TIME) end
+                end)
+                if ok and seconds and seconds > 0 and seconds < math.huge then
+                    resetSeconds = seconds
+                end
+            end)
+        end
+        if not resetSeconds then return nil end
+    end
+    local ok, server = pcall(function() return workspace:GetServerTimeNow() end)
+    if not ok or type(server) ~= "number" or not (server > 0 and server < math.huge)
+        or last > server then return nil end
+    return math.max(0, math.ceil(last + resetSeconds - math.floor(server)))
+end
+
 local function ascensionCount(data)
     local r = type(data) == "table" and data.RebirthData
     if type(r) ~= "table" then return nil end
@@ -961,7 +990,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), gardenBalance(data)
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenBalance(data)
 end
 
 --========================================================--
@@ -1239,7 +1268,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details, ascensions, coins, coinSource = pcall(function()
+    local okCount, a, b, c, details, ascensions, cooldown, coins, coinSource = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -1310,6 +1339,7 @@ local function buildState()
         garden_coins = coins,
         garden_coin_source = coinSource,
         total_rebirths = ascensions,
+        ascension_cooldown = cooldown,
         divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,
