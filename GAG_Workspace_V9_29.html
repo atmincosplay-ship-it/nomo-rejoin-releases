@@ -288,6 +288,11 @@
           <label><input type="checkbox" id="rememberPublish" autocomplete="off"> Remember password</label>
           <span class="hint">Saved unencrypted in this browser after a successful publish. Use only on a trusted device. Uncheck to forget.</span>
           <button class="primary" onclick="publishMaster(this)">Publish to Cloudflare</button>
+          <h3>Pandora Hatcher</h3>
+          <label for="pandoraPreset">Paste Pandora Copy Config here on your PC</label>
+          <textarea id="pandoraPreset" rows="3" style="width:100%" autocomplete="off"></textarea>
+          <button class="primary" onclick="publishMaster(this,true)">Publish Pandora</button>
+          <div id="pandoraStatus" role="status"></div>
           <div id="publishStatus" role="status"></div><div class="hint" style="margin-top:8px"><b>Install behavior:</b> sellingpets, sell_pets, giftpets, toggles and other normal settings come from this master. Only account-specific pet UUID/team identity is preserved by NOMO.</div>
         </div>
       </div>
@@ -1481,8 +1486,8 @@ rememberPublish.addEventListener('change',()=>{
     publishField.value='';
   }
 });
-async function publishMaster(button){
-  const status=document.getElementById('publishStatus');
+async function publishMaster(button,pandora=false){
+  const status=document.getElementById(pandora?'pandoraStatus':'publishStatus');
   const key=document.getElementById('publishKey');
   const secret=key.value.trim();
   if(publishOrigin && publishHost.value.trim().replace(/\/$/,'')!==publishOrigin &&
@@ -1499,15 +1504,27 @@ async function publishMaster(button){
     const host=new URL(document.getElementById('registryHost').value.trim());
     if(host.protocol!=='https:'||host.username||host.password||host.pathname!=='/'||host.search||host.hash||!secret)
       throw Error('Enter your HTTPS Worker origin in UID groups and the publish secret here.');
+    let archive;
+    if(pandora){
+      const doc=JSON.parse(document.getElementById('pandoraPreset').value);
+      if(doc.format!=='pandora-hatch-config'||doc.v!==1||Object.keys(doc.files||{}).length!==8)
+        throw Error('Paste the complete Pandora Hatcher v1 export.');
+      archive=JSON.stringify({format:doc.format,v:1,files:doc.files},(k,v)=>
+        /key|webhook|discord|secret|password|cookie|license|paste config|^selectedPets$|^_ts$|^Dropdown_Core Team_Core Team Pets$/i.test(k)?undefined:v);
+      if(!confirm('Publish Pandora settings to '+host.origin+'? Registry users can read these settings.')) {
+        status.textContent='Cancelled.';return;
+      }
+    }else{
     if(!document.getElementById('uidFile1').files.length)throw Error('Select File 1 in Template Files first.');
     const bundle=await downloadExoticMasterZip(true);
     if(!bundle)throw Error('Check your templates and UID groups.');
     if(!confirm('Publish to '+host.origin+'? Anyone with the registry secret can download these files. Remove any credentials first.\n'+bundle.included.join(', '))){
       status.textContent='Cancelled.';return;
     }
-    const archive=await bundle.z.generateAsync({type:'base64',compression:'DEFLATE'});
+    archive=await bundle.z.generateAsync({type:'base64',compression:'DEFLATE'});
     if(archive.length>1400000)throw Error('Archive too large for cloud storage.');
-    const response=await fetch(host.origin+'/exo/config',{method:'POST',redirect:'error',credentials:'omit',
+    }
+    const response=await fetch(host.origin+(pandora?'/pandora/config':'/exo/config'),{method:'POST',redirect:'error',credentials:'omit',
       headers:{'X-Nomo-Publish':secret,'Content-Type':'application/json'},body:JSON.stringify({archive})});
     if(!response.ok)throw Error('Publish failed (HTTP '+response.status+'). Check Worker setup and publish secret.');
     const result=await response.json();
@@ -1517,7 +1534,7 @@ async function publishMaster(button){
       try{localStorage.setItem(publishStorageKey(host.origin),secret);}
       catch{warning=' · Browser could not save the password.';}
     }
-    status.textContent='Published v'+result.version+' · Pull in NOMO 17 → 10'+warning;
+    status.textContent='Published v'+result.version+' · Pull in NOMO 17 → '+(pandora?'12':'10')+warning;
   }catch(e){status.textContent=e.message;}
   finally{button.disabled=false;}
 }

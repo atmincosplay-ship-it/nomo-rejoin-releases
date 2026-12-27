@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.192"
+__version__ = "V4.81.194"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8862,7 +8862,7 @@ MAIN_MENU_ITEMS = [
     ("13", "Redfinger setup wizard"),
     ("15", "Update NOMO"),
     ("16", "Layout / detector tools"),
-    ("17", "Workspace ZIP / EXO config"),
+    ("17", "Workspace ZIP / EXO / Pandora"),
     ("18", "APK download / install"),
     ("19", "Delta key manager"),
     ("20", "Executor paths"),
@@ -32111,14 +32111,14 @@ def _verify_exotic_install_plan(manifest, plan):
     return results
 
 
-def _exo_stop_selected_for_offline_install(cfg, plan):
+def _exo_stop_selected_for_offline_install(cfg, plan, label="EXO"):
     """Get all selected packages stably DEAD before reading/writing EXO files."""
     stopped = []
 
     print("")
-    print(col("OFFLINE EXO INSTALL PREP:", BOLD))
+    print(col(f"OFFLINE {label} INSTALL PREP:", BOLD))
     print(col(
-        "Stopping selected clone PIDs first so running EXO cannot keep/save stale config.",
+        f"Stopping selected clone PIDs first so running {label} cannot keep/save stale config.",
         CYAN,
     ))
 
@@ -32570,6 +32570,137 @@ def _auto_exo_before_open(cfg, hcfg, tab, state, *, batch=None):
         log_activity(f"EXO v{rev} installed, version save failed", pkg, YELLOW)
 
 
+_PANDORA_FILES = {
+    "ui_lib.json": "Config/PDH__Grow_a_Garden_.json",
+    **{name: name for name in ("config.json", "farm_config.json", "garden_config.json",
+                               "growth_config.json", "inventory_config.json",
+                               "pet_config.json", "shop_config.json")},
+}
+
+
+def _pandora_export(path):
+    if path.stat().st_size > 4000000:
+        raise ValueError("Pandora export too large")
+    return _pandora_validate(json.loads(path.read_text(encoding="utf-8-sig")))
+
+
+def _pandora_validate(doc):
+    if not isinstance(doc, dict) or doc.get("format") != "pandora-hatch-config" or doc.get("v") != 1:
+        raise ValueError("Expected Pandora Copy Config v1 JSON")
+    files = doc.get("files")
+    if not isinstance(files, dict) or set(files) != set(_PANDORA_FILES) or not all(
+            isinstance(v, dict) and v for v in files.values()):
+        raise ValueError("Expected all eight Pandora settings objects")
+    return files
+
+
+def _pandora_merge(current, incoming):
+    # The export omits local selections. Keep missing fields at every depth.
+    merged = dict(current)
+    for key, value in incoming.items():
+        if (key in ("_ts", "selectedPets", "Input_Copy Config_Paste Config",
+                    "Dropdown_Core Team_Core Team Pets") or
+                re.search(r"key|webhook|discord|secret|password|cookie|license", key, re.I)):
+            continue
+        if isinstance(value, dict):
+            old = current.get(key)
+            value = _pandora_merge(old if isinstance(old, dict) else {}, value)
+        merged[key] = value
+    return merged
+
+
+def _pandora_apply(plan, files, backup):
+    changes = []
+    for item in plan:
+        for name, relative in _PANDORA_FILES.items():
+            path = item["folder"] / relative
+            if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                raise ValueError(f"Missing or unsafe settings file: {path}")
+            original = path.read_bytes()
+            current = json.loads(original)
+            if not isinstance(current, dict):
+                raise ValueError(f"Invalid Pandora settings: {path}")
+            updated = _pandora_merge(current, files[name])
+            if updated != current:
+                data = json.dumps(updated, ensure_ascii=False, allow_nan=False).encode()
+                changes.append((path, original, data, item["username"] + "/" + relative))
+    if not changes:
+        return 0
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    for _, original, _, relative in changes:
+        dest = backup / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as handle:
+            handle.write(original)
+    written = []
+    try:
+        for path, original, data, _ in changes:
+            _exo_atomic_write_bytes(path, data)
+            written.append((path, original))
+            if path.read_bytes() != data:
+                raise OSError(f"Verification failed: {path}")
+    except Exception:
+        for path, original in reversed(written):
+            _exo_atomic_write_bytes(path, original)
+        raise
+    return len(changes)
+
+
+def _pull_pandora_config(registry, version):
+    if version and not re.fullmatch(r"[1-9][0-9]{0,15}", version):
+        raise ValueError("Expected a positive version number.")
+    if not cloudflare_base_url(registry).startswith("https://"):
+        raise ValueError("HTTPS Worker required.")
+    route = "/pandora/config" + ("?version=" + version if version else "")
+    data, err = cloudflare_request(registry, "GET", route)
+    if err or not isinstance(data, dict) or data.get("ok") is not True:
+        raise ValueError("Pandora unavailable. Check Worker, registry secret and version.")
+    rev, archive = data.get("version"), data.get("archive")
+    if (type(rev) is not int or rev < 1 or (version and str(rev) != version)
+            or not isinstance(archive, str) or len(archive) > 400000):
+        raise ValueError("Invalid Pandora cloud response.")
+    return f"Pandora cloud v{rev}", _pandora_validate(json.loads(archive))
+
+
+def _pandora_menu(cfg, cloud=False):
+    if cloud:
+        version = input("Pandora version (Enter for latest): ").strip()
+        source, files = _pull_pandora_config(_hatcher_registry_cfg(cfg, load_hatcher_config()), version)
+    else:
+        source = Path("/sdcard/Download/pandora.json")
+        files = _pandora_export(source)
+    selected = _autoexec_selected_tabs(cfg, "Pandora settings • select Hatcher packages")
+    if not selected:
+        return
+    plan = []
+    seen = set()
+    for tab in selected:
+        user = str(tab.get("user_name") or "").strip()
+        root = _executor_workspace_root_for_tab(tab)
+        if not root or not root.is_absolute() or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", user):
+            raise ValueError(f"Check username and workspace for {tab['package']}")
+        folder = root / "PandoruyHub" / "GAG" / user
+        if user.lower() in seen or folder.resolve() != root.resolve() / "PandoruyHub" / "GAG" / user:
+            raise ValueError(f"Duplicate or redirected account: {user}")
+        if not all((folder / rel).is_file() for rel in _PANDORA_FILES.values()):
+            raise ValueError(f"Run Pandora once and check the configured username. Missing files in {folder}")
+        seen.add(user.lower())
+        plan.append(dict(pkg=tab["package"], username=user, folder=folder))
+    draw_table(["Package", "Username", "Settings"], [[(i["pkg"], CYAN), (i["username"], WHITE),
+                ("8 files", GREEN)] for i in plan], [28, 20, 10], cfg)
+    print("Source", source, "• Existing loaders and premium keys stay local.")
+    if input("Stop selected packages and apply settings? [y/N] ").strip().lower() != "y":
+        return
+    ok, note, _ = _exo_stop_selected_for_offline_install(cfg, plan, label="Pandora")
+    if not ok:
+        print(note)
+        return
+    backup = Path.home() / ".nomo" / "pandora-backups" / str(time.time_ns())
+    print("Backup location for changed files:", backup)
+    count = _pandora_apply(plan, files, backup)
+    print(f"Verified {count} changed files. Selected packages remain stopped.")
+
+
 def workspace_zip_tools_menu(cfg):
     symbols_ok, symbols_note = _exo_option17_runtime_symbol_check()
     if not symbols_ok:
@@ -32597,12 +32728,22 @@ def workspace_zip_tools_menu(cfg):
         print("8. Register enabled installed Hatchers on Cloudflare now and download UID groups")
         print("9. Account cleanup • archive, pause or restore")
         print("10. Pull EXO cloud version and preview offline install")
+        print("11. Import Pandora Hatcher settings from Download/pandora.json")
+        print("12. Pull Pandora cloud version and apply offline")
         print("0. Back")
         drain_stdin()
         choice = clean_terminal_input(input("\nChoose: "))
 
         if choice == "0":
             return
+
+        if choice in ("11", "12"):
+            try:
+                _pandora_menu(cfg, cloud=choice == "12")
+            except (ValueError, OSError) as exc:
+                print(col(str(exc), RED))
+            pause()
+            continue
 
         if choice == "9":
             try:

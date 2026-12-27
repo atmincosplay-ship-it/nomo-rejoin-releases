@@ -36,6 +36,10 @@ try{
       const role=new URL(req.url()).searchParams.get('role');
       return r.fulfill({json:{accounts:[{role,username:'test_'+role,user_id:role==='market'?'123':'456'}]}});
     }
+    if(req.url()==='https://test.invalid/pandora/config'){
+      const res=await call('/pandora/config',{method:req.method(),headers:req.headers(),body:req.postData()});
+      return r.fulfill({status:res.status,body:await res.text(),contentType:'application/json'});
+    }
     if(req.url()!=='https://test.invalid/exo/config')return r.abort();
     const res=await call('/exo/config',{method:req.method(),headers:req.headers(),body:req.postData()});
     await r.fulfill({status:res.status,body:await res.text(),contentType:'application/json'});
@@ -52,6 +56,18 @@ try{
     return document.querySelector('#publishStatus').textContent;
   });
   assert.match(status,/Published v1/);
+  const files=Object.fromEntries(['ui_lib','config','farm_config','garden_config','growth_config','inventory_config','pet_config','shop_config'].map(n=>[n+'.json',{enabled:true,userKey:'private'}]));
+  const preset={format:'pandora-hatch-config',v:1,files};
+  assert.equal((await call('/pandora/config')).status,403);
+  assert.equal((await call('/pandora/config',{method:'POST',headers:{'X-Nomo-Publish':'write'},body:JSON.stringify({archive:JSON.stringify(preset)})})).status,400);
+  const published=await p.evaluate(async doc=>{
+    document.querySelector('#pandoraPreset').value=JSON.stringify(doc);
+    await publishMaster(document.createElement('button'),true);
+    return document.querySelector('#pandoraStatus').textContent;
+  },preset);
+  assert.match(published,/Published v1 .*12/);
+  const result=await (await call('/pandora/config?version=1',{headers:{'X-Nomo-Secret':'read'}})).json();
+  assert.deepEqual(JSON.parse(result.archive).files['config.json'],{enabled:true});
   const restore=()=>p.evaluate(()=>{const host=document.querySelector("#registryHost");host.value=location.origin;host.dispatchEvent(new Event("input"));return document.querySelector("#publishKey").value});
   await p.reload();
   assert.equal(await p.locator("#publishKey").inputValue(),"");

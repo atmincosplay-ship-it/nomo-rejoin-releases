@@ -20,3 +20,16 @@ export default withCloudSync(withAccountCleanup(original));
 The Worker keeps the newest five versions, up to 1,400,000 base64 characters each. Publish and pull are manual. The normal offline ZIP option remains available.
 
 Option 17 → 9 tracks first observation from account reads and confirmed gameplay from registry dates or successful Hatcher reports carrying a UID, job ID and state time. Updates use existing requests. Old counters without UIDs must be refreshed. Market accounts depend on registry activity fields. Missing history cannot be reconstructed. After 30 days without evidence, unreported rows join archive suggestions. Review them carefully because a device may simply be offline. A suggestion requires confirmation and can be restored. Ban status still comes from the registry.
+
+## Pandora Hatcher
+For existing EXO deployments, run cloud_sync.sql again on the same D1 database
+(CREATE TABLE IF NOT EXISTS), then redeploy the Worker with the updated cloud_sync.mjs.
+Keep the existing entry point, bindings and secrets. Do not deploy this module alone.
+The new /pandora/config route retains five versions separately from EXO.
+
+Open GAG_Workspace_V9_29.html on the PC. Use the EXO registry host and publishing
+secret. Paste Copy Config v1 in Pandora Hatcher and click Publish Pandora.
+Check shared values before publishing. Never paste a loader or premium key.
+On Redfinger use 17 → 12, Enter for latest or type a version. Pandora must have
+created its eight settings files for each configured username first. Select packages
+and confirm. Packages stay stopped. Backups go in ~/.nomo/pandora-backups.

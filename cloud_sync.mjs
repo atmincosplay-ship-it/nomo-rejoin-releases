@@ -8,7 +8,8 @@ const epoch = value => {
 const uidOf = r => String(r?.user_id || r?.userId || '');
 const valid = id => /^[1-9]\d{0,19}$/.test(id);
 
-async function config(req, env) {
+async function config(req, env, pandora=false) {
+  const table=pandora?'pandora_versions':'exo_versions';
   const headers = {'Cache-Control':'no-store','Access-Control-Allow-Origin':'*',
     'Access-Control-Allow-Headers':'Content-Type,X-Nomo-Publish',
     'Access-Control-Allow-Methods':'POST,OPTIONS'};
@@ -22,18 +23,33 @@ async function config(req, env) {
   const db=env.CLEANUP_DB;
   if(write){
     const archive=(await req.json().catch(()=>null))?.archive;
-    if(typeof archive!=='string'||archive.length>1400000||!archive.startsWith('UEsDB')||
+    if(pandora){
+      if(typeof archive!=='string'||archive.length>400000) return reply({ok:false},400);
+      try{
+        const doc=JSON.parse(archive,(k,v)=>{
+          if(/key|webhook|discord|secret|password|cookie|license|paste config|^selectedPets$|^_ts$|^Dropdown_Core Team_Core Team Pets$/i.test(k))
+            throw Error();
+          return v;
+        });
+        const names=['ui_lib','config','farm_config','garden_config','growth_config','inventory_config','pet_config','shop_config'];
+        if(doc.format!=='pandora-hatch-config'||doc.v!==1||Object.keys(doc).length!==3||
+           Object.keys(doc.files).length!==names.length||!names.every(name=>{
+             const v=doc.files[name+'.json'];
+             return v && typeof v==='object' && !Array.isArray(v) && Object.keys(v).length;
+           })) throw Error();
+      }catch{return reply({ok:false},400);}
+    }else if(typeof archive!=='string'||archive.length>1400000||!archive.startsWith('UEsDB')||
         !/^[A-Za-z0-9+/]+=*$/.test(archive)) return reply({ok:false},400);
     const [result]=await db.batch([
-      db.prepare('INSERT INTO exo_versions(published,archive) VALUES(?,?)').bind(now(),archive),
-      db.prepare('DELETE FROM exo_versions WHERE version NOT IN (SELECT version FROM exo_versions ORDER BY version DESC LIMIT 5)')
+      db.prepare(`INSERT INTO ${table}(published,archive) VALUES(?,?)`).bind(now(),archive),
+      db.prepare(`DELETE FROM ${table} WHERE version NOT IN (SELECT version FROM ${table} ORDER BY version DESC LIMIT 5)`)
     ]);
     return reply({ok:true,version:result.meta.last_row_id});
   }
   const version=new URL(req.url).searchParams.get('version');
   const row=await (version===null ?
-    db.prepare('SELECT * FROM exo_versions ORDER BY version DESC LIMIT 1') :
-    db.prepare('SELECT * FROM exo_versions WHERE version=?').bind(version)).first();
+    db.prepare(`SELECT * FROM ${table} ORDER BY version DESC LIMIT 1`) :
+    db.prepare(`SELECT * FROM ${table} WHERE version=?`).bind(version)).first();
   return row ? reply({ok:true,...row}) : reply({ok:false,error:'Version unavailable'},404);
 }
 
@@ -60,6 +76,7 @@ async function history(db,rows) {
 export function withCloudSync(original){
   return {...original,async fetch(req,env,ctx){
     const path=new URL(req.url).pathname;
+    if(path==='/pandora/config') return config(req,env,true);
     if(path==='/exo/config') return config(req,env);
     const report=path==='/hatcher/update' && req.method==='POST';
     const payload=report ? await req.clone().json().catch(()=>null) : null;
