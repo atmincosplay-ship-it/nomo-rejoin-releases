@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.222"
+__version__ = "V4.81.223"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9024,6 +9024,54 @@ def garden_cooldown(state, *, estimate=False):
     return f"{prefix}{hours:02}:{rest // 60:02}:{rest % 60:02}"
 
 
+def _garden_mappings(path):
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or any(
+            not isinstance(row, dict) or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", str(row.get("user_name", "")))
+            or not re.fullmatch(r"[1-9][0-9]*", str(row.get("user_id", "")))
+            for row in data.values()):
+        raise ValueError("Invalid Garden account mappings.")
+    return data
+
+
+def _garden_refresh(selected, tabs, path):
+    if len(selected) != 1:
+        raise ValueError("Select one clone to change its Garden account.")
+    tab = selected[0]
+    pkg = tab["package"]
+    records = _garden_mappings(path)
+    print(f"{pkg} • {tab.get('user_name')} • Garden tracker and rotation only")
+    print("Log in manually and join Garden on this clone with the counter running.")
+    name = input("New Roblox username | - restore original mapping | Enter cancel: ").strip()
+    if not name:
+        return
+    if name == "-":
+        records.pop(pkg, None)
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", name):
+            raise ValueError("Enter a Roblox username, not a display name.")
+        probe = dict(tab, user_name=name, user_id="", roblox_user_id="")
+        state, err = read_state(probe)
+        uid = _rotation_identity(probe, state)
+        if (err or not uid or str(state.get("place_id")) != "126884695634066"
+                or state.get("disconnected") or not state.get("job_id")
+                or type(state.get("ts")) is not int or not 0 <= now() - state["ts"] <= 30):
+            raise ValueError("No matching Garden report under 30s old. Check the clone and counter.")
+        if any(t["package"] != pkg and (
+                str(t.get("user_name")).casefold() == name.casefold()
+                or str(t.get("user_id") or t.get("roblox_user_id")) == uid) for t in tabs):
+            raise ValueError("That account is already assigned to another Garden clone.")
+        records[pkg] = dict(user_name=state["username"], user_id=uid)
+        print(f"Counter reports {state['username']} (ID {uid}). Confirm this is the account on {pkg}.")
+        print("Use a matching Hatcher invite or another configured private server.")
+    if input("Save Garden mapping change? [y/N] ").strip().lower() != "y":
+        return
+    _protected_json_atomic_write(path, records)
+    print("Saved. Reopen option 23 or 24. Previous account history retained.")
+
+
 def garden_tracker_tabs(cfg):
     def eligible(tab):
         return tab.get("enabled", True) and tab.get("package")
@@ -9035,6 +9083,11 @@ def garden_tracker_tabs(cfg):
                    stat_file=profile.get("state_file", ""))
         if eligible(tab):
             by_package.setdefault(tab["package"], tab)
+    for pkg, identity in _garden_mappings(Path.home() / ".nomo" / "garden-accounts.json").items():
+        if pkg in by_package:
+            by_package[pkg] = dict(by_package[pkg], user_name=identity["user_name"],
+                                   user_id=identity["user_id"], roblox_user_id=identity["user_id"],
+                                   _garden_reassigned=True)
     return list(by_package.values())
 
 
@@ -9092,6 +9145,8 @@ def _rotation_route(tab, profiles, cfg):
             state, err = read_state(tab)
             if not err:
                 uid = _rotation_identity(tab, state)
+        if tab.get("_garden_reassigned") and (profile is tab or not (account or owner)):
+            continue
         if (account and account != name) or (owner and uid and owner != uid):
             raise ValueError(f"{pkg} private server account mismatch. Check the Hatcher profile.")
         link = hatcher_profile_private_link(profile, hcfg={"expected_place_id": garden}, cfg=cfg,
@@ -9499,15 +9554,17 @@ def garden_rotation_menu(cfg):
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=[t["package"] for t in selected])
-    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | N Discord | 0 back: ").strip().lower()
+    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | M change Garden account | N Discord | 0 back: ").strip().lower()
     if mode == "d":
         return _rotation_diagnostics(cfg, tabs)
-    if mode not in ("", "t", "w", "n"):
+    if mode not in ("", "t", "w", "n", "m"):
         return
     root = Path.home() / ".nomo"
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode == "m":
+            return _garden_refresh(selected, tabs, root / "garden-accounts.json")
         if mode == "n":
             return _rotation_discord_settings(root / "rotation-discord.url")
         if mode == "w":
