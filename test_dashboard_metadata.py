@@ -22,3 +22,16 @@ class DashboardMetadata(unittest.TestCase):
         self.assertNotEqual(sig, app.hatcher_signature({}, dict(row, job_id='two')))
         self.assertNotEqual(sig, app.hatcher_signature({}, dict(row, exo_version=2)))
         self.assertEqual(sig, app.hatcher_signature({}, dict(row, state_ts=1, state_age=2)))
+
+    def test_real_share_code_only(self):
+        raw = "roblox://placeId=123&accessCode=secret"
+        share = "https://www.roblox.com/share?code=abc123&type=Server"
+        profile = dict(server_link=raw)
+        self.assertEqual(app._dashboard_share_url(profile), "")
+        profile["private_server_browser_link"] = share
+        self.assertEqual(app._dashboard_share_url(profile), share)
+        self.assertEqual(profile["server_link"], raw)
+        profile["manual_server_link"] = "old"
+        self.assertEqual(app._dashboard_share_url(profile), "")
+        profile["server_link"] = "roblox://navigation/share_links?code=abc123&type=Server"
+        self.assertEqual(app._dashboard_share_url(profile), share)

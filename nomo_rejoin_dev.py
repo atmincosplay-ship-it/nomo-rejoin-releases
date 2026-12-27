@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.184"
+__version__ = "V4.81.186"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -25896,6 +25896,46 @@ def hatcher_ready_eval(hcfg, state):
     }
 
 
+def _dashboard_share_url(profile):
+    """Only reuse an actual share token. Access codes and link codes are distinct."""
+    route = str(profile.get("server_link") or "").strip()
+    if not route:
+        return ""
+    browser = profile.get("private_server_browser_link")
+    manual = profile.get("manual_server_link")
+    if manual and manual != route:
+        browser = None
+    for raw in (route, browser):
+        try:
+            url = urllib.parse.urlsplit(str(raw or "").strip())
+            if (url.scheme, url.netloc.lower(), url.path.lower().rstrip("/")) not in {
+                ("https", "www.roblox.com", "/share"), ("https", "roblox.com", "/share"),
+                ("roblox", "navigation", "/share_links"),
+            }:
+                continue
+            query = urllib.parse.parse_qs(url.query)
+            kind = query.get("type") or query.get("shareType") or [""]
+            code = (query.get("code") or query.get("shareCode") or [""])[0]
+            if kind[0].lower() == "server" and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", code):
+                return f"https://www.roblox.com/share?code={code}&type=Server"
+        except ValueError:
+            continue
+    return ""
+
+
+def _dashboard_experience_url(profile):
+    route = str(profile.get("server_link") or "")
+    place = re.search(r"(?:^|[/?&])placeId=([0-9]+)", route, re.I)
+    code = re.search(r"[?&](?:privateServerLinkCode|linkCode)=([a-zA-Z0-9_-]+)(?:&|$)", route, re.I)
+    pid = place[1] if place else str(profile.get("private_server_place_id") or "")
+    token = code[1] if code else ""
+    if not token and not profile.get("manual_server_link"):
+        token = str(profile.get("private_server_link_code") or "")
+    if route and pid.isdecimal() and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", token):
+        return f"https://www.roblox.com/games/{pid}?privateServerLinkCode={token}"
+    return ""
+
+
 def hatcher_entry(hcfg, state, err):
     evald = hatcher_ready_eval(hcfg, state)
     pets = evald["pets"]
@@ -25980,7 +26020,7 @@ def hatcher_signature(hcfg, entry):
         "market_pet_threshold": market_threshold,
     }
     if entry.get("device_id"):
-        for field in ("device_id", "job_id", "game_state", "exo_version", "user_id", "last_rejoin_at"):
+        for field in ("device_id", "job_id", "game_state", "exo_version", "user_id", "last_rejoin_at", "server_share_url", "server_experience_url"):
             sig[field] = entry.get(field)
     return json.dumps(sig, sort_keys=True, separators=(",", ":"))
 
@@ -26286,6 +26326,8 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None, *
 
         entry = hatcher_entry(eff, report_state, report_state_err)
         if dashboard:
+            entry["server_share_url"] = _dashboard_share_url(prof)
+            entry["server_experience_url"] = _dashboard_experience_url(prof)
             entry["device_id"] = dashboard["device"]
             entry["report_interval"] = hcfg.get("force_update_every_seconds", 3600)
             uid = str(entry.get("user_id") or "")
@@ -26712,18 +26754,6 @@ def hatcher_profile_private_link(prof, hcfg=None, cfg=None, refresh_vip=False):
                             RED,
                         ))
                         return ""
-                    refreshed, refresh_err = refresh_private_server_join_code(
-                        cookie,
-                        server_id,
-                        friends_allowed=True,
-                    )
-                    if refreshed:
-                        fresh = _merge_private_server_item(fresh, refreshed, prefer_extra=True)
-                    else:
-                        print(col(
-                            f"{short_pkg(package)} join-code refresh failed: {refresh_err}",
-                            YELLOW,
-                        ))
                     merged = _merge_private_server_item({
                         "id": server_id,
                         "link_code": str(prof.get("private_server_link_code") or ""),
@@ -38928,8 +38958,12 @@ def _normalize_private_server_item(item):
         "accessCode", "reservedServerAccessCode"
     ))
     browser_link = _first_value(item, (
-        "link", "shareLink", "privateServerLink", "privateServerShareLink"
+        "shareLink", "privateServerShareLink", "privateServerLink", "link"
     ))
+    if not link_code and browser_link:
+        match = re.search(r"[?&]privateServerLinkCode=([A-Za-z0-9_-]+)(?:&|$)", str(browser_link))
+        if match:
+            link_code = match[1]
     game = item.get("game") if isinstance(item.get("game"), dict) else {}
     universe = item.get("universe") if isinstance(item.get("universe"), dict) else {}
     root_place = game.get("rootPlace") if isinstance(game.get("rootPlace"), dict) else {}
@@ -39275,6 +39309,60 @@ def set_private_server_friends_allowed(cookie, server_id, enabled=True):
     return False, last_err, {}
 
 
+def _invite_found(item):
+    return bool(item and (item.get("link_code") or is_roblox_server_share_route(item.get("browser_link"))))
+
+
+def _setup_owned_invite(cookie, item, saved, uid, place, created=False):
+    """Only setup may generate an invite. Omitted metadata is not proof of absence."""
+    sid = str(item.get("id") or "")
+    owner = str(uid or "")
+    if not sid.isdecimal() or not owner.isdecimal() or not item.get("active", True):
+        return item, "Invite skipped: ownership unavailable"
+    def matches(record):
+        return (str(record.get("id") or sid) == sid
+                and str(record.get("owner_id") or owner) == owner
+                and str(record.get("root_place_id") or place) == str(place)
+                and record.get("active", True))
+    if not matches(item):
+        return item, "Invite skipped: server mismatch"
+    if _invite_found(item):
+        if (saved and str(saved.get("id")) == sid and matches(saved)
+                and item.get("link_code") and item["link_code"] == saved.get("link_code")):
+            item = _merge_private_server_item(item, saved)
+        return item, "Existing invite retained"
+    if saved and str(saved.get("id")) == sid and matches(saved) and _invite_found(saved):
+        return _merge_private_server_item(item, saved), "Saved invite retained"
+    fresh = fetch_private_server_metadata(cookie, sid)
+    if not fresh or not matches(fresh):
+        return item, "Invite unchanged: metadata unavailable or mismatched"
+    current = _merge_private_server_item(item, fresh, prefer_extra=True)
+    if _invite_found(current):
+        return current, "Existing invite retrieved"
+    if str(current.get("owner_id") or "") != owner:
+        return current, "Invite skipped: unconfirmed owner"
+    raw = fresh.get("raw") or {}
+    fields = ("privateServerLinkCode", "linkCode", "joinCode", "privateServerCode")
+    def empty(data):
+        return isinstance(data, dict) and any(k in data and data[k] in (None, "") for k in fields)
+    missing = empty(raw) or empty(raw.get("permissions"))
+    if not missing and not created:
+        permissions, err = fetch_private_server_permissions_raw(cookie, sid)
+        if err or not permissions:
+            return current, "Invite unchanged: permissions unavailable"
+        extra = _normalize_private_server_item(permissions)
+        if not matches(extra):
+            return current, "Invite unchanged: permissions mismatch"
+        if _invite_found(extra):
+            return _merge_private_server_item(current, extra), "Existing invite retrieved"
+        if not empty(permissions):
+            return current, "Invite unchanged: Roblox omitted invite status"
+    generated, err = refresh_private_server_join_code(cookie, sid)
+    if not _invite_found(generated) or not matches(generated):
+        return current, "Invite unavailable: Roblox did not confirm a new invite"
+    return _merge_private_server_item(current, generated), "Private invitation generated"
+
+
 def refresh_private_server_join_code(cookie, server_id, friends_allowed=True):
     """Ask Roblox for a fresh private-server link code for an owned server."""
     server_id = str(server_id or "").strip()
@@ -39306,7 +39394,7 @@ def refresh_private_server_join_code(cookie, server_id, friends_allowed=True):
     )
     if err:
         token2 = headers.get("x-csrf-token") or headers.get("X-CSRF-TOKEN")
-        if token2 and token2 != xsrf_token:
+        if str(err).startswith("HTTP 403") and token2 and token2 != xsrf_token:
             data, err, _ = _roblox_json_request(
                 url,
                 cookie=cookie,
@@ -39320,11 +39408,11 @@ def refresh_private_server_join_code(cookie, server_id, friends_allowed=True):
         return None, err
 
     item = _normalize_private_server_item(data if isinstance(data, dict) else {})
-    if item and (item.get("link_code") or item.get("access_code")):
+    if _invite_found(item):
         return item, ""
 
     refreshed = fetch_private_server_metadata(cookie, server_id)
-    if refreshed and (refreshed.get("link_code") or refreshed.get("access_code")):
+    if _invite_found(refreshed):
         return refreshed, ""
 
     return None, "Roblox did not return a refreshed join code"
@@ -40181,7 +40269,7 @@ def refresh_hatcher_private_route_for_combined_stuck(tab, cfg, rt_tab=None):
 
     server_id = str(prof.get("private_server_id") or "").strip()
     if not server_id:
-        return False, "", "saved private server has no server id; cannot rotate join code", False
+        return False, "", "saved private server has no server id; cannot check join code", False
 
     cache = load_cookie_cache()
     cookie, username, user_id, status, note = private_server_cookie_preflight(pkg, cfg, cache)
@@ -40218,12 +40306,6 @@ def refresh_hatcher_private_route_for_combined_stuck(tab, cfg, rt_tab=None):
             True,
         )
 
-    refreshed, refresh_err = refresh_private_server_join_code(
-        cookie, server_id, friends_allowed=True
-    )
-    if not refreshed:
-        return False, "", "join-code refresh failed: " + cut(refresh_err, 100), False
-
     merged = _merge_private_server_item({
         "id": server_id,
         "link_code": str(prof.get("private_server_link_code") or ""),
@@ -40232,7 +40314,6 @@ def refresh_hatcher_private_route_for_combined_stuck(tab, cfg, rt_tab=None):
         "name": str(prof.get("hatcher_name") or "NOMO Hatcher"),
         "active": True,
     }, fresh, prefer_extra=True)
-    merged = _merge_private_server_item(merged, refreshed, prefer_extra=True)
     route = build_private_server_link(expected_place, merged, cfg)
     if not route:
         return False, "", "Roblox refreshed metadata but returned no usable join code", False
@@ -40249,7 +40330,7 @@ def refresh_hatcher_private_route_for_combined_stuck(tab, cfg, rt_tab=None):
     save_hatcher_config(hcfg)
 
     # The queue keeps a tab snapshot, so update that exact object too. This makes
-    # the current generation use the freshly rotated route without waiting for a
+    # the current generation use the current route without waiting for a
     # reload, while the hatcher profile persistence covers later generations.
     tab["private_server_id"] = server_id
     tab["private_server_link_code"] = new_code
@@ -40686,18 +40767,6 @@ def auto_fetch_private_servers(
             continue
 
         usable = usable or existing
-        if usable.get("id"):
-            refreshed_item, refresh_err = refresh_private_server_join_code(
-                cookie,
-                usable.get("id", ""),
-                friends_allowed=True,
-            )
-            if refreshed_item:
-                usable = _merge_private_server_item(usable, refreshed_item, prefer_extra=True)
-                existing = usable
-                print(col("Fresh private join code saved for this account.", GREEN))
-            else:
-                print(col(f"Fresh join code refresh failed: {refresh_err}", YELLOW))
         actual_place_id = str(
             usable.get("root_place_id")
             or usable.get("place_id")
@@ -40732,6 +40801,8 @@ def auto_fetch_private_servers(
             ))
             results.append((pkg, f"WRONG PLACE {actual_place_id}"))
             continue
+        usable, invite_note = _setup_owned_invite(cookie, usable, saved_item, user_id, place_id, created)
+        print(col(invite_note, CYAN))
         owner_note = str(usable.get("owner_id") or "-")
         root_note = str(usable.get("root_place_id") or "-")
         code_note = "link" if usable.get("link_code") else ("access" if usable.get("access_code") else "no-code")
@@ -40747,8 +40818,11 @@ def auto_fetch_private_servers(
                 DIM,
             ))
         browser_link = str(usable.get("browser_link") or "").strip()
-        has_explicit_join_code = bool(usable.get("link_code") or usable.get("access_code"))
-        link = build_private_server_link(place_id, usable, cfg) if has_explicit_join_code else ""
+        # Retain the direct launch path when Roblox supplies a separate web invite.
+        route_item = dict(usable)
+        if route_item.get("access_code") and not existing.get("link_code"):
+            route_item["link_code"] = ""
+        link = build_private_server_link(place_id, route_item, cfg)
         if usable.get("link_code"):
             code_text = str(usable.get("link_code") or "")
             print(col(
@@ -40763,13 +40837,6 @@ def auto_fetch_private_servers(
                     f"Share link code: {share_code[:6]}...{share_code[-6:] if len(share_code) > 6 else share_code}",
                     DIM,
                 ))
-        if browser_link and not has_explicit_join_code:
-            print(col(
-                "Roblox returned only a browser share link, not an explicit private join code; "
-                "auto route will not use it.",
-                YELLOW,
-            ))
-
         # One-time permission sync can still run when Roblox lists an existing
         # server without returning its join code. Specific Market users are
         # additive only; existing members are never removed.
@@ -40807,10 +40874,11 @@ def auto_fetch_private_servers(
         profile["hatcher_name"] = username
         if link:
             profile["server_link"] = android_safe_roblox_link(link, cfg)
+            profile.pop("manual_server_link", None)
         profile["private_server_id"] = usable.get("id", "") or profile.get("private_server_id", "")
-        profile["private_server_link_code"] = usable.get("link_code", "") or profile.get("private_server_link_code", "")
+        profile["private_server_link_code"] = usable.get("link_code", "")
         profile["private_server_access_code"] = usable.get("access_code", "") or profile.get("private_server_access_code", "")
-        profile["private_server_browser_link"] = browser_link or profile.get("private_server_browser_link", "")
+        profile["private_server_browser_link"] = browser_link
         profile["private_server_owner_id"] = str(usable.get("owner_id") or user_id or "")
         profile["private_server_place_id"] = str(actual_place_id or place_id or profile.get("private_server_place_id") or "")
         profile["private_server_actual_place_id"] = str(actual_place_id or "")
