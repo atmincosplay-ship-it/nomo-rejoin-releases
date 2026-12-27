@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.213"
+__version__ = "V4.81.214"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -6342,7 +6342,9 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
         log_activity("PID-only stopped", pkg, YELLOW)
         return True, "stopped (exact PID; sibling PIDs+tasks verified)"
 
-    visible_peers = _visible_peer_tasks(pkg, cfg, sibling_before)
+    restore_rotation = rotation_stop is not None and "restore_peers" in rotation_stop
+    visible_peers = (rotation_stop["restore_peers"] if restore_rotation
+                     else _visible_peer_tasks(pkg, cfg, sibling_before))
     signalled = False
     try:
         for _ in range(max(1, int(tries or 1))):
@@ -6385,7 +6387,12 @@ def force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0, rt_tab=Non
     finally:
         if signalled and visible_peers:
             try:
-                _restore_lost_windows(pkg, cfg, visible_peers)
+                if restore_rotation:
+                    # Floating windows can disappear without a WindowManager flag change.
+                    time.sleep(1)
+                    _restore_rotation_peers(cfg, visible_peers)
+                else:
+                    _restore_lost_windows(pkg, cfg, visible_peers)
             except Exception as exc:
                 log_activity("Window restore unavailable: " + type(exc).__name__, pkg, YELLOW)
 
@@ -9165,11 +9172,28 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
             _rotation_check_peers(cfg, {pkg}, peers)
 
 
+def _restore_rotation_peers(cfg, peers):
+    for peer, identity in peers.items():
+        try:
+            if len(identity[1]) != 1:
+                result = "No unique task before shutdown. Skipped."
+            else:
+                result = _rotation_restore_window(cfg, peer, expected=identity)
+        except Exception as exc:
+            result = "Restore unavailable (" + type(exc).__name__ + ")"
+        print(f"Restore {peer} • {result}", flush=True)
+
+
 def _rotation_close(pkg, cfg, peers=None):
     """Keep the original PID set across both attempts for this package only."""
     rotation_stop = {}
     for attempt in range(2):
         peers = _rotation_check_peers(cfg, {pkg}, peers)
+        if "_rotation_selected" in cfg and cfg.get("minimized_window_detection_enabled", True):
+            rotation_stop["restore_peers"] = {
+                peer: pair for peer, pair in peers.items()
+                if pair[0] and peer not in cfg["_rotation_selected"] and _is_noka_clone_package(peer)
+            }
         ok, note = force_stop_package(pkg, cfg, rotation_stop=rotation_stop)
         _rotation_check_peers(cfg, {pkg}, peers)
         if not ok:
@@ -9291,7 +9315,7 @@ def garden_rotation_menu(cfg):
         return
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
-    cfg = dict(cfg, _rotation_peers=sorted(peers))
+    cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=[t["package"] for t in selected])
     mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | 0 back: ").strip().lower()
     if mode == "d":
         return _rotation_diagnostics(cfg, tabs)
@@ -9302,13 +9326,11 @@ def garden_rotation_menu(cfg):
     with (root / "rotation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if mode == "w":
-            if len(selected) != 1:
-                print("Select only the missing clone for window restore.")
-            else:
-                print(_rotation_restore_window(cfg, selected[0]["package"]))
+            for tab in selected:
+                print(_rotation_restore_window(cfg, tab["package"]))
             pause()
             return
-        print("Other clones may stay open. Rotation stops if their PIDs or tasks disappear.")
+        print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
         if mode == "t":
             _test_garden_rotation(cfg, selected)
         elif not mode:

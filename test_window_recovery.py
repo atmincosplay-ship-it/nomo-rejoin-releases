@@ -68,3 +68,21 @@ class WindowRecovery(unittest.TestCase):
             self.assertIn("New PID", note)
             signal.assert_called_once_with(target, [11], "TERM", {})
             restore.assert_called_once_with(target, {}, before)
+
+    def test_rotation_refocuses_both_on_replacement_without_visibility_flags(self):
+        target = "free.nokaC"
+        peers = {"free.nokaA": ({"11"}, {"316"}), "free.nokaB": ({"12"}, {"330"}),
+                 "free.nokaD": ({"14"}, {"331"}), "free.nokaE": (set(), set())}
+        cfg = {"_rotation_selected": [target, "free.nokaD"]}
+        with patch.object(app, "_rotation_check_peers", return_value=peers), patch.object(
+                app, "_configured_clone_packages", return_value=[]), patch.object(
+                app, "_window_dump", return_value=""), patch.object(app, "log_activity"), patch.object(
+                app.time, "sleep"), patch.object(app, "package_pids_checked", side_effect=[
+                    (True, [4570], ""), (True, [4570], ""), (True, [6140], "")]), patch.object(
+                app, "_kill_exact_package_pids") as signal, patch.object(
+                app, "_rotation_restore_window", side_effect=[ValueError(), "focused"]) as restore:
+            with self.assertRaisesRegex(ValueError, "New PID"):
+                app._rotation_close(target, cfg)
+            signal.assert_called_once_with(target, [4570], "TERM", cfg)
+            self.assertEqual([c.args[1] for c in restore.call_args_list], ["free.nokaA", "free.nokaB"])
+            self.assertEqual(restore.call_args.kwargs["expected"], peers["free.nokaB"])
