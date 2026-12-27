@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.191"
+__version__ = "V4.81.192"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -28379,17 +28379,25 @@ def _manual_join(cfg, row):
                          (str(place) == "126884695634066" and (code or access))):
         print("No valid garden invite.")
         return
-    tabs = [t for t in cfg.get("tabs", []) if t.get("enabled", True) and t.get("package")]
-    if not tabs:
-        print("No enabled Market packages.")
+    if active_rejoin_mode(dict(cfg)) != "market":
+        print("Open Manual restock on the Market device in Market mode. Join only launches local Roblox packages.")
         return
-    for i, tab in enumerate(tabs, 1):
-        print(i, tab["package"], tab.get("user_name", ""))
-    choice = _int_cfg(input("Market package number (0 cancels): "), 0)
+    target = str(row.get("username") or row.get("name") or "").strip()
+    tabs = [t for t in cfg.get("tabs", []) if t.get("enabled", True) and t.get("package")
+            and (not target or str(t.get("user_name") or "").strip().casefold() != target.casefold())]
+    if not tabs:
+        print("No eligible local packages. Check enabled accounts on the Market device.")
+        return
+    print("Market accounts on THIS device →", target or "selected Hatcher")
+    draw_table(["No", "Market username", "Local package"],
+               [[(i, CYAN), (tab.get("user_name") or "Unknown", WHITE), (tab["package"], GREEN)]
+                for i, tab in enumerate(tabs, 1)], [3, 20, 28], cfg)
+    choice = _int_cfg(input("Package to close and reopen (0 cancels): "), 0)
     if 1 <= choice <= len(tabs):
+        print(f"Closing {tabs[choice-1]['package']} before joining {target}...")
         ok, note = open_roblox(tabs[choice-1]["package"], route, cfg,
-                               soft=True, require_stop=False, reason="manual restock")
-        print("Join requested" if ok else f"Launch failed {note}")
+                               soft=False, require_stop=True, reason="manual restock")
+        print(f"Join requested: {tabs[choice-1]['package']} → {target}" if ok else f"Launch failed {note}")
 
 
 def manual_restock_menu(cfg):
@@ -28415,15 +28423,16 @@ def manual_restock_menu(cfg):
             rows = [entry for entry in reports
                     if _int_cfg(entry[2].get("updated_at"), 0) >= cutoff
                     and str(entry[2].get("status")).strip().lower() != "stale"]
-            print("Manual restock | Recent reports")
+            print("Manual restock | Cloud Hatchers | Join runs on this device")
             if rows:
-                print("No  Hatcher  Divine  Eggs  Status  Age")
+                cells = []
+                for i, (total, name, row) in enumerate(rows, 1):
+                    age = format_age(max(0, now() - _int_cfg(row.get("updated_at"), 0)))
+                    cells.append([(i, CYAN), (name, WHITE), (total if total >= 0 else "-", GREEN, True),
+                                  (row.get("egg_total", "-"), WHITE, True), (row.get("status", "-"), CYAN), (age, DIM)])
+                draw_table(["No", "Hatcher", "Divine", "Eggs", "Status", "Age"], cells, [3, 20, 6, 5, 10, 5], cfg)
             else:
                 print("No recent Hatcher reports. Press R to refresh.")
-            for i, (total, name, row) in enumerate(rows, 1):
-                stamp = _int_cfg(row.get("updated_at"), 0)
-                age = format_age(max(0, now() - stamp))
-                print(i, name, total if total >= 0 else "-", row.get("egg_total", "-"), row.get("status", "-"), age)
             choice = input("Hatcher number, R refresh, 0 back: ").strip().lower()
             if choice == "0":
                 return

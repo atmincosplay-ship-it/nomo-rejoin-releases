@@ -1,3 +1,4 @@
+import re
 import io
 import unittest
 from unittest.mock import patch
@@ -16,7 +17,7 @@ class ManualRestock(unittest.TestCase):
                 patch("builtins.input", side_effect=answers), patch("sys.stdout", new_callable=io.StringIO) as out:
             app.manual_restock_menu({})
             fetch.assert_called_once()
-            return out.getvalue()
+            return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()).replace("│", " ").split())
 
     def test_detail_opt_in(self):
         summary = self.menu(["1","0","0"])
@@ -35,7 +36,8 @@ class ManualRestock(unittest.TestCase):
             app._manual_join({"tabs":[{"package":"A"},{"package":"B"}]},self.row)
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0], "B")
-            self.assertTrue(launch.call_args.kwargs["soft"])
+            self.assertFalse(launch.call_args.kwargs["soft"])
+            self.assertTrue(launch.call_args.kwargs["require_stop"])
 
     def test_species_change(self):
         other = dict(self.row, divine_counts={"Spinosaurus": 2})
@@ -65,10 +67,35 @@ class ManualRestock(unittest.TestCase):
                 patch("sys.stdout", new_callable=io.StringIO) as out, patch.object(app, "_manual_join") as join:
             app.manual_restock_menu({})
             self.assertNotIn("Gone", out.getvalue())
-            self.assertIn("1 spirithatch", out.getvalue())
+            self.assertIn("spirithatch", out.getvalue())
+            self.assertIn("┌", out.getvalue())
             join.assert_called_once_with({}, reports["current"])
 
     def test_market_config_dispatch(self):
         with patch.object(app, "manual_restock_menu") as menu, patch.object(app, "save_config"), patch.object(app, "load_config", return_value={}), patch.object(app, "clear"), patch.object(app, "drain_stdin"), patch.object(app, "reset_terminal"), patch("builtins.input", side_effect=["5","5","0","0"]), patch("sys.stdout", new_callable=io.StringIO):
             app.mode_menu({})
             menu.assert_called_once()
+
+    def test_local_market_only(self):
+        cfg = {"active_rejoin_mode": "hatcher", "tabs": [{"package":"A", "user_name":"TEST"},
+                                                       {"package":"B", "user_name":"Seller"}]}
+        with patch.object(app, "open_roblox", return_value=(True, "")) as launch, patch("builtins.input", return_value="1") as pick, patch("sys.stdout", new_callable=io.StringIO) as out:
+            app._manual_join(cfg, self.row)
+            pick.assert_not_called()
+            launch.assert_not_called()
+            cfg["active_rejoin_mode"] = "market"
+            app._manual_join(cfg, self.row)
+            self.assertIn("Local package", out.getvalue())
+            self.assertIn("Seller", out.getvalue())
+            self.assertEqual(launch.call_args.args[0], "B")
+
+    def test_failed_stop_aborts_manual_join(self):
+        cfg = {"tabs": [{"package": "A"}, {"package": "B"}]}
+        with patch.object(app, "force_stop_package", return_value=(False, "still running")) as stop, \
+                patch.object(app, "log_activity"), patch("builtins.input", return_value="2"), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            app._manual_join(cfg, self.row)
+            stop.assert_called_once()
+            self.assertEqual(stop.call_args.args[0], "B")
+            self.assertIn("stop failed", out.getvalue())
+            self.assertNotIn("Join requested", out.getvalue())
