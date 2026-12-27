@@ -1,0 +1,33 @@
+import unittest
+from pathlib import Path
+import nomo_rejoin_dev as app
+
+
+class CoinTracker(unittest.TestCase):
+    def test_progress(self):
+        done = {}
+        state = dict(username="Noka", user_id="123", age=3, ts=1)
+        def row(value):
+            return app.garden_coin_row({}, dict(state, garden_coins=value), done)[1:4]
+        for invalid in (None, False, -1, 1.2):
+            self.assertEqual(row(invalid), ("-", "-", "No data"))
+        self.assertEqual(row(0), (0, 400, "Recent"))
+        self.assertEqual(row(390), (390, 10, "Recent"))
+        self.assertEqual(row(400), (400, 0, "Done"))
+        self.assertEqual(row(20), (20, 0, "Done"))
+        state.update(user_id="124", age=300)
+        self.assertEqual(row(10), (10, 390, "Last seen"))
+        state.update(garden_coins=500)
+        self.assertEqual(app.garden_coin_row({"user_name":"Another"}, state, done)[3], "Mismatch")
+        self.assertNotIn("124", done)
+
+    def test_embedded_counter(self):
+        self.assertIn(Path("nomo_pet_counter.lua").read_text().rstrip(), Path(app.__file__).read_text())
+
+    def test_lifetime_vs_balance(self):
+        for n in (None, -1, False, 2.5):
+            self.assertEqual(app.ascension_progress({"total_rebirths": n}), ("-", "-", "-"))
+        self.assertEqual(app.ascension_progress({"total_rebirths": 0}), (0, 0, "1T"))
+        state = dict(total_rebirths=40, garden_coins=200, username="A", user_id="1", age=5)
+        self.assertEqual(app.ascension_progress(state), (40, 400, "41T"))
+        self.assertEqual(app.garden_coin_row({}, state, {})[1:4], (200, 200, "Recent"))

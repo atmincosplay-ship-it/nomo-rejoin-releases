@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.14 SESSION
+--       v3.16 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.14-session"
+Config.Version = "v3.16-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -901,6 +901,40 @@ local function countPetsAndEggsFromTools(eggs)
     return countTable(petsSeen)
 end
 
+local function ascensionCount(data)
+    local r = type(data) == "table" and data.RebirthData
+    if type(r) ~= "table" then return nil end
+    local n = tonumber(r.TotalRebirths)
+    if n and n >= 0 and n < math.huge and n % 1 == 0 then return n end
+    return nil
+end
+
+local function gardenBalance(data)
+    if type(data) ~= "table" then return end
+    local function amount(v)
+        if type(v) == "table" then
+            v = v.Balance or v.Amount or v.Value or v.Count
+        end
+        local n = tonumber(v)
+        if n and n >= 0 and n < math.huge and n % 1 == 0 then return n end
+    end
+    for _, field in ipairs({"Root", "GardenCoinData", "RebirthData", "AscensionData",
+        "CurrencyData", "Currencies", "EventCurrencies", "SpecialCurrency", "Wallet"}) do
+        local group = field == "Root" and data or data[field]
+        if type(group) == "table" then
+            for _, key in ipairs({"GardenCoins", "GardenCoin", "Garden Coins", "Garden Coin",
+                "AscensionCoins", "AscensionCoin", "Ascension Coins"}) do
+                local n = amount(group[key])
+                if n then return n, field .. "." .. key end
+            end
+        end
+        if field == "GardenCoinData" then
+            local n = amount(group)
+            if n then return n, field end
+        end
+    end
+end
+
 local function countPetsAndEggs()
     discoverEggCatalog(false)
 
@@ -927,7 +961,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), gardenBalance(data)
 end
 
 --========================================================--
@@ -1205,7 +1239,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details = pcall(function()
+    local okCount, a, b, c, details, ascensions, coins, coinSource = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -1273,6 +1307,9 @@ local function buildState()
 
         pet_count = petCount,
         divine_counts = details,
+        garden_coins = coins,
+        garden_coin_source = coinSource,
+        total_rebirths = ascensions,
         divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,

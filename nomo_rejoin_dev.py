@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.194"
+__version__ = "V4.81.196"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8620,6 +8620,9 @@ def read_state(tab):
             "pet_count": pet_count,
             "divine_known": data.get("divine_known") is True,
             "divine_counts": data.get("divine_counts"),
+            "garden_coins": data.get("garden_coins"),
+            "garden_coin_source": data.get("garden_coin_source"),
+            "total_rebirths": data.get("total_rebirths"),
             "age": age,
             "ts": state_ts,
             "write_seq": int(data.get("write_seq", 0) or 0),
@@ -8868,6 +8871,7 @@ MAIN_MENU_ITEMS = [
     ("20", "Executor paths"),
     ("21", "Doctor"),
     ("22", "Cloud only - EXO + Market uploads (no rejoin)"),
+    ("23", "Garden Coin tracker (400 target)"),
     ("0",  "Exit"),
 ]
 
@@ -8878,6 +8882,65 @@ MARKET_MENU_ITEMS = [
     ("11", "Market-only config"),
     ("0",  "Back"),
 ]
+
+
+def garden_coin_row(tab, state, completed):
+    state = state or {}
+    name = str(tab.get("user_name") or tab.get("username") or "").strip()
+    actual = str(state.get("username") or "").strip()
+    if name and actual and name.casefold() != actual.casefold():
+        return name, "-", "-", "Mismatch", "-", "-"
+    name = actual or name or tab.get("package", "?")
+    coins = state.get("garden_coins")
+    if type(coins) is not int or coins < 0:
+        return name, "-", "-", "No data", "-", "-"
+    age = state.get("age", 999999)
+    uid = str(state.get("user_id") or "")
+    if coins >= 400 and uid.isdecimal() and int(uid) > 0 and actual:
+        completed[uid] = True
+    done = coins >= 400 or completed.get(uid) is True
+    status = "Done" if done else ("Recent" if 0 <= age <= 60 else "Last seen")
+    return (name, coins, 0 if done else 400 - coins, status,
+            format_age(age) if 0 <= age and state.get("ts") else "-",
+            state.get("garden_coin_source") or "-")
+
+
+def ascension_progress(state):
+    count = (state or {}).get("total_rebirths")
+    if type(count) is not int or count < 0:
+        return "-", "-", "-"
+    return count, count * 10, f"{count + 1}T"
+
+
+def garden_coin_tracker(cfg):
+    path = Path.home() / ".nomo" / "garden-400.json"
+    completed = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(completed, dict):
+        raise ValueError("Invalid Garden Coin completion history")
+    tabs = autoexec_tabs(cfg)
+    while True:
+        clear()
+        print("Garden Coins | Pet 200 + Egg 200 | Last counter readings")
+        before = completed.copy()
+        rows = []
+        progress = []
+        for tab in tabs:
+            state, error = read_state(tab)
+            name, balance, left, status, age, source = garden_coin_row(tab, state, completed)
+            count, earned, cost = ascension_progress(None if status == "Mismatch" else state)
+            progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True), (cost, WHITE, True)])
+            rows.append([(name, WHITE), (balance, CYAN, True), (left, WHITE, True),
+                         (status, GREEN if status == "Done" else WHITE), (age, DIM)])
+            if error or source != "-":
+                print(f"{name} • {error or source}")
+        if before != completed:
+            _protected_json_atomic_write(path, completed)
+        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
+        draw_table(["Account", "Ascends", "Earned", "Est. next"], progress, [20, 7, 8, 10], cfg)
+        print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
+        print("Done = observed 400 balance. Use counter v3.16 for ascension data.")
+        if input("R refresh | Enter back: ").strip().lower() != "r":
+            return
 
 
 def main_menu(cfg):
@@ -34146,7 +34209,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.14 SESSION
+--       v3.16 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -34223,7 +34286,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.14-session"
+Config.Version = "v3.16-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -35047,6 +35110,40 @@ local function countPetsAndEggsFromTools(eggs)
     return countTable(petsSeen)
 end
 
+local function ascensionCount(data)
+    local r = type(data) == "table" and data.RebirthData
+    if type(r) ~= "table" then return nil end
+    local n = tonumber(r.TotalRebirths)
+    if n and n >= 0 and n < math.huge and n % 1 == 0 then return n end
+    return nil
+end
+
+local function gardenBalance(data)
+    if type(data) ~= "table" then return end
+    local function amount(v)
+        if type(v) == "table" then
+            v = v.Balance or v.Amount or v.Value or v.Count
+        end
+        local n = tonumber(v)
+        if n and n >= 0 and n < math.huge and n % 1 == 0 then return n end
+    end
+    for _, field in ipairs({"Root", "GardenCoinData", "RebirthData", "AscensionData",
+        "CurrencyData", "Currencies", "EventCurrencies", "SpecialCurrency", "Wallet"}) do
+        local group = field == "Root" and data or data[field]
+        if type(group) == "table" then
+            for _, key in ipairs({"GardenCoins", "GardenCoin", "Garden Coins", "Garden Coin",
+                "AscensionCoins", "AscensionCoin", "Ascension Coins"}) do
+                local n = amount(group[key])
+                if n then return n, field .. "." .. key end
+            end
+        end
+        if field == "GardenCoinData" then
+            local n = amount(group)
+            if n then return n, field end
+        end
+    end
+end
+
 local function countPetsAndEggs()
     discoverEggCatalog(false)
 
@@ -35073,7 +35170,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), gardenBalance(data)
 end
 
 --========================================================--
@@ -35351,7 +35448,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details = pcall(function()
+    local okCount, a, b, c, details, ascensions, coins, coinSource = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -35419,6 +35516,9 @@ local function buildState()
 
         pet_count = petCount,
         divine_counts = details,
+        garden_coins = coins,
+        garden_coin_source = coinSource,
+        total_rebirths = ascensions,
         divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,
@@ -37834,7 +37934,7 @@ def pet_counter_autoexec_source():
 
     return f'''-- NOMO Pet Counter updater/loader
 -- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.14
+-- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.16
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -52534,6 +52634,14 @@ def main():
         if choice is None:
             print(col("Invalid option. Use one of the numbers shown in the menu.", RED))
             time.sleep(1)
+            continue
+
+        if choice == "23":
+            try:
+                garden_coin_tracker(cfg)
+            except (OSError, ValueError) as exc:
+                print(exc)
+                pause()
             continue
 
         if choice == "22":
