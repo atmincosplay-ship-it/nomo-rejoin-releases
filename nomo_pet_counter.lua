@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.13 SESSION
+--       v3.14 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.13-session"
+Config.Version = "v3.14-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -726,6 +726,20 @@ local function firstTable(...)
     return nil
 end
 
+-- Match the Hatcher gift allow-list. Never send the template or pet identifiers.
+local nextListRead, cachedList = 0, nil
+local function divineList()
+    if os.clock() >= nextListRead then
+        nextListRead = os.clock() + 300
+        local ok, list = pcall(function()
+            local path = "exotichub99/" .. tostring(LocalPlayer.UserId) .. "file1.json"
+            return HttpService:JSONDecode(readfile(path)).giftpets.allow_pet_list
+        end)
+        cachedList = ok and type(list) == "table" and list or nil
+    end
+    return cachedList
+end
+
 local function countPetsFromData(data)
     local petInv = data and data.PetsData and data.PetsData.PetInventory
     local petData = petInv and firstTable(petInv.Data, petInv.PetData, petInv.Inventory)
@@ -733,13 +747,23 @@ local function countPetsFromData(data)
         return nil
     end
 
+    local allowed = divineList()
+    local details = allowed and {} or nil
     local count = 0
     for _, entry in pairs(petData) do
         if entry ~= nil and entry ~= false then
             count += 1
+            if details then
+                local name = type(entry) == "table" and (entry.PetType or entry.PetName or entry.Species)
+                if type(name) ~= "string" or name == "" then
+                    details = nil
+                elseif allowed[name] == true then
+                    details[name] = (details[name] or 0) + 1
+                end
+            end
         end
     end
-    return count
+    return count, details
 end
 
 local function cleanInventoryEggName(value)
@@ -888,7 +912,7 @@ local function countPetsAndEggs()
     end
 
     local data = getLiveData()
-    local petCount = countPetsFromData(data)
+    local petCount, details = countPetsFromData(data)
     local dataEggsOk = countEggsFromData(data, eggs)
 
     if petCount == nil or not dataEggsOk then
@@ -903,7 +927,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs
+    return tonumber(petCount) or 0, eggTotal, eggs, details
 end
 
 --========================================================--
@@ -1181,7 +1205,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c = pcall(function()
+    local okCount, a, b, c, details = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -1248,6 +1272,8 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        divine_counts = details,
+        divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,
         egg_catalog = sortedEggCatalog(),

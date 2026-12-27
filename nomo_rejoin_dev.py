@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.188"
+__version__ = "V4.81.190"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3415,6 +3415,8 @@ DEFAULT_CONFIG = {
     "rejoin_if_crash": True,
     "ignore_alive_stale_state": True,
 
+    "market_bag_slots": 60,
+    "market_bag_overrides": {},
     "restock_below": 50,
     "ready_market_at": 200,
     "idle_no_gain_seconds": 300,
@@ -8616,6 +8618,8 @@ def read_state(tab):
             "user_id": data.get("user_id"),
             "username": data.get("username", tab.get("user_name", "")),
             "pet_count": pet_count,
+            "divine_known": data.get("divine_known") is True,
+            "divine_counts": data.get("divine_counts"),
             "age": age,
             "ts": state_ts,
             "write_seq": int(data.get("write_seq", 0) or 0),
@@ -8870,6 +8874,7 @@ MAIN_MENU_ITEMS = [
 MARKET_MENU_ITEMS = [
     ("1",  "Enable MARKET mode"),
     ("2",  "Package manager (shared)"),
+    ("3",  "Manual restock"),
     ("11", "Market-only config"),
     ("0",  "Back"),
 ]
@@ -8922,21 +8927,38 @@ def format_uptime(seconds):
     return f"{m}m{s:02d}s"
 
 
-def pet_color(pets, cfg):
+def market_bag_rules(cfg, pkg=""):
+    # The counter reports occupancy only. Keep user thresholds as upper limits.
+    overrides = cfg.get("market_bag_overrides") or {}
+    slots = max(6, _int_cfg(overrides.get(pkg, cfg.get("market_bag_slots")), 60))
+    ready = max(1, min(slots - 5, _int_cfg(cfg.get("ready_market_at"), 200)))
+    bag_limit = max(1, (slots - 10) // 5)
+    low = max(0, min(ready - 1, bag_limit, _int_cfg(cfg.get("restock_below"), 50)))
+    idle = min(ready, max(low, min(bag_limit, _int_cfg(cfg.get("idle_min_pet_to_market"), 50))))
+    return low, ready, idle
+
+
+def market_rule_label(cfg):
+    low, ready, idle = market_bag_rules(cfg)
+    return f"Default <{low} restock | >={ready} market | idle min {idle} | {len(cfg.get('market_bag_overrides') or {})} bag overrides"
+
+
+def pet_color(pets, cfg, pkg=""):
     if pets == "-" or pets is None:
         return DIM
     try:
         p = int(pets)
     except Exception:
         return DIM
-    if p < int(cfg["restock_below"]):
+    low, ready, _ = market_bag_rules(cfg, pkg)
+    if p < low:
         return RED
-    if p >= int(cfg["ready_market_at"]):
+    if p >= ready:
         return GREEN
     return YELLOW
 
 
-def market_pet_route_decision(pets, target, cfg, rt_tab):
+def market_pet_route_decision(pets, target, cfg, rt_tab, pkg=""):
     """Shared Market restock/return decision.
 
     This intentionally does not decide stale-state recovery; it only covers the
@@ -8947,9 +8969,7 @@ def market_pet_route_decision(pets, target, cfg, rt_tab):
     except Exception:
         pets = 0
     target = str(target or "")
-    restock_below = _int_cfg(cfg.get("restock_below", 50), 50)
-    ready_market_at = _int_cfg(cfg.get("ready_market_at", 200), 200)
-    idle_min = _int_cfg(cfg.get("idle_min_pet_to_market", 1), 1)
+    restock_below, ready_market_at, idle_min = market_bag_rules(cfg, pkg)
     idle_seconds = _int_cfg(cfg.get("idle_no_gain_seconds", 300), 300)
     idle_no_gain = now() - _int_cfg((rt_tab or {}).get("last_gain_ts", now()), now())
 
@@ -9131,7 +9151,7 @@ def status_screen(rows, cfg, session_start, loops):
             (str(i), CYAN),
             (r["user"], WHITE),
             (short_pkg(r["pkg"]), WHITE),
-            (r["pets"], pet_color(r["pets"], cfg), True),
+            (r["pets"], pet_color(r["pets"], cfg, r["pkg"]), True),
             (str(r.get("eggs", "-")), WHITE, True),
             (st, st_code),
             (format_age(r.get("age")), DIM),
@@ -9150,8 +9170,7 @@ def status_screen(rows, cfg, session_start, loops):
     render_activity_log(cfg, lines=int(cfg.get("activity_log_lines", 6) or 6))
 
     print("")
-    print(col(f"  <{cfg['restock_below']} restock", RED)
-          + col(f"   >={cfg['ready_market_at']} market", GREEN)
+    print(col(market_rule_label(cfg), CYAN)
           + col(f"   refresh {cfg['check_interval']}s", DIM))
     print(col("  Type Q + ENTER to stop / return to menu", DIM))
 
@@ -11148,6 +11167,35 @@ def edit_config_group(cfg, title, items):
         save_config(cfg)
 
 
+def edit_market_bags(cfg):
+    overrides = cfg.setdefault("market_bag_overrides", {}).copy()
+    cfg["market_bag_overrides"] = overrides
+    packages = list(dict.fromkeys(t["package"] for t in cfg.get("tabs", []) if t.get("package")))
+    while True:
+        print("Pet bag slots by package. Five slots reserved. Routing settings are upper limits.")
+        print("D. Default", cfg.get("market_bag_slots", 60))
+        for i, pkg in enumerate(packages, 1):
+            low, ready, idle = market_bag_rules(cfg, pkg)
+            print(f"{i}. {pkg}  {overrides.get(pkg, 'default')} slots | restock <{low}, return >= {ready}, idle min {idle}")
+        choice = input("Number, D or 0 to go back: ").strip().lower()
+        if choice == "0":
+            save_config(cfg)
+            return
+        index = _int_cfg(choice, 0)
+        if choice != "d" and not 1 <= index <= len(packages):
+            continue
+        slots = _int_cfg(input("Bag size (0 clears package override): ").strip(), -1)
+        if slots == 0 and choice != "d":
+            overrides.pop(packages[index - 1], None)
+        elif slots >= 60:
+            if choice == "d":
+                cfg["market_bag_slots"] = slots
+            else:
+                overrides[packages[index - 1]] = slots
+        else:
+            print("Enter at least 60 slots.")
+
+
 def market_only_settings(cfg):
     groups = {
         "1": (
@@ -11179,6 +11227,9 @@ def market_only_settings(cfg):
         print("1. Pet routing / restock")
         print("2. Restock source picker")
         print("3. Booster pool / manual safe join")
+        print("4. Pet bag slots (default and per package)")
+        print("5. Manual restock (choose Hatcher / join)")
+        print(market_rule_label(cfg))
         print("0. Save/back")
         print(col("Tip: on true/false settings, choose it and press ENTER to toggle.", DIM))
 
@@ -11189,6 +11240,14 @@ def market_only_settings(cfg):
             save_config(cfg)
             set_color_enabled(cfg)
             return
+
+        if ch == "5":
+            manual_restock_menu(cfg)
+            continue
+
+        if ch == "4":
+            edit_market_bags(cfg)
+            continue
 
         if ch == "3":
             market_booster_pool_menu(cfg)
@@ -23191,7 +23250,7 @@ def _nomo_start_market_rejoin_original(cfg):
                         rt_tab["last_gain_ts"] = now()
                     rt_tab["last_pet_count"] = pets
 
-                    route_decision = market_pet_route_decision(pets, target, cfg, rt_tab)
+                    route_decision = market_pet_route_decision(pets, target, cfg, rt_tab, pkg)
                     route_action = route_decision["action"]
                     if route_action == "restock":
                         added, _ = core.queue_route_retry(
@@ -25995,6 +26054,9 @@ def hatcher_entry(hcfg, state, err):
         entry["egg_total"] = 0
         entry["eggs"] = {}
 
+    details = _divine_counts(state or {})
+    entry["divine_known"] = details is not None
+    entry["divine_counts"] = details or {}
     return entry
 
 
@@ -26019,6 +26081,7 @@ def hatcher_signature(hcfg, entry):
         "market_pet_bucket": "usable" if pets >= market_threshold else "low",
         "market_pet_threshold": market_threshold,
     }
+    sig["divine_counts"] = _divine_counts(entry)
     if entry.get("device_id"):
         for field in ("device_id", "job_id", "game_state", "exo_version", "user_id", "last_rejoin_at", "server_share_url", "server_experience_url"):
             sig[field] = entry.get(field)
@@ -26342,7 +26405,7 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None, *
             if (entry.get("status") == "online" and label not in ("Linked", "Reported")
                     or label == "Home" and entry.get("status") == "no_state"):
                 entry.update(status="check", selectable=False, job_id="", pet_count=0,
-                             egg_total=0, eggs={}, state_ts=0)
+                             egg_total=0, eggs={}, state_ts=0, divine_known=False, divine_counts={})
         status = str(entry.get("status", "")).lower()
 
         # During an event transition, publish one unavailable status and then
@@ -28295,6 +28358,107 @@ def hatching_mode_menu(main_cfg):
         elif choice == "0":
             return
 
+def _divine_counts(record):
+    counts = record.get("divine_counts")
+    if record.get("divine_known") is not True:
+        return None
+    if counts == []:  # Roblox JSON encodes an empty table as an array.
+        return {}
+    if not isinstance(counts, dict) or any(
+        not isinstance(k, str) or not k.isprintable() or not k.strip()
+        or type(v) is not int or v <= 0 for k, v in counts.items()
+    ):
+        return None
+    return counts
+
+
+def _manual_join(cfg, row):
+    link = str(row.get("server_link") or row.get("server_share_url") or "")
+    route, place, code, access = normalized_private_route_link(link, default_place_id="126884695634066")
+    if not route or not (is_roblox_server_share_route(link) or
+                         (str(place) == "126884695634066" and (code or access))):
+        print("No valid garden invite.")
+        return
+    tabs = [t for t in cfg.get("tabs", []) if t.get("enabled", True) and t.get("package")]
+    if not tabs:
+        print("No enabled Market packages.")
+        return
+    for i, tab in enumerate(tabs, 1):
+        print(i, tab["package"], tab.get("user_name", ""))
+    choice = _int_cfg(input("Market package number (0 cancels): "), 0)
+    if 1 <= choice <= len(tabs):
+        ok, note = open_roblox(tabs[choice-1]["package"], route, cfg,
+                               soft=True, require_stop=False, reason="manual restock")
+        print("Join requested" if ok else f"Launch failed {note}")
+
+
+def manual_restock_menu(cfg):
+    while True:
+        data, err = backend_read_hatchers(cfg)
+        if err:
+            print("Refresh failed", err)
+            pause()
+            return
+        rows = []
+        for key, row in ((data or {}).get("hatchers") or {}).items():
+            if not isinstance(row, dict) or not row.get("enabled", True) or row.get("status") == "disabled":
+                continue
+            if str(row.get("role") or row.get("mode") or "hatcher").lower() != "hatcher":
+                continue
+            counts = _divine_counts(row)
+            total = sum(counts.values()) if counts is not None else -1
+            rows.append((total, row.get("username") or row.get("name") or key, row))
+        rows.sort(key=lambda item: -item[0])
+        while True:
+            print("Manual restock | Last report | No automatic routing")
+            print("No  Hatcher  Divine  Eggs  Status  Age")
+            for i, (total, name, row) in enumerate(rows, 1):
+                stamp = _int_cfg(row.get("updated_at"), 0)
+                age = format_age(max(0, now()-stamp)) if stamp else "-"
+                stale_after = max(60, _int_cfg(cfg.get("jsonbin_stale_seconds"), 7200) or 7200)
+                status = row.get("status", "-") if stamp else "unknown"
+                if stamp and now() - stamp > stale_after:
+                    status = "stale"
+                print(i, name, total if total >= 0 else "-", row.get("egg_total", "-"), status, age)
+            choice = input("Hatcher number, R refresh, 0 back: ").strip().lower()
+            if choice == "0":
+                return
+            if choice == "r":
+                break
+            index = _int_cfg(choice, 0)
+            if not 1 <= index <= len(rows):
+                continue
+            total, name, row = rows[index-1]
+            while True:
+                print(name, "| 1 Join | 2 Copy invite | 3 Refresh | 4 Pet detail | 0 Back")
+                action = input("Choose: ").strip()
+                if action in ("0", "3"):
+                    break
+                if action == "4":
+                    counts = _divine_counts(row)
+                    if counts is None:
+                        print("Pet details unavailable. Check the Hatcher counter and EXO gift list.")
+                    elif not counts:
+                        print("No Divine pets reported.")
+                    else:
+                        for pet, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])):
+                            print(f"  {pet} x{count}")
+                elif action == "1":
+                    _manual_join(cfg, row)
+                elif action == "2":
+                    link = row.get("server_share_url") or row.get("server_experience_url") or row.get("server_link")
+                    if not link:
+                        print("No invite available.")
+                        continue
+                    try:
+                        subprocess.run(["termux-clipboard-set"], input=link, text=True, check=True, timeout=4)
+                        print("Invite copied.")
+                    except (OSError, subprocess.SubprocessError):
+                        print("Clipboard unavailable. Copy manually", link)
+            if action == "3":
+                break
+
+
 def market_mode_menu(cfg):
     while True:
         clear()
@@ -28338,6 +28502,8 @@ def market_mode_menu(cfg):
         elif choice == "2":
             select_package_menu(cfg)
             cfg = load_config()
+        elif choice == "3":
+            manual_restock_menu(cfg)
         elif choice == "11":
             market_only_settings(cfg)
             cfg = load_config()
@@ -33306,7 +33472,7 @@ def explain_market_route_for_tab(tab, cfg, rt):
         action = "recover"
         reason = f"state old {format_age(age)} > {format_age(stale_after)}"
     else:
-        route_decision = market_pet_route_decision(pets, target, cfg, rt_tab)
+        route_decision = market_pet_route_decision(pets, target, cfg, rt_tab, pkg)
         action = route_decision["action"]
         reason = route_decision["display_reason"]
 
@@ -33357,7 +33523,7 @@ def route_explain_menu(cfg, pause_at_end=True):
             (cut(info.get("user"), 12), CYAN),
             (short_pkg(info.get("pkg")), WHITE),
             (cut(info.get("target"), 8), WHITE),
-            (str(info.get("pets")), pet_color(info.get("pets"), cfg), True),
+            (str(info.get("pets")), pet_color(info.get("pets"), cfg, info.get("pkg")), True),
             (format_age(info.get("age")), DIM),
             (action, action_color),
             (cut(info.get("reason"), 28), WHITE),
@@ -33372,8 +33538,7 @@ def route_explain_menu(cfg, pause_at_end=True):
     print("")
     idle_seconds = _int_cfg(cfg.get("idle_no_gain_seconds", 300), 300)
     print(col(
-        f"Rules: <{cfg.get('restock_below', 50)} restock | "
-        f">={cfg.get('ready_market_at', 200)} market | "
+        f"{market_rule_label(cfg)} | "
         f"restock idle {format_age(idle_seconds)} returns market | old state recovers.",
         DIM,
     ))
@@ -33444,7 +33609,7 @@ def quick_list_menu(cfg, pause_at_end=False):
             (cut(user, 12), WHITE),
             (cut(mode, 8), BLUE if mode == "restock" else MAGENTA if mode == "market" else WHITE),
             ("alive" if alive else "dead", GREEN if alive else RED),
-            (str(pets), pet_color(pets, cfg), True),
+            (str(pets), pet_color(pets, cfg, pkg), True),
             (str(eggs), WHITE, True),
             (age_text, DIM),
             (state_text, state_color),
@@ -33827,7 +33992,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.13 SESSION
+--       v3.14 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -33904,7 +34069,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.13-session"
+Config.Version = "v3.14-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -34553,6 +34718,20 @@ local function firstTable(...)
     return nil
 end
 
+-- Match the Hatcher gift allow-list. Never send the template or pet identifiers.
+local nextListRead, cachedList = 0, nil
+local function divineList()
+    if os.clock() >= nextListRead then
+        nextListRead = os.clock() + 300
+        local ok, list = pcall(function()
+            local path = "exotichub99/" .. tostring(LocalPlayer.UserId) .. "file1.json"
+            return HttpService:JSONDecode(readfile(path)).giftpets.allow_pet_list
+        end)
+        cachedList = ok and type(list) == "table" and list or nil
+    end
+    return cachedList
+end
+
 local function countPetsFromData(data)
     local petInv = data and data.PetsData and data.PetsData.PetInventory
     local petData = petInv and firstTable(petInv.Data, petInv.PetData, petInv.Inventory)
@@ -34560,13 +34739,23 @@ local function countPetsFromData(data)
         return nil
     end
 
+    local allowed = divineList()
+    local details = allowed and {} or nil
     local count = 0
     for _, entry in pairs(petData) do
         if entry ~= nil and entry ~= false then
             count += 1
+            if details then
+                local name = type(entry) == "table" and (entry.PetType or entry.PetName or entry.Species)
+                if type(name) ~= "string" or name == "" then
+                    details = nil
+                elseif allowed[name] == true then
+                    details[name] = (details[name] or 0) + 1
+                end
+            end
         end
     end
-    return count
+    return count, details
 end
 
 local function cleanInventoryEggName(value)
@@ -34715,7 +34904,7 @@ local function countPetsAndEggs()
     end
 
     local data = getLiveData()
-    local petCount = countPetsFromData(data)
+    local petCount, details = countPetsFromData(data)
     local dataEggsOk = countEggsFromData(data, eggs)
 
     if petCount == nil or not dataEggsOk then
@@ -34730,7 +34919,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs
+    return tonumber(petCount) or 0, eggTotal, eggs, details
 end
 
 --========================================================--
@@ -35008,7 +35197,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c = pcall(function()
+    local okCount, a, b, c, details = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -35075,6 +35264,8 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        divine_counts = details,
+        divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,
         egg_catalog = sortedEggCatalog(),
@@ -37489,7 +37680,7 @@ def pet_counter_autoexec_source():
 
     return f'''-- NOMO Pet Counter updater/loader
 -- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.13
+-- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.14
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
