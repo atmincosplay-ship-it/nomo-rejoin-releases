@@ -38,8 +38,7 @@ class InviteSetup(unittest.TestCase):
         self.generate.assert_not_called()
 
     def test_permissions(self):
-        self.fresh.return_value = self.item
-        self.permissions.return_value = ({"joinCode":"known"},"")
+        self.fresh.return_value = dict(self.item, raw={"permissions":{"joinCode":"known"}})
         self.assertEqual(self.setup_link()["link_code"],"known")
         self.generate.assert_not_called()
 
@@ -70,3 +69,31 @@ class InviteSetup(unittest.TestCase):
         self.fresh.return_value = dict(self.item,owner_id="99",raw={"link":None})
         self.setup_link()
         self.generate.assert_not_called()
+
+
+class RobloxServerContract(unittest.TestCase):
+    def test_invite_patch_targets_server(self):
+        result = {"id":11,"joinCode":"1234","link":"https://www.roblox.com/share?code=abc&type=Server"}
+        with patch.object(app,"get_xsrf_token",return_value="mock"), patch.object(
+                app,"_roblox_json_request",return_value=(result,"",{})) as request:
+            item, err = app.refresh_private_server_join_code("mock",11)
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0],"https://games.roblox.com/v1/vip-servers/11")
+        self.assertEqual(request.call_args.kwargs["method"],"PATCH")
+        self.assertEqual(request.call_args.kwargs["payload"],{"newJoinCode":True})
+        self.assertFalse(err)
+        self.assertEqual(item["link_code"],"1234")
+        self.assertEqual(item["browser_link"],result["link"])
+
+    def test_members_are_not_server_or_group_ids(self):
+        result = {"id":11,"permissions":{"users":[{"id":22}],"groups":[{"id":33}]}}
+        with patch.object(app,"_roblox_json_request",return_value=(result,"",{})) as request:
+            members, _, available = app.private_server_users_membership("mock",11,[11,22,33])
+        self.assertTrue(available)
+        self.assertEqual(members,{"22"})
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0],"https://games.roblox.com/v1/vip-servers/11")
+
+    def test_no_member_list_is_unknown(self):
+        with patch.object(app,"_roblox_json_request",return_value=({"id":11},"",{})):
+            self.assertFalse(app.private_server_users_membership("mock",11,[11])[2])

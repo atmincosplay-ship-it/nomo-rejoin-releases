@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.187"
+__version__ = "V4.81.188"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -39257,57 +39257,34 @@ def set_private_server_friends_allowed(cookie, server_id, enabled=True):
         f"{urllib.parse.quote(server_id, safe='')}/permissions"
     )
 
-    # Current documented permission shape includes all four fields. A minimal
-    # fallback is kept because Roblox has used both strict and partial PATCH
-    # validation across deployments.
-    payloads = [
-        {
-            "newJoinCode": False,
-            "friendsAllowed": bool(enabled),
-            "usersToAdd": [],
-            "usersToRemove": [],
-        },
-        {
-            "friendsAllowed": bool(enabled),
-            "usersToAdd": [],
-            "usersToRemove": [],
-        },
-    ]
+    payload = {"friendsAllowed": bool(enabled), "usersToAdd": [], "usersToRemove": []}
+    data, err, headers = _roblox_json_request(
+        url,
+        cookie=cookie,
+        method="PATCH",
+        payload=payload,
+        timeout=20,
+        xsrf_token=xsrf_token,
+    )
 
-    last_err = "permission update failed"
-    for payload in payloads:
-        data, err, headers = _roblox_json_request(
-            url,
-            cookie=cookie,
-            method="PATCH",
-            payload=payload,
-            timeout=20,
-            xsrf_token=xsrf_token,
-        )
+    if err:
+        # Roblox may rotate the token on the protected request itself.
+        token2 = headers.get("x-csrf-token") or headers.get("X-CSRF-TOKEN")
+        if token2 and token2 != xsrf_token:
+            xsrf_token = token2
+            data, err, _ = _roblox_json_request(
+                url,
+                cookie=cookie,
+                method="PATCH",
+                payload=payload,
+                timeout=20,
+                xsrf_token=xsrf_token,
+            )
 
-        if err:
-            # Roblox may rotate the token on the protected request itself.
-            token2 = headers.get("x-csrf-token") or headers.get("X-CSRF-TOKEN")
-            if token2 and token2 != xsrf_token:
-                xsrf_token = token2
-                data, err, _ = _roblox_json_request(
-                    url,
-                    cookie=cookie,
-                    method="PATCH",
-                    payload=payload,
-                    timeout=20,
-                    xsrf_token=xsrf_token,
-                )
+    if not err:
+        return True, "", data if isinstance(data, dict) else {}
 
-        if not err:
-            return True, "", data if isinstance(data, dict) else {}
-
-        last_err = err
-        # Only try the compatibility shape for a request-body validation error.
-        if not str(err).startswith("HTTP 400"):
-            break
-
-    return False, last_err, {}
+    return False, err, {}
 
 
 def _invite_found(item):
@@ -39358,7 +39335,7 @@ def _setup_owned_invite(cookie, item, saved, uid, place, created=False):
         return bool(links) and all(value in (None, "") for value in links)
     missing = empty(raw) or empty(raw.get("permissions"))
     if not missing and not created:
-        permissions, err = fetch_private_server_permissions_raw(cookie, sid)
+        permissions, err = _server_permissions(fresh)
         if err or not permissions:
             return current, "Invite unchanged: permissions unavailable"
         extra = _normalize_private_server_item(permissions)
@@ -39376,26 +39353,17 @@ def _setup_owned_invite(cookie, item, saved, uid, place, created=False):
     return _merge_private_server_item(current, generated), "Private invitation generated"
 
 
-def refresh_private_server_join_code(cookie, server_id, friends_allowed=True):
-    """Ask Roblox for a fresh private-server link code for an owned server."""
+def refresh_private_server_join_code(cookie, server_id):
+    """Generate on the server resource. Permissions PATCH cannot issue invites."""
     server_id = str(server_id or "").strip()
-    if not server_id:
-        return None, "missing private server id"
-
+    if not server_id.isdecimal():
+        return None, "invalid private server id"
     xsrf_token = get_xsrf_token(cookie)
     if not xsrf_token:
         return None, "failed to get X-CSRF token"
 
-    url = (
-        "https://games.roblox.com/v1/vip-servers/"
-        f"{urllib.parse.quote(server_id, safe='')}/permissions"
-    )
-    payload = {
-        "newJoinCode": True,
-        "friendsAllowed": bool(friends_allowed),
-        "usersToAdd": [],
-        "usersToRemove": [],
-    }
+    url = f"https://games.roblox.com/v1/vip-servers/{server_id}"
+    payload = {"newJoinCode": True}
 
     data, err, headers = _roblox_json_request(
         url,
@@ -39431,88 +39399,35 @@ def refresh_private_server_join_code(cookie, server_id, friends_allowed=True):
     return None, "Roblox did not return a refreshed join code"
 
 
+def _server_permissions(metadata):
+    permissions = ((metadata or {}).get("raw") or {}).get("permissions")
+    if not isinstance(permissions, dict):
+        return None, "server permissions unavailable"
+    return permissions, ""
+
+
 def fetch_private_server_permissions_raw(cookie, server_id):
-    server_id = str(server_id or "").strip()
-    if not server_id:
-        return None, "missing private server id"
-    url = (
-        "https://games.roblox.com/v1/vip-servers/"
-        f"{urllib.parse.quote(server_id, safe='')}/permissions"
-    )
-    data, err, _ = _roblox_json_request(url, cookie=cookie, method="GET", timeout=20)
-    if err:
-        return None, err
-    return data if isinstance(data, dict) else {}, ""
+    # Roblox exposes permissions inside GET /vip-servers/{id}.
+    return _server_permissions(fetch_private_server_metadata(cookie, server_id))
 
 
-def json_contains_exact_user_id(obj, user_id):
-    wanted = str(user_id or "").strip()
-    if not wanted:
-        return False
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            key_l = str(key).lower()
-            if key_l in {"id", "userid", "user_id", "userids", "user_ids"}:
-                if isinstance(value, (str, int)) and str(value) == wanted:
-                    return True
-                if isinstance(value, list) and any(str(item) == wanted for item in value):
-                    return True
-            if json_contains_exact_user_id(value, wanted):
-                return True
-    elif isinstance(obj, list):
-        for item in obj:
-            if json_contains_exact_user_id(item, wanted):
-                return True
-    return False
+def _server_member_ids(permissions):
+    users = (permissions or {}).get("users")
+    if not isinstance(users, list):
+        return None
+    return {str(row["id"]) for row in users if isinstance(row, dict) and row.get("id") is not None}
 
 
 def private_server_users_membership(cookie, server_id, user_ids):
-    """Verify many private-server members with at most one permissions GET + one metadata GET.
-
-    Returns (present_ids, missing_details, verification_available). V4.81.17 keeps
-    "confirmed absent" separate from "both verification endpoints unavailable" so a
-    successful PATCH is never followed by blind duplicate PATCH fan-out.
-    """
-    ids = []
-    seen = set()
-    for raw in user_ids or []:
-        value = str(raw or "").strip()
-        if value.isdigit() and value not in seen:
-            seen.add(value)
-            ids.append(value)
+    """Only permissions.users can prove explicit membership."""
+    ids = {str(uid).strip() for uid in user_ids or [] if str(uid).strip().isdigit()}
     if not ids:
         return set(), {}, True
-
-    present = set()
-    details = {}
-    permissions, perm_err = fetch_private_server_permissions_raw(cookie, server_id)
-    if not perm_err:
-        for uid in ids:
-            if json_contains_exact_user_id(permissions, uid):
-                present.add(uid)
-
-    missing = [uid for uid in ids if uid not in present]
-    meta_err = ""
-    if missing:
-        # Some Roblox responses expose members only on the server metadata endpoint.
-        url = f"https://games.roblox.com/v1/vip-servers/{urllib.parse.quote(str(server_id), safe='')}"
-        data, meta_err, _ = _roblox_json_request(url, cookie=cookie, method="GET", timeout=20)
-        if not meta_err:
-            for uid in missing:
-                if json_contains_exact_user_id(data, uid):
-                    present.add(uid)
-
-    verification_available = (not bool(perm_err)) or (missing and not bool(meta_err)) or (not missing)
-    if verification_available:
-        detail = "user not visible in private server permissions"
-    else:
-        detail = "verification unavailable: " + " | ".join(
-            part for part in (str(perm_err or ""), str(meta_err or "")) if part
-        )
-    for uid in ids:
-        if uid not in present:
-            details[uid] = detail
-    return present, details, bool(verification_available)
+    permissions, err = fetch_private_server_permissions_raw(cookie, server_id)
+    members = _server_member_ids(permissions)
+    if members is None:
+        return set(), {uid: err or "member list unavailable" for uid in ids}, False
+    return ids & members, {uid: "user not listed in permissions" for uid in ids - members}, True
 
 
 def private_server_user_is_member(cookie, server_id, user_id):
@@ -39562,7 +39477,6 @@ def add_private_server_allowed_users(cookie, server_id, user_ids, friends_allowe
         else:
             users_to_add = [int(x) for x in one_chunk]
         payload = {
-            "newJoinCode": False,
             "friendsAllowed": bool(friends_allowed),
             "usersToAdd": users_to_add,
             "usersToRemove": [],
@@ -45290,8 +45204,12 @@ def diagnose_hatcher_private_server_proof(cfg=None):
         metadata = fetch_private_server_metadata(cookie, server_id)
         if not metadata:
             meta_err = "metadata unavailable"
-        permissions, perm_err = fetch_private_server_permissions_raw(cookie, server_id)
-        member_ok, member_note = private_server_user_is_member(cookie, server_id, user_id)
+        permissions, perm_err = _server_permissions(metadata)
+        members = _server_member_ids(permissions)
+        member_ok = str(user_id) in (members or set())
+        member_note = "explicit member list" if members is not None else "member list unavailable"
+        if members is None:
+            perm_err = perm_err or member_note
     elif not cookie:
         meta_err = "no package cookie"
         perm_err = "no package cookie"
@@ -45312,8 +45230,8 @@ def diagnose_hatcher_private_server_proof(cfg=None):
         ["API place matches", "YES" if api_root_place != "-" and api_root_place == str(place_id) else "NO/UNKNOWN"],
         ["API link code", "YES" if (metadata or {}).get("link_code") else "NO"],
         ["API browser link", short_link((metadata or {}).get("browser_link", "")) or "-"],
-        ["Permissions API", "OK" if not perm_err else cut(perm_err, 80)],
-        ["User visible in perms", f"{'YES' if member_ok else 'NO'} ({member_note})"],
+        ["Server permissions", "OK" if not perm_err else cut(perm_err, 80)],
+        ["User visible in perms", "UNKNOWN" if perm_err else ("YES" if member_ok else "NO")],
     ])
 
     share_probe = None
@@ -45395,9 +45313,9 @@ def diagnose_hatcher_private_server_proof(cfg=None):
             "- NO JOIN CODE: server may exist, but NOMO has no private join/access code to launch safely.",
             RED,
         ))
-    elif owner != "-" and user_id and owner != str(user_id) and not member_ok:
+    elif owner != "-" and user_id and owner != str(user_id) and not member_ok and not perm_err:
         print(col(
-            "- 524 EXPECTED: this package is not the owner and is not visible in permissions.",
+            "- This account is neither the listed owner nor an explicit member.",
             RED,
         ))
     elif owner != "-" and user_id and owner == str(user_id):
@@ -45405,7 +45323,7 @@ def diagnose_hatcher_private_server_proof(cfg=None):
             "- OWNER OK: cookie user owns the server. If this still gets 524, Roblox app/private-server policy is rejecting after API success.",
             YELLOW,
         ))
-    elif member_ok or configure_has_user:
+    elif member_ok:
         print(col(
             "- PERMISSION OK: cookie user is visible in permissions. If this still gets 524, suspect the final app route or Roblox privacy policy.",
             YELLOW,
