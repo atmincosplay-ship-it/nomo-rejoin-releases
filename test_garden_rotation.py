@@ -181,3 +181,25 @@ class Rotation(unittest.TestCase):
         with patch("builtins.input", return_value=""), patch.object(app,"_rotation_prepare") as prepare:
             app._test_garden_rotation({}, [self.tab])
             prepare.assert_not_called()
+
+
+class CloneDiagnostics(unittest.TestCase):
+    def test_tasks_and_unknown(self):
+        cfg = {"_rotation_peers": ["free.nokaA", "free.nokaB"]}
+        dump = "ActivityRecord{abc u0 free.nokaA/.Main t42}\nActivityRecord{def u0 free.nokaB/.Main t42}"
+        with patch.object(app, "shell_timeout", return_value=(0, dump)), patch.object(
+                app, "package_pids_checked", side_effect=[(True, [123], ""), (False, [], "")]):
+            self.assertEqual(app._rotation_snapshot(cfg), {
+                "free.nokaA": ({"123"}, {"42"}), "free.nokaB": (None, {"42"})})
+
+    def test_read_only_compare(self):
+        from io import StringIO
+        samples = [{"A": ({pid}, {"42"}), "B": (set(), {"42"})} for pid in ("11", "22")]
+        with patch.object(app, "_rotation_snapshot", side_effect=samples), patch(
+                "builtins.input", side_effect=["r", ""]), patch("sys.stdout", new_callable=StringIO) as out, patch.object(
+                app, "force_stop_package") as stop, patch.object(app, "open_roblox") as launch:
+            app._rotation_diagnostics({}, [])
+            self.assertIn("PID 11 -> 22", out.getvalue())
+            self.assertIn("Shared task with A", out.getvalue())
+            stop.assert_not_called()
+            launch.assert_not_called()

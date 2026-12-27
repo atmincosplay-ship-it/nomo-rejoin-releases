@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.208"
+__version__ = "V4.81.209"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9051,6 +9051,60 @@ def _rotation_close(pkg, cfg, selected=None):
     raise ValueError(f"Rotation halted. {pkg} still running after two stops. Check other rejoiners.")
 
 
+def _rotation_snapshot(cfg):
+    rc, dump = shell_timeout("dumpsys activity activities", cfg, capture=True, timeout=6)
+    tasks = {}
+    if rc == 0 and dump:
+        for pkg, task in re.findall(r"ActivityRecord\{[^}\n]*?\s([\w.]+)/[^}\n]*?\bt(\d+)\b", dump):
+            tasks.setdefault(pkg, set()).add(task)
+    snapshot = {}
+    for pkg in cfg["_rotation_peers"]:
+        ok, ids, _ = package_pids_checked(pkg, cfg)
+        snapshot[pkg] = (set(map(str, ids)) if ok else None, tasks.get(pkg, set()) if tasks else None)
+    return snapshot
+
+
+def _rotation_diagnostics(cfg, tabs):
+    def show(ids):
+        return "?" if ids is None else ",".join(sorted(ids)) or "-"
+
+    before = None
+    while True:
+        current = _rotation_snapshot(cfg)
+        print("Read only | PID and task IDs | - none observed | ? unavailable")
+        for pkg, pair in current.items():
+            old = (before or current)[pkg]
+            fields = []
+            for label, prior, ids in zip(("PID", "Task"), old, pair):
+                value = show(ids)
+                if prior != ids:
+                    value = show(prior) + " -> " + value
+                fields.append(label + " " + value)
+            print(pkg, " | ".join(fields))
+            for other, other_pair in current.items():
+                if other >= pkg:
+                    continue
+                for label, ids, others in zip(("PID", "task"), pair, other_pair):
+                    if ids and others and ids & others:
+                        print(f"  Shared {label} with {other} ({show(ids & others)})")
+        for tab in tabs:
+            state, error = read_state(tab)
+            pkg = tab["package"]
+            if error or not state or not _rotation_identity(tab, state):
+                print(pkg, "No matching report")
+                continue
+            funds = state.get("garden_funded")
+            price = "Enough" if funds is True else "Low" if funds is False else "?"
+            print(pkg, f"Age {state.get('age')}s | Coins {state.get('garden_coins')} | "
+                  f"Ascends {state.get('total_rebirths')} | Timer {garden_cooldown(state, estimate=True)} | Sheckles {price}")
+        print("Sheckles checks price only. ~ means estimated. Task IDs do not identify processes.")
+        if before is None:
+            before = current
+            print("Baseline captured. Rejoin manually, then compare.")
+        if input("R + Enter compare to baseline | Enter back: ").strip().lower() != "r":
+            return
+
+
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -9065,12 +9119,16 @@ def garden_rotation_menu(cfg):
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers))
+    mode = input("Enter normal rotation | T test once now | D compare all clone PIDs | 0 back: ").strip().lower()
+    if mode == "d":
+        return _rotation_diagnostics(cfg, tabs)
+    if mode not in ("", "t"):
+        return
     print("Close unselected Noka clones first. Rotation stops if another clone is active.")
     root = Path.home() / ".nomo"
     root.mkdir(parents=True, exist_ok=True)
     with (root / "rotation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        mode = input("Enter normal rotation | T test once now | 0 back: ").strip().lower()
         if mode == "t":
             _test_garden_rotation(cfg, selected)
         elif not mode:
