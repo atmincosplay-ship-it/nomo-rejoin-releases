@@ -232,3 +232,51 @@ class ClosedRecoveryTests(unittest.TestCase):
         self.assertFalse(app._open_closed_hatcher(
             self.core, self.tab, self.rt, stalled_ts=app.now()-900)[0])
         self.launch.assert_not_called()
+
+    def test_scheduled_serial_and_confirmation(self):
+        self.pid.return_value = "ALIVE", ""
+        self.read.return_value = self.fresh, None
+        self.core.hatcher_config = {"restart_hours": 0}
+        self.observe("ALIVE", self.fresh)
+        self.assertFalse(self.core.has("a"))
+        self.core.hatcher_config["restart_hours"] = 4
+        self.observe("ALIVE", self.fresh)
+        self.assertFalse(self.core.has("a"))
+        self.rt["timer_started"] -= 14401
+        self.assertEqual(self.observe("ALIVE", self.fresh)[0], "Queued")
+        with patch.object(self.core, "poll_solver_jobs"), \
+                patch.object(app, "direct_moderation_guard_before_open", return_value=(False, "")), \
+                patch.object(app, "api_precheck_before_rejoin", return_value=(False, "")), \
+                patch.object(app, "manual_login_blocked", return_value=False):
+            self.core.process()
+        self.launch.assert_called_once()
+        self.assertTrue(self.launch.call_args.kwargs["require_stop"])
+        self.assertFalse(app._scheduled_due(self.core,"b",dict(timer_started=1)))
+        self.assertNotIn("last_linked_rejoin", self.rt)
+        t = self.rt["pending_rejoin_at"] + 10
+        with patch.object(app, "now", return_value=t):
+            self.observe("ALIVE", dict(self.fresh, ts=t, user_id="12", session_signal="linked"))
+        self.assertEqual(self.rt["last_linked_rejoin"], ["12", t])
+
+    def test_second_attempt_is_bounded(self):
+        self.pid.return_value = "ALIVE", ""
+        state = dict(self.fresh, ts=app.now()-1100, age=1100)
+        self.read.return_value = state, None
+        self.core.activity_snapshot = {"a"}
+        self.rt.update(stalled_attempt_ts=state["ts"], stalled_attempt_at=app.now()-310)
+        self.assertEqual(self.observe("ALIVE",state)[0], "Queued")
+        with patch.object(app, "_hatcher_activity_packages", return_value={"a"}):
+            self.assertTrue(app._open_closed_hatcher(self.core,self.tab,self.rt,stalled_ts=state["ts"])[0])
+            self.rt["last_open"] = 0
+            self.rt["stalled_attempt_at"] -= 400
+            self.assertEqual(self.observe("ALIVE",state)[0], "Stale")
+        self.launch.assert_called_once()
+
+    def test_only_present_activity_is_cached(self):
+        with patch.object(app, "_hatcher_activity_packages", return_value={"a"}) as query:
+            for pkg in ["a", "a", "b"]:
+                self.core.activity_snapshot = None
+                app._missing_activity_ready(self.core,pkg)
+            self.assertEqual(query.call_count,2)
+            app._missing_activity_ready(self.core,"a",final=True)
+            self.assertEqual(query.call_count,3)

@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.182"
+__version__ = "V4.81.184"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3652,6 +3652,8 @@ DEFAULT_HATCHER_PROFILES = [
 ]
 
 DEFAULT_HATCHER_CONFIG = {
+    "auto_pull_exo": True,
+    "restart_hours": 0,
     "enabled": True,
 
     # low-request reporting:
@@ -7704,6 +7706,12 @@ def open_roblox(pkg, link, cfg, soft=False, rt_tab=None, reason="", require_stop
             log_activity(f"hard open aborted: {cut(stop_note, 80)}", pkg, RED)
             return False, f"stop failed: {cut(stop_note, 60)}"
 
+        after_stop = cfg.pop("_after_scheduled_stop", None)
+        if after_stop:
+            after_stop()
+            if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+                return False, "scheduled target changed during config update"
+
         # V4.81.93: snapshot peers for EVERY remaining Noka hard launch.
         # Exact-PID stop verification only proves peers survived the stop; the
         # subsequent App Cloner task launch can still disturb a sibling.
@@ -8855,6 +8863,7 @@ MAIN_MENU_ITEMS = [
     ("19", "Delta key manager"),
     ("20", "Executor paths"),
     ("21", "Doctor"),
+    ("22", "Cloud only - EXO + Market uploads (no rejoin)"),
     ("0",  "Exit"),
 ]
 
@@ -14475,8 +14484,16 @@ def _hatcher_activity_packages(cfg):
 def _missing_activity_ready(core, pkg, final=False):
     # One dump per watchdog pass for all stale clones, then an independent
     # Android check at launch. Never carry evidence across watchdog restarts.
+    cached_at, cached = getattr(core, "_recent_activity", (0, set()))
+    if (not final and core.activity_snapshot is None and pkg in cached
+            and 0 <= time.monotonic() - cached_at < 30):
+        # Reuse positive evidence only. Never infer missing siblings from cache.
+        core.soft_recovery.pop(pkg, None)
+        core.missing_activity.pop(pkg, None)
+        return False, "activity present"
     if final or core.activity_snapshot is None:
         core.activity_snapshot = _hatcher_activity_packages(core.cfg)
+        core._recent_activity = (time.monotonic(), core.activity_snapshot)
     packages = core.activity_snapshot
     if not packages or pkg in packages:
         core.soft_recovery.pop(pkg, None)
@@ -14531,6 +14548,25 @@ def _stalled_activity_stamp(state, rt_tab):
     return stamp
 
 
+def _scheduled_due(core, pkg, runtime):
+    settings = getattr(core, "hatcher_config", None)
+    hours = settings.get("restart_hours") if isinstance(settings, dict) else None
+    if type(hours) is not int or not 1 <= hours <= 168:
+        runtime.pop("timer_started", None)
+        return False
+    current = now()
+    baseline = runtime.setdefault("timer_started", current)
+    if current - max(baseline, int(runtime.get("last_open") or 0)) < hours * 3600:
+        return False
+    if core.waiting_package not in (None, pkg):
+        return False
+    return (current >= core.rt.get("timer_next_allowed", 0)
+            and core.cfg.get("rejoin_if_crash", True)
+            and not _automatic_open_blocked(runtime) and not is_on_hold(pkg)
+            and not recovery_manual_hold_active(runtime, core.cfg, pkg)[0]
+            and can_open(runtime, core.cfg))
+
+
 def _hatcher_recovery_status(core, tab, process, state, health):
     """Cancel pending work on any contradictory evidence, including UNKNOWN."""
     pkg = tab["package"]
@@ -14555,6 +14591,11 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         rt_tab.pop("no_game_since", None)
     if session[0] == "Linked" and usable and process == "ALIVE":
         rt_tab.pop("no_game_attempted", None)
+        pending = rt_tab.get("pending_rejoin_at")
+        if pending and fresh and int(state["ts"]) > pending:
+            rt_tab.pop("pending_rejoin_at")
+            if int(state["ts"]) - pending <= 600:
+                rt_tab["last_linked_rejoin"] = [str(state.get("user_id") or ""), int(state["ts"])]
     if (health.get("bad") in {"account_banned", "face_lock", "face_lock_candidate",
                               "challenge", "ui_challenge", "stale_press_hold", "manual"}
             or rt_tab.get("manual_login_needed") or rt_tab.get("captcha_ui_visible")
@@ -14564,6 +14605,16 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         core.cancel(pkg)
         rt_tab.pop("no_game_since", None)
         return "Manual", "account needs review; automatic open blocked"
+    if (process == "ALIVE" and tab.get("server_link") and _scheduled_due(core, pkg, rt_tab)
+            and not health.get("bad") and not core.open_queue):
+        core.queue(tab, "hatcher", "scheduled restart", mode="hard",
+                   metadata={"confirmed_closed_only": True, "scheduled": True,
+                             "bypass_recheck": True})
+        return "Queued", "scheduled restart"
+    if core.has(pkg) and core.latest(pkg).get("scheduled"):
+        if process == "ALIVE" and not health.get("bad") and _scheduled_due(core, pkg, rt_tab):
+            return "Queued", "scheduled restart"
+        core.cancel(pkg)
     if disconnected and not health.get("bad"):
         stamp = int(state["ts"])
         if not 0 <= stamp - rt_tab.get("no_game_last", 0) <= 30:
@@ -14585,11 +14636,15 @@ def _hatcher_recovery_status(core, tab, process, state, health):
     stalled = None
     if shell:
         ready, note = _missing_activity_ready(core, pkg)
-        if core.activity_snapshot and pkg in core.activity_snapshot:
+        if note == "activity present":
             stalled = _stalled_activity_stamp(state, rt_tab)
             if stalled and rt_tab.get("stalled_attempt_ts") == stalled:
-                core.cancel(pkg)
-                return "Stale", "retry sent; check manually"
+                if rt_tab.get("stalled_retry_ts") == stalled:
+                    core.cancel(pkg)
+                    return "Stale", "two attempts; check manually"
+                if now() - int(rt_tab.get("stalled_attempt_at") or now()) < 300:
+                    core.cancel(pkg)
+                    return "Stale", "waiting for soft retry"
         if not ready and not stalled:
             core.cancel(pkg)
             return "Stale", note
@@ -14637,7 +14692,7 @@ def _hatcher_recovery_status(core, tab, process, state, health):
     return "Queued", "awaiting second process check"
 
 
-def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_ts=None):
+def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_ts=None, scheduled=False):
     """Revalidate missing activity and any previous soft attempt after preflight."""
     pkg = tab["package"]
     cfg = core.cfg
@@ -14652,14 +14707,18 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
     state, _ = read_state(tab)
     if stalled_ts:
         confirmed = (process == "ALIVE" and stalled_ts == _stalled_activity_stamp(state, rt_tab)
-                     and rt_tab.get("stalled_attempt_ts") != stalled_ts
+                     and rt_tab.get("stalled_retry_ts") != stalled_ts
+                     and (rt_tab.get("stalled_attempt_ts") != stalled_ts
+                          or now() - int(rt_tab.get("stalled_attempt_at") or 0) >= 300)
                      and cfg.get("rejoin_if_crash", True)
                      and pkg in _hatcher_activity_packages(cfg))
     if no_game:
         confirmed = (process == "ALIVE" and _explicit_no_game(state, cfg)
                      and not rt_tab.get("no_game_attempted")
                      and int(state["ts"]) - rt_tab.get("no_game_since", now()) >= 60)
-    if (not confirmed or (not no_game and state_is_fresh(state, cfg)) or is_on_hold(pkg)
+    if scheduled:
+        confirmed = process == "ALIVE" and _scheduled_due(core, pkg, rt_tab)
+    if (not confirmed or (not scheduled and not no_game and state_is_fresh(state, cfg)) or is_on_hold(pkg)
             or recovery_manual_hold_active(rt_tab, cfg, pkg)[0]
             or rt_tab.get("captcha_ui_visible") or rt_tab.get("face_lock_detected")
             or state_login_challenge_detail(state or {}) or rt_tab.get("manual_login_needed")):
@@ -14667,8 +14726,26 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
         rt_tab["note"] = "open cancelled: activity, heartbeat or hold"
         core.save()
         return False, rt_tab["note"]
+    hcfg = getattr(core, "hatcher_config", None)
+    def update_exo():
+        try:
+            _auto_exo_before_open(cfg, hcfg, tab, state)
+        except Exception as exc:
+            log_activity("EXO update skipped (" + type(exc).__name__ + ")", pkg, YELLOW)
+    auto_update = (isinstance(hcfg, dict) and hcfg.get("auto_pull_exo", True)
+                   and backend_provider(hcfg) == "cloudflare")
+    if process == "DEAD" and auto_update:
+        update_exo()
+        latest, _ = read_state(tab)
+        if (package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD"
+                or state_is_fresh(latest, cfg) or state_login_challenge_detail(latest or {})
+                or is_on_hold(pkg) or recovery_manual_hold_active(rt_tab, cfg, pkg)[0]):
+            return False, "recheck changed during EXO update"
     if stalled_ts:
+        if rt_tab.get("stalled_attempt_ts") == stalled_ts:
+            rt_tab["stalled_retry_ts"] = stalled_ts
         rt_tab["stalled_attempt_ts"] = stalled_ts
+        rt_tab["stalled_attempt_at"] = now()
         shell, prior = True, None
     if no_game:
         rt_tab["no_game_attempted"] = True
@@ -14694,6 +14771,18 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
         if not still_missing():
             return False, "stop cancelled: recovery evidence changed"
         launch_cfg["_hatcher_stop_guard"] = still_missing
+    if scheduled:
+        def scheduled_guard():
+            latest, _ = read_state(tab)
+            return (not state_login_challenge_detail(latest or {}) and not is_on_hold(pkg)
+                    and not manual_login_blocked(rt_tab, cfg, pkg)
+                    and not recovery_manual_hold_active(rt_tab, cfg, pkg)[0]
+                    and now() >= int(core.rt.get("_peer_task_safety_hold_until") or 0))
+        launch_cfg["_hatcher_stop_guard"] = scheduled_guard
+        if auto_update:
+            launch_cfg["_after_scheduled_stop"] = update_exo
+        core.rt["timer_next_allowed"] = now() + 300
+        rt_tab["timer_started"] = now()
     opened_at = now()
     core.rt["_last_pool_hard_open"] = opened_at
     rt_tab["last_open"] = opened_at
@@ -14701,16 +14790,17 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
     core.save()
     ok, note = core_rejoin_package(
         pkg, link, launch_cfg, rt_tab=rt_tab,
-        reason="stale activity" if stalled_ts else "disconnected" if no_game else "stalled soft reopen" if prior else ("activity missing" if shell else "confirmed closed"),
-        soft=shell and not prior, mode="hard" if prior else ("soft" if shell else "closed"),
-        target="hatcher", require_stop=bool(prior), skip_force_stop=not prior,
+        reason="scheduled restart" if scheduled else "stale activity" if stalled_ts else "disconnected" if no_game else "stalled soft reopen" if prior else ("activity missing" if shell else "confirmed closed"),
+        soft=shell and not prior, mode="hard" if scheduled or prior else ("soft" if shell else "closed"),
+        target="hatcher", require_stop=bool(scheduled or prior), skip_force_stop=not (scheduled or prior),
     )
     if shell and not stalled_ts and not no_game and not prior and state_timestamp_valid(state):
         core.soft_recovery[pkg] = (int(state["ts"]), time.monotonic())
     if ok:
         core.record_hatcher_open(pkg, opened_at)
+        rt_tab["pending_rejoin_at"] = opened_at
     rt_tab["note"] = note
-    log_activity(("stale soft reopen: " if stalled_ts else "missing activity open: " if shell else "closed-only open: ") + str(note), pkg, GREEN if ok else YELLOW)
+    log_activity(("scheduled restart: " if scheduled else "stale soft reopen: " if stalled_ts else "missing activity open: " if shell else "closed-only open: ") + str(note), pkg, GREEN if ok else YELLOW)
     core.save()
     return ok, note
 
@@ -21773,7 +21863,7 @@ def _do_open_cycle(open_queue, item, tab, rt_tab, pkg, target, reason, mode, is_
     if core.closed_only:
         if not item.get("confirmed_closed_only") or target != "hatcher":
             return False, "automatic recovery requires confirmed death"
-        return _open_closed_hatcher(core, tab, rt_tab, shell=bool(item.get("missing_activity")), no_game=bool(item.get("no_game")), stalled_ts=item.get("stalled_ts"))
+        return _open_closed_hatcher(core, tab, rt_tab, shell=bool(item.get("missing_activity")), no_game=bool(item.get("no_game")), stalled_ts=item.get("stalled_ts"), scheduled=bool(item.get("scheduled")))
     display_mode = str(mode or "hard")
     if item.get("solver_success_requires_reopen"):
         display_mode = "solver-success-reopen"
@@ -25890,7 +25980,7 @@ def hatcher_signature(hcfg, entry):
         "market_pet_threshold": market_threshold,
     }
     if entry.get("device_id"):
-        for field in ("device_id", "job_id", "game_state", "exo_version", "user_id"):
+        for field in ("device_id", "job_id", "game_state", "exo_version", "user_id", "last_rejoin_at"):
             sig[field] = entry.get(field)
     return json.dumps(sig, sort_keys=True, separators=(",", ":"))
 
@@ -26070,8 +26160,8 @@ def _dashboard_metadata(verified=None, version=None):
         return {}
 
 
-def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
-    hatcher_apply_main_backend_if_missing(hcfg, None, save=True)
+def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None, *, passive=False):
+    hatcher_apply_main_backend_if_missing(hcfg, None, save=not passive)
 
     if not hcfg.get("enabled", True):
         return False, "hatching mode disabled"
@@ -26080,7 +26170,9 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
         return False, "Backend missing: set Global backend config"
 
     provider = backend_provider(hcfg)
-    profiles = hatcher_profiles(hcfg, enabled_only=False)
+    if passive and provider != "cloudflare":
+        return False, "Cloud only requires Cloudflare"
+    profiles = hatcher_profiles(hcfg, enabled_only=passive)
     if not profiles:
         return False, "no hatcher profiles"
 
@@ -26107,11 +26199,13 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
         )
         if name not in current_profile_names
     ]
+    if passive:
+        pending_identity_removes = []
     removes.extend(
         (name, "renamed")
         for name in pending_identity_removes
     )
-    if hrt.get("mapping_force_report"):
+    if not passive and hrt.get("mapping_force_report"):
         force = True
 
     main_cfg = load_config()
@@ -26195,6 +26289,8 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
             entry["device_id"] = dashboard["device"]
             entry["report_interval"] = hcfg.get("force_update_every_seconds", 3600)
             uid = str(entry.get("user_id") or "")
+            previous = rt_tab.get("last_linked_rejoin")
+            entry["last_rejoin_at"] = previous[1] if uid and previous and previous[0] == uid else None
             versions = dashboard["versions"].get(pkg)
             entry["exo_version"] = versions.get(uid) if isinstance(versions, dict) else None
             label = _hatcher_session_status(state, hcfg.get("expected_place_id"), rt_tab)[0]
@@ -26243,6 +26339,9 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
 
         # Cloudflare disabled/no_server records are tombstones. Send them once per
         # actual status/signature change instead of once per 60-second report.
+        if passive and status in ("disabled", "no_server"):
+            skips.append(f"{name}:no configured route")
+            continue
         if provider == "cloudflare" and status in ["disabled", "no_server"]:
             tombstone = _cloudflare_hatcher_tombstone_entry(entry, status)
             if _cloudflare_hatcher_tombstone_due(
@@ -26281,7 +26380,8 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
             skips.append(f"{name}:{entry.get('status')}")
 
     # Persist reporter-only transition detection and pending flags.
-    save_runtime(runtime)
+    if not passive:
+        save_runtime(runtime)
 
     if not updates and not removes:
         return True, "no update: " + (", ".join(skips[:4]) or "unchanged")
@@ -26321,7 +26421,8 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
             tombstone = cloudflare_remove_runtime_entries.get(name)
             if tombstone is not None:
                 update_hatcher_runtime(name, hcfg, tombstone)
-        save_runtime(runtime)
+        if not passive:
+            save_runtime(runtime)
 
         parts = []
         for name, eff, entry, why, action, pkg in updates[:4]:
@@ -26334,9 +26435,8 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
             parts.append(f"+{len(updates)-4}")
         if remove_names:
             parts.append("removed " + ",".join(remove_names[:4]))
-        _clear_hatcher_pending_identity_removes(
-            pending_identity_removes
-        )
+        if not passive:
+            _clear_hatcher_pending_identity_removes(pending_identity_removes)
         return True, (
             f"cloudflare updated {len(updates)} "
             f"removed {len(remove_names)} "
@@ -26382,7 +26482,8 @@ def hatcher_report_once(hcfg, force=True, state_cache=None, main_runtime=None):
         hatcher_transition_backend_mark_success(
             runtime, pkg, action
         )
-    save_runtime(runtime)
+    if not passive:
+        save_runtime(runtime)
 
     parts = []
     for name, eff, entry, why, action, pkg in updates[:4]:
@@ -27271,6 +27372,8 @@ def hatcher_global_settings(main_cfg=None):
         print(f"10.public_rejoin_delay  = {hcfg.get('public_server_rejoin_after_seconds')}")
         print(f"11.detect_wrong_place   = {hcfg.get('detect_wrong_place')}")
         print(f"12.expected_place_id    = {hcfg.get('expected_place_id')}")
+        print(f"13.Auto EXO on closed rejoin = {hcfg.get('auto_pull_exo', True)}")
+        print(f"14.Scheduled restart hours (0 off) = {hcfg.get('restart_hours', 0)}")
         print("")
         print(col("Shared backend currently from Global config:", CYAN))
         if backend_provider(main_cfg) == "cloudflare":
@@ -27286,6 +27389,16 @@ def hatcher_global_settings(main_cfg=None):
 
         drain_stdin()
         ch = input("\nChoose: ").strip().lower()
+
+        if ch == "14":
+            raw = input("Whole hours 1-168, 0 disables, ENTER keeps current: ").strip()
+            if re.fullmatch(r"[0-9]{1,3}", raw) and int(raw) <= 168:
+                hcfg["restart_hours"] = int(raw)
+                save_hatcher_config(hcfg)
+            elif raw:
+                print("Enter 0 through 168.")
+                pause()
+            continue
 
         if ch == "0":
             save_hatcher_config(hcfg)
@@ -27320,6 +27433,7 @@ def hatcher_global_settings(main_cfg=None):
             "10": "public_server_rejoin_after_seconds",
             "11": "detect_wrong_place",
             "12": "expected_place_id",
+            "13": "auto_pull_exo",
         }
 
         if ch in mapping:
@@ -27731,6 +27845,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                 log_activity(f"allowlist periodic check failed: {cut(exc, 80)}", "", YELLOW)
         rows = []
         core.set_hatcher_tabs(tabs)
+        core.hatcher_config = hcfg
         enabled = {tab["package"] for tab in tabs}
         open_queue[:] = [item for item in open_queue if item.get("confirmed_closed_only")
                          and item["tab"]["package"] in enabled]
@@ -27830,7 +27945,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
             if core.waiting_package and core.has_work():
                 print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
-            print(col("  Missing activity 60s: soft reopen. Activity present + frozen state 5m: one soft retry.", GREEN))
+            print(col("  Missing activity 60s: soft reopen. Activity present + frozen state 5m: up to two soft attempts.", GREEN))
 
         try:
             exotic_key_manager_tick(cfg)
@@ -27861,6 +27976,72 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
 
         if not wait_seconds(int(cfg.get("check_interval", 10)), rt):
             return
+
+
+def _cloud_companion_cycle(cfg, hcfg, next_checks):
+    """No watchdog. Reuse one counter read per enabled profile for both jobs."""
+    try:
+        key = exotic_key_manager_tick(cfg)
+    except Exception as exc:
+        key = type(exc).__name__
+    hatcher_apply_main_backend_if_missing(hcfg, cfg, save=False)
+    if backend_provider(hcfg) != "cloudflare" or hatcher_backend_missing(hcfg):
+        return f"Key {key} | Configure Cloudflare in option 11"
+    profiles = hatcher_profiles(hcfg, enabled_only=True)
+    if not hcfg.get("enabled", True) or not profiles:
+        return f"Key {key} | Enable Hatcher reporting and select packages"
+    states, batch, notes = {}, {}, []
+    tick = time.monotonic()
+    for prof in profiles:
+        pkg = prof.get("package")
+        if not pkg or pkg in states:
+            continue
+        eff = hatcher_effective(hcfg, prof)
+        state, err = hatcher_read_state(eff)
+        if state and str(state.get("username") or "").casefold() != str(eff.get("hatcher_name") or "").casefold():
+            state, err = None, "account mismatch"
+        states[pkg] = (state, err)
+        if (not hcfg.get("auto_pull_exo", True) or not state or not state.get("user_id")
+                or state_is_fresh(state, cfg, seconds=30) or tick < next_checks.get(pkg, 0)):
+            continue
+        # Only a read-only process check for a quiet counter. No task/window probes.
+        next_checks[pkg] = tick + 300
+        try:
+            if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+                continue
+            version = _auto_exo_before_open(cfg, hcfg, hatcher_state_tab(eff), state, batch=batch)
+            if version:
+                notes.append(f"{pkg} v{version}")
+        except Exception as exc:
+            notes.append(f"{pkg} deferred ({type(exc).__name__})")
+    ok, message = hatcher_report_once(hcfg, force=False, state_cache=states, passive=True)
+    config = ", ".join(notes) or ("waiting for closed clones" if hcfg.get("auto_pull_exo", True) else "off")
+    return f"Key {key} | EXO {config} | Market {'OK' if ok else 'ERR'} {message}"
+
+
+@_without_watchdog_scans
+def start_cloud_companion(cfg):
+    """Standalone foreground loop. The external app owns every launch and stop."""
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = False
+    print("Cloud only | EXO key, offline config and Market uploads | Q + ENTER to stop")
+    next_checks = {}
+    previous = None
+    try:
+        while not stop_requested():
+            try:
+                message = _cloud_companion_cycle(cfg, load_hatcher_config(), next_checks)
+            except Exception as exc:
+                message = f"Cloud sync failed ({type(exc).__name__}), retrying next minute"
+            if message != previous:
+                print(f"[{date_time_text()}] {message}", flush=True)
+                previous = message
+            if not wait_seconds(60):
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _STOP_REQUESTED = False
 
 
 def start_hatcher_reporter_only(main_cfg=None):
@@ -32106,6 +32287,78 @@ def _pull_exo_config(registry, version):
         if not ok:
             raise ValueError(note)
     return rev, manifest
+
+
+def _auto_exo_before_open(cfg, hcfg, tab, state, *, batch=None):
+    """Only the already closed package, using its exact last reported account."""
+    pkg = tab["package"]
+    state = state or {}
+    uid = str(state.get("user_id") or "")
+    name = str(state.get("username") or "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", uid) or not name or name.lower() != str(tab.get("user_name") or "").lower():
+        log_activity("EXO deferred: waiting for matching UID", pkg, YELLOW)
+        return
+    root = _executor_workspace_root_for_tab(tab)
+    if not root:
+        root = _executor_workspace_root_for_tab(_tabs_by_package_for_workspace(cfg).get(pkg))
+    if not root:
+        log_activity("EXO deferred: workspace unavailable", pkg, YELLOW)
+        return
+    folder = Path(root) / "exotichub99"
+    if not (folder / (uid + "file1.json")).is_file():
+        log_activity("EXO deferred: missing account File1", pkg, YELLOW)
+        return
+    registry = _hatcher_registry_cfg(cfg, hcfg)
+    registry["cloudflare_timeout_seconds"] = 3
+    if batch is None:
+        batch = {}
+    if "bundle" not in batch:
+        batch["bundle"] = _pull_exo_config(registry, "")
+    rev, manifest = batch["bundle"]
+    current = _dashboard_metadata().get("versions", {}).get(pkg, {}).get(uid)
+    if type(current) is int and current >= rev:
+        return
+    if "cloud_accounts" not in manifest:
+        manifest["cloud_accounts"] = _exo_registry(registry)
+    remote = manifest["cloud_accounts"].get(uid, {})
+    if remote.get("username", name).lower() != name.lower() or _excluded(_local_cleanup(registry), uid):
+        log_activity("EXO deferred: account mismatch or excluded", pkg, YELLOW)
+        return
+    variant, template, source = _exotic_master_variant_for_uid(manifest, uid, _load_exo_uid_groups())
+    if not variant or not isinstance(manifest["parsed"].get(template), dict):
+        log_activity("EXO deferred: check UID role", pkg, YELLOW)
+        return
+    item = dict(pkg=pkg, uid=uid, username=name, exo_dir=folder, file1_name=template,
+                variant=variant, group_source=source)
+    before = {}
+    for suffix in ("file1.json", "file2.json", "filesession.json", "gag2.json"):
+        path = folder / (uid + suffix)
+        if path.is_symlink() or (path.exists() and _exo_load_json_file(path) is None):
+            raise ValueError("Unreadable account config")
+        before[path] = path.read_bytes() if path.exists() else None
+    if before[folder / (uid + "file1.json")] is None:
+        return
+    if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD" or is_on_hold(pkg):
+        return
+    try:
+        ok, _, _ = install_exotic_master_plan(manifest, [item])
+        if not ok:
+            raise ValueError("Install failed")
+        checked = _verify_exotic_install_plan(manifest, [item])
+        if len(checked) != 1 or not checked[0][1]:
+            raise ValueError("Read-back failed")
+    except Exception:
+        for path, content in before.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            elif not path.exists() or path.read_bytes() != content:
+                _exo_atomic_write_bytes(path, content)
+        raise
+    if _dashboard_metadata(checked, rev):
+        log_activity(f"EXO v{rev} verified", pkg, GREEN)
+        return rev
+    else:
+        log_activity(f"EXO v{rev} installed, version save failed", pkg, YELLOW)
 
 
 def workspace_zip_tools_menu(cfg):
@@ -51933,6 +52186,15 @@ def main():
         if choice is None:
             print(col("Invalid option. Use one of the numbers shown in the menu.", RED))
             time.sleep(1)
+            continue
+
+        if choice == "22":
+            try:
+                start_cloud_companion(load_config())
+            finally:
+                reset_terminal()
+                drain_stdin()
+            cfg = load_config()
             continue
 
         if choice == "1":
