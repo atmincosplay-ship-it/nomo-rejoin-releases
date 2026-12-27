@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.220"
+__version__ = "V4.81.221"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9586,6 +9586,23 @@ def _rotation_wait_text(seconds):
     return f"{minute}m {sec:02d}s" if minutes else f"{sec}s"
 
 
+def _rotation_eta(coins, status, due, stamp):
+    """Estimate time to 400 using the scheduled first visit and buffered later visits."""
+    if status == "Done":
+        return "0", "0", "Done"
+    if type(coins) is not int or coins < 0:
+        return "-", "-", "-"
+    left = max(0, 400 - coins)
+    runs = (left + 9) // 10
+    if not runs:
+        return "0", "0", "Done"
+    eta = "-"
+    if status in ("Cooldown", "Verified +10", "Awaiting ascension"):
+        seconds = max(0, due - stamp) + (runs - 1) * (4 * 3600 + 60)
+        eta = _rotation_wait_text(seconds)
+    return str(left), str(runs), eta
+
+
 def _rotation_dashboard(cfg, accounts, recent, headline):
     stamp = now()
     rows = []
@@ -9593,13 +9610,22 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
     for pkg, name, coins, status, due in accounts.values():
         done += status == "Done"
         known = type(coins) is int and coins >= 0
+        left, runs, eta = _rotation_eta(coins, status, due, stamp)
         wait = _rotation_wait_text(due - stamp) if due else ("Now" if status == "Check" else "-")
         color = GREEN if status in ("Done", "Verified +10") else CYAN if status == "Cooldown" else YELLOW
         rows.append([(pkg, CYAN), (name, WHITE), (str(coins) if known else "-", WHITE),
-                     (str(max(0, 400 - coins)) if known else "-", WHITE), (status, color), (wait, CYAN)])
+                     (left, WHITE), (status, color), (wait, CYAN), (runs, WHITE), (eta, GREEN)])
     print("\033[H\033[2J", end="")
     print(f"ASCENSION ROTATION   |   {done}/{len(rows)} reached 400   |   Last reported coins")
-    draw_table(["Package", "Account", "Coins", "Left", "Status", "Wait"], rows, [12, 20, 5, 5, 20, 8], cfg)
+    import shutil
+    headers = ["Package", "Account", "Coins", "Left", "Status", "Wait", "Runs", "ETA 400"]
+    widths = [12, 20, 5, 4, 20, 7, 4, 8]
+    if shutil.get_terminal_size((110, 24)).columns < 105:
+        headers = headers[1:]
+        widths = [18, 5, 4, 12, 7, 4, 8]
+        rows = [row[1:] for row in rows]
+    draw_table(headers, rows, widths, cfg)
+    print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
     print(headline)
     for entry in recent[-3:]:
         print(entry)

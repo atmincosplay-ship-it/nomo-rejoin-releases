@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -287,9 +288,9 @@ class RotationDashboard(unittest.TestCase):
             self.assertFalse(app._rotation_shopping(lambda *_: None, {}, None))
 
     def test_coin_and_schedule_display(self):
-        with patch.object(app, "now", return_value=100), patch.object(app, "draw_table") as draw, patch("builtins.print"):
+        with patch("shutil.get_terminal_size", return_value=os.terminal_size((110, 24))), patch.object(app, "now", return_value=100), patch.object(app, "draw_table") as draw, patch("builtins.print"):
             app._rotation_dashboard({}, {"a": ["pkg", "Alice", 340, "Verified +10", 12100]}, [], "Next")
-            self.assertEqual([v for v, _ in draw.call_args.args[1][0]][2:], ["340", "60", "Verified +10", "3h 20m"])
+            self.assertEqual([v for v, _ in draw.call_args.args[1][0]][2:], ["340", "60", "Verified +10", "3h 20m", "6", "23h 25m"])
 
     def test_live_rotation_handoff(self):
         tabs = [Rotation.tab, dict(Rotation.tab, package="free.nokaB", user_name="Bob")]
@@ -311,3 +312,13 @@ class RotationDashboard(unittest.TestCase):
             sleep.assert_called_with(2)
             saved = json.loads((Path(folder) / "garden-rotation.json").read_text())
             self.assertEqual(saved["free.nokaA/alice"]["due"], 13000)
+
+    def test_eta_uses_first_wait_once(self):
+        self.assertEqual(app._rotation_eta(350, "Cooldown", 13980, 0), ("50", "5", "19h 57m"))
+        self.assertEqual(app._rotation_eta(399, "Verified +10", 160, 100), ("1", "1", "1m 00s"))
+        self.assertEqual(app._rotation_eta(390, "Awaiting ascension", 0, 100), ("10", "1", "Now"))
+
+    def test_eta_uncertain_or_already_spent(self):
+        self.assertEqual(app._rotation_eta(0, "Done", 0, 100), ("0", "0", "Done"))
+        self.assertEqual(app._rotation_eta(None, "Check", 0, 100), ("-", "-", "-"))
+        self.assertEqual(app._rotation_eta(310, "Low funds", 9999, 100), ("90", "9", "-"))
