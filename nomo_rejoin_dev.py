@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.196"
+__version__ = "V4.81.198"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -2667,6 +2667,8 @@ def _nomo_read_all():
                     _NOMO_CACHE["last_read_error"] = ""
 
             _NOMO_CACHE["persisted_signature"] = _nomo_signature(_NOMO_CACHE["data"])
+            if _remove_seed_accounts(_NOMO_CACHE["data"]):
+                _nomo_write_all(_NOMO_CACHE["data"])
         return _NOMO_CACHE["data"]
 
 
@@ -2714,6 +2716,7 @@ def _migrate_legacy_files():
             except Exception:
                 merged[section] = {}
     if imported_any:
+        _remove_seed_accounts(merged)
         _nomo_write_all(merged)
         # Back up (rename) the old files so we don't read them again but keep them.
         for legacy_path in _MERGED_SECTIONS:
@@ -2943,36 +2946,42 @@ DEFAULT_WORKSPACE_SYNC_COMMAND = (
     'mkdir -p "Delta" && cp -rf "RobloxClone001/Arceus X/Workspace" "Delta/" || true'
 )
 
-DEFAULT_TABS = [
-    {
-        "enabled": True,
-        "package": "premium.nokaA",
-        "user_name": "nomomarket1",
-        "stat_file": "/storage/emulated/0/RobloxClone001/Arceus X/Workspace/nomo_rejoiner/state.json",
-        "restock_link": DEFAULT_RESTOCK_LINK
-    },
-    {
-        "enabled": True,
-        "package": "premium.nokaB",
-        "user_name": "nomomarket2",
-        "stat_file": "/storage/emulated/0/RobloxClone002/Arceus X/Workspace/nomo_rejoiner/state.json",
-        "restock_link": DEFAULT_RESTOCK_LINK
-    },
-    {
-        "enabled": True,
-        "package": "premium.nokaC",
-        "user_name": "nomostock1",
-        "stat_file": "/storage/emulated/0/RobloxClone003/Arceus X/Workspace/nomo_rejoiner/state.json",
-        "restock_link": DEFAULT_RESTOCK_LINK
-    },
-    {
-        "enabled": True,
-        "package": "premium.nokaD",
-        "user_name": "nomostock2",
-        "stat_file": "/storage/emulated/0/RobloxClone004/Arceus X/Workspace/nomo_rejoiner/state.json",
-        "restock_link": DEFAULT_RESTOCK_LINK
-    }
-]
+# Old installations seeded these identities. Never create them on new devices.
+_LEGACY_EXAMPLES = {
+    "market": ("tabs", "user_name", ("nomomarket1", "nomomarket2", "nomostock1", "nomostock2")),
+    "hatcher": ("hatchers", "hatcher_name", tuple(f"nomohatch{i}" for i in range(1, 5))),
+    "booster": ("boosters", "booster_name", tuple(f"nomoboost{i}" for i in range(1, 5))),
+}
+
+
+def _remove_seed_accounts(data):
+    """Retire only old seed pairs. Keep a recoverable copy of customized fields."""
+    changed = False
+    for section, (field, name_key, names) in _LEGACY_EXAMPLES.items():
+        cfg = data.get(section)
+        if not isinstance(cfg, dict) or not isinstance(cfg.get(field), list):
+            continue
+        pairs = {("premium.noka" + suffix, name) for suffix, name in zip("ABCD", names)}
+        keep = []
+        for row in cfg[field]:
+            if not isinstance(row, dict):
+                keep.append(row)
+                continue
+            pair = (str(row.get("package", "")).strip(), str(row.get(name_key, "")).strip().casefold())
+            if pair not in pairs or any(row.get(k) for k in ("user_id", "userId", "roblox_user_id", "uid")):
+                keep.append(row)
+                continue
+            archive = data.setdefault("_retired_seed_profiles", {}).setdefault(section, [])
+            if row not in archive:
+                archive.append(row)
+            changed = True
+        if len(keep) != len(cfg[field]):
+            cfg[field] = keep
+    return changed
+
+
+DEFAULT_TABS = []
+
 
 DEFAULT_CONFIG = {
     "use_su": True,
@@ -3610,8 +3619,8 @@ DEFAULT_CONFIG = {
 
 DEFAULT_HATCHER_PROFILE = {
     "enabled": True,
-    "package": "premium.nokaA",
-    "hatcher_name": "nomohatch1",
+    "package": "",
+    "hatcher_name": "",
     "server_link": "YOUR_HATCHING_PRIVATE_SERVER_LINK",
     "state_file": "/storage/emulated/0/RobloxClone001/Arceus X/Workspace/nomo_rejoiner/state.json",
 
@@ -3626,32 +3635,7 @@ DEFAULT_HATCHER_PROFILE = {
     "status_when_not_ready": "busy"
 }
 
-DEFAULT_HATCHER_PROFILES = [
-    {
-        **DEFAULT_HATCHER_PROFILE,
-        "package": "premium.nokaA",
-        "hatcher_name": "nomohatch1",
-        "state_file": "/storage/emulated/0/RobloxClone001/Arceus X/Workspace/nomo_rejoiner/state.json",
-    },
-    {
-        **DEFAULT_HATCHER_PROFILE,
-        "package": "premium.nokaB",
-        "hatcher_name": "nomohatch2",
-        "state_file": "/storage/emulated/0/RobloxClone002/Arceus X/Workspace/nomo_rejoiner/state.json",
-    },
-    {
-        **DEFAULT_HATCHER_PROFILE,
-        "package": "premium.nokaC",
-        "hatcher_name": "nomohatch3",
-        "state_file": "/storage/emulated/0/RobloxClone003/Arceus X/Workspace/nomo_rejoiner/state.json",
-    },
-    {
-        **DEFAULT_HATCHER_PROFILE,
-        "package": "premium.nokaD",
-        "hatcher_name": "nomohatch4",
-        "state_file": "/storage/emulated/0/RobloxClone004/Arceus X/Workspace/nomo_rejoiner/state.json",
-    },
-]
+DEFAULT_HATCHER_PROFILES = []
 
 DEFAULT_HATCHER_CONFIG = {
     "auto_pull_exo": True,
@@ -3736,19 +3720,14 @@ DEFAULT_HATCHER_CONFIG = {
 
 DEFAULT_BOOSTER_PROFILE = {
     "enabled": True,
-    "package": "premium.nokaA",
-    "booster_name": "nomoboost1",
+    "package": "",
+    "booster_name": "",
     "server_link": "YOUR_BOOSTER_PRIVATE_SERVER_LINK",
     "state_file": "/storage/emulated/0/RobloxClone001/Arceus X/Workspace/nomo_rejoiner/state.json",
     "probe_file": "",
 }
 
-DEFAULT_BOOSTER_PROFILES = [
-    {**DEFAULT_BOOSTER_PROFILE, "package": f"premium.noka{chr(65+i)}",
-     "booster_name": f"nomoboost{i+1}",
-     "state_file": f"/storage/emulated/0/RobloxClone{i+1:03d}/Arceus X/Workspace/nomo_rejoiner/state.json"}
-    for i in range(4)
-]
+DEFAULT_BOOSTER_PROFILES = []
 
 DEFAULT_BOOSTER_CONFIG = {
     "enabled": True,
@@ -5179,8 +5158,8 @@ def load_config():
         if apply_global_template_to_config(cfg, force=True):
             changed = True
 
-    if "tabs" not in cfg or not isinstance(cfg["tabs"], list) or len(cfg["tabs"]) == 0:
-        cfg["tabs"] = DEFAULT_TABS
+    if "tabs" not in cfg or not isinstance(cfg["tabs"], list):
+        cfg["tabs"] = []
         changed = True
 
     for tab in cfg["tabs"]:
@@ -8912,15 +8891,33 @@ def ascension_progress(state):
     return count, count * 10, f"{count + 1}T"
 
 
+def garden_tracker_tabs(cfg):
+    def eligible(tab):
+        return tab.get("enabled", True) and tab.get("package")
+
+    by_package = {t["package"]: t for t in cfg.get("tabs", []) if eligible(t)}
+    # Tracking needs only the state path. Avoid resolving server invites.
+    for profile in hatcher_profiles(load_hatcher_config(), enabled_only=True):
+        tab = dict(profile, user_name=profile.get("hatcher_name"),
+                   stat_file=profile.get("state_file", ""))
+        if eligible(tab):
+            by_package.setdefault(tab["package"], tab)
+    return list(by_package.values())
+
+
 def garden_coin_tracker(cfg):
     path = Path.home() / ".nomo" / "garden-400.json"
     completed = json.loads(path.read_text()) if path.exists() else {}
     if not isinstance(completed, dict):
         raise ValueError("Invalid Garden Coin completion history")
-    tabs = autoexec_tabs(cfg)
+    tabs = garden_tracker_tabs(cfg)
     while True:
         clear()
         print("Garden Coins | Pet 200 + Egg 200 | Last counter readings")
+        if not tabs:
+            print("No enabled accounts. Configure a package or Hatcher profile first.")
+            pause()
+            return
         before = completed.copy()
         rows = []
         progress = []
@@ -8931,8 +8928,9 @@ def garden_coin_tracker(cfg):
             progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True), (cost, WHITE, True)])
             rows.append([(name, WHITE), (balance, CYAN, True), (left, WHITE, True),
                          (status, GREEN if status == "Done" else WHITE), (age, DIM)])
-            if error or source != "-":
-                print(f"{name} • {error or source}")
+            version = (state or {}).get("counter_version") or "unknown"
+            info = error or ("no coin field" if source == "-" else source)
+            print(f"{name} • {info}" if error else f"{name} • {version} • {info}")
         if before != completed:
             _protected_json_atomic_write(path, completed)
         draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
@@ -9483,12 +9481,8 @@ def apply_market_package_template(cfg, tmpl):
     for i, pkg in enumerate(pkgs):
         if i < len(old_tabs) and isinstance(old_tabs[i], dict):
             tab = dict(old_tabs[i])
-        elif i < len(DEFAULT_TABS):
-            tab = json.loads(json.dumps(DEFAULT_TABS[i]))
         else:
-            tab = json.loads(json.dumps(DEFAULT_TABS[-1]))
-            tab["user_name"] = f"account{i+1}"
-            tab["stat_file"] = f"/storage/emulated/0/RobloxClone{str(i+1).zfill(3)}/Arceus X/Workspace/nomo_rejoiner/state.json"
+            tab = _new_tab_for_package(pkg, i)
         tab["package"] = pkg
         new_tabs.append(tab)
     cfg["tabs"] = new_tabs
@@ -9521,11 +9515,9 @@ def apply_hatcher_package_template(hcfg, tmpl):
     for i, pkg in enumerate(pkgs):
         if i < len(old) and isinstance(old[i], dict):
             prof = dict(old[i])
-        elif i < len(DEFAULT_HATCHER_PROFILES):
-            prof = json.loads(json.dumps(DEFAULT_HATCHER_PROFILES[i]))
         else:
-            prof = json.loads(json.dumps(DEFAULT_HATCHER_PROFILE))
-            prof["hatcher_name"] = f"nomohatch{i+1}"
+            prof = dict(DEFAULT_HATCHER_PROFILE)
+            prof["hatcher_name"] = pkg
             prof["state_file"] = f"/storage/emulated/0/RobloxClone{str(i+1).zfill(3)}/Arceus X/Workspace/nomo_rejoiner/state.json"
         prof["package"] = pkg
         new.append(normalize_hatcher_profile(prof, i))
@@ -9570,7 +9562,7 @@ def select_hatcher_package_template(main_cfg=None):
 def reset_packages(cfg):
     cfg["tabs"] = json.loads(json.dumps(DEFAULT_TABS))
     save_config(cfg)
-    print(col("Reset package list to default premium.nokaA-D.", GREEN))
+    print(col("Package list cleared.", GREEN))
     pause()
 
 
@@ -23492,13 +23484,11 @@ def _nomo_start_market_rejoin_original(cfg):
 
 def normalize_booster_profile(prof, idx=0):
     base = dict(DEFAULT_BOOSTER_PROFILE)
-    if idx < len(DEFAULT_BOOSTER_PROFILES):
-        base.update(DEFAULT_BOOSTER_PROFILES[idx])
     if isinstance(prof, dict):
         base.update(prof)
     base["enabled"] = bool(base.get("enabled", True))
-    base["package"] = str(base.get("package") or f"premium.noka{chr(65+idx)}")
-    base["booster_name"] = str(base.get("booster_name") or f"nomoboost{idx+1}")
+    base["package"] = str(base.get("package") or "")
+    base["booster_name"] = str(base.get("booster_name") or base["package"])
     base["server_link"] = str(base.get("server_link") or "")
     base["state_file"] = str(base.get("state_file") or "")
     base["probe_file"] = str(base.get("probe_file") or "")
@@ -23526,9 +23516,7 @@ def load_booster_config():
     if not isinstance(raw, list):
         raw = []
     profiles = [normalize_booster_profile(p, i) for i, p in enumerate(raw)]
-    if not profiles:
-        profiles = [dict(p) for p in DEFAULT_BOOSTER_PROFILES]
-    if profiles != raw:
+    if profiles != cfg.get("boosters"):
         cfg["boosters"] = profiles
         changed = True
     if hatcher_backend_missing(cfg):
@@ -23591,7 +23579,7 @@ def sync_booster_profiles_with_tabs(
                     "package": package,
                     "booster_name": (
                         tab.get("user_name")
-                        or f"nomoboost{index + 1}"
+                        or package
                     ),
                     # Display/backward-compatible field only.
                     # Never read for routing.
@@ -25014,8 +25002,6 @@ HATCHER_PROFILE_KEYS = [
 
 def normalize_hatcher_profile(prof, idx=0):
     base = dict(DEFAULT_HATCHER_PROFILE)
-    if idx < len(DEFAULT_HATCHER_PROFILES):
-        base.update(DEFAULT_HATCHER_PROFILES[idx])
     if isinstance(prof, dict):
         base.update(prof)
 
@@ -25024,8 +25010,8 @@ def normalize_hatcher_profile(prof, idx=0):
             base[k] = v
 
     base["enabled"] = bool(base.get("enabled", True))
-    base["package"] = str(base.get("package", f"premium.noka{chr(65+idx)}") or f"premium.noka{chr(65+idx)}")
-    base["hatcher_name"] = str(base.get("hatcher_name", f"nomohatch{idx+1}") or f"nomohatch{idx+1}")
+    base["package"] = str(base.get("package") or "")
+    base["hatcher_name"] = str(base.get("hatcher_name") or base["package"])
     base["server_link"] = str(base.get("server_link", "") or "")
     base["state_file"] = str(base.get("state_file", "") or "")
 
@@ -25344,9 +25330,6 @@ def load_hatcher_config():
             )
         profiles.append(normalized)
 
-    if not profiles:
-        profiles = [dict(x) for x in DEFAULT_HATCHER_PROFILES]
-        changed = True
 
     if profiles != cfg.get("hatchers"):
         cfg["hatchers"] = profiles
@@ -27444,7 +27427,8 @@ def hatcher_choose_state_file_for_profile(hcfg, idx):
 def hatcher_choose_state_file(hcfg):
     # Backward compatible: choose for first hatcher.
     if "hatchers" not in hcfg or not hcfg["hatchers"]:
-        hcfg["hatchers"] = [dict(DEFAULT_HATCHER_PROFILE)]
+        print("Configure a Hatcher package first.")
+        return
     hatcher_choose_state_file_for_profile(hcfg, 0)
 
 
@@ -33882,19 +33866,11 @@ def doctor_health_menu(cfg):
 def _new_tab_for_package(pkg, position=0):
     hint = _package_clone_number_hint(pkg)
     idx = max(0, int(hint - 1 if hint else (position or 0)))
-    if idx < len(DEFAULT_TABS):
-        tab = json.loads(json.dumps(DEFAULT_TABS[idx]))
-    else:
-        tab = json.loads(json.dumps(DEFAULT_TABS[-1]))
-        clone_no = idx + 1
-        tab["user_name"] = pkg
-        tab["stat_file"] = f"/storage/emulated/0/RobloxClone{clone_no:03d}/Arceus X/Workspace/nomo_rejoiner/state.json"
-    tab["package"] = pkg
-    tab["enabled"] = True
-    if not tab.get("user_name") or str(tab.get("user_name")).startswith(("nomomarket", "nomostock")):
-        tab["user_name"] = pkg
-    return tab
-
+    return {
+        "enabled": True, "package": pkg, "user_name": pkg,
+        "stat_file": f"/storage/emulated/0/RobloxClone{idx+1:03d}/Arceus X/Workspace/nomo_rejoiner/state.json",
+        "restock_link": DEFAULT_RESTOCK_LINK,
+    }
 
 
 def installed_package_table_entries(cfg):

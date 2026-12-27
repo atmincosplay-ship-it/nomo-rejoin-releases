@@ -31,3 +31,18 @@ class CoinTracker(unittest.TestCase):
         state = dict(total_rebirths=40, garden_coins=200, username="A", user_id="1", age=5)
         self.assertEqual(app.ascension_progress(state), (40, 400, "41T"))
         self.assertEqual(app.garden_coin_row({}, state, {})[1:4], (200, 200, "Recent"))
+
+    def test_tracker_ignores_examples_before_deduplication(self):
+        from unittest.mock import patch
+        profiles = [dict(package="free.noka" + suffix, hatcher_name="spirithatch" + suffix)
+                    for suffix in "ABC"]
+        cfg = dict(tabs=[])
+        with patch.object(app, "load_hatcher_config", return_value={}), \
+                patch.object(app, "hatcher_profiles", return_value=profiles):
+            self.assertEqual([t["user_name"] for t in app.garden_tracker_tabs(cfg)],
+                             ["spirithatchA", "spirithatchB", "spirithatchC"])
+            profiles[0]["package"] = "premium.nokaA"
+            self.assertEqual(app.garden_tracker_tabs(cfg)[0]["user_name"], "spirithatchA")
+            cfg["tabs"].append(dict(package="premium.nokaB", user_name="MySeller"))
+            self.assertEqual(app.garden_tracker_tabs(cfg)[0]["user_name"], "MySeller")
+            self.assertEqual(len(cfg["tabs"]), 1)
