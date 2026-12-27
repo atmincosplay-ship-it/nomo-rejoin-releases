@@ -22,3 +22,12 @@ assert(calls == 1)
 env.workspace = {}
 check(19990, nil)
 print("Cooldown checks passed")
+local fundsChunk = assert(source:match("(local priceModule, priceLookupAt.-)local function ascensionCount"))
+env.require = function()
+    return {CalculatePrice = function(self,n) return (n + 5) * 1e12 end}
+end
+local funds = assert(load(fundsChunk .. " return gardenFunds", "funds", "t", env))()
+assert(funds({RebirthData={TotalRebirths=2},Sheckles=6e12})==false)
+assert(funds({RebirthData={TotalRebirths=2},Sheckles=7e12})==true)
+assert(funds({RebirthData={TotalRebirths=2}})==nil)
+print("Funding checks passed")

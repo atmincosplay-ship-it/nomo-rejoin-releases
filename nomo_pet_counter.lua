@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.17 SESSION
+--       v3.18 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.17-session"
+Config.Version = "v3.18-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -930,6 +930,33 @@ local function cooldownSeconds(data)
     return math.max(0, math.ceil(last + resetSeconds - math.floor(server)))
 end
 
+-- Read the same price as the confirmation screen. Never block the heartbeat on require.
+local priceModule, priceLookupAt, priceLoading
+local function gardenFunds(data)
+    local r = type(data) == "table" and data.RebirthData
+    if type(r) ~= "table" or type(r.TotalRebirths) ~= "number" or type(data.Sheckles) ~= "number" then return nil end
+    if not priceModule and not priceLoading and (not priceLookupAt or os.clock() - priceLookupAt >= 30) then
+        priceLookupAt, priceLoading = os.clock(), true
+        task.spawn(function()
+            local ok, mod = pcall(function()
+                local folder = ReplicatedStorage:FindFirstChild("Modules")
+                local source = folder and folder:FindFirstChild("RebirthShared")
+                if source then return require(source) end
+            end)
+            if ok and type(mod) == "table" then priceModule = mod end
+            priceLoading = false
+        end)
+    end
+    if not priceModule then return nil end
+    local ok, price = pcall(function()
+        return priceModule:CalculatePrice(r.TotalRebirths, LocalPlayer)
+    end)
+    if ok and type(price) == "number" and price > 0 and price < math.huge and data.Sheckles >= 0 then
+        return data.Sheckles >= price
+    end
+    return nil
+end
+
 local function ascensionCount(data)
     local r = type(data) == "table" and data.RebirthData
     if type(r) ~= "table" then return nil end
@@ -990,7 +1017,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenBalance(data)
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenFunds(data), gardenBalance(data)
 end
 
 --========================================================--
@@ -1268,7 +1295,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details, ascensions, cooldown, coins, coinSource = pcall(function()
+    local okCount, a, b, c, details, ascensions, cooldown, funded, coins, coinSource = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -1340,6 +1367,7 @@ local function buildState()
         garden_coin_source = coinSource,
         total_rebirths = ascensions,
         ascension_cooldown = cooldown,
+        garden_funded = funded,
         divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,

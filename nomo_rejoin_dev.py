@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.199"
+__version__ = "V4.81.200"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8603,6 +8603,7 @@ def read_state(tab):
             "garden_coin_source": data.get("garden_coin_source"),
             "total_rebirths": data.get("total_rebirths"),
             "ascension_cooldown": data.get("ascension_cooldown"),
+            "garden_funded": data.get("garden_funded"),
             "age": age,
             "ts": state_ts,
             "write_seq": int(data.get("write_seq", 0) or 0),
@@ -8852,6 +8853,7 @@ MAIN_MENU_ITEMS = [
     ("21", "Doctor"),
     ("22", "Cloud only - EXO + Market uploads (no rejoin)"),
     ("23", "Garden Coin tracker (400 target)"),
+    ("24", "Ascension rotation (one package at a time)"),
     ("0",  "Exit"),
 ]
 
@@ -8921,6 +8923,167 @@ def garden_tracker_tabs(cfg):
     return list(by_package.values())
 
 
+def _rotation_identity(tab, state):
+    if not state:
+        return ""
+    name = str(tab.get("user_name") or "").strip().casefold()
+    uid = str(state.get("user_id") or "")
+    if not name or name != str(state.get("username") or "").strip().casefold():
+        return ""
+    if not uid.isdecimal() or int(uid) <= 0:
+        return ""
+    expected = tab.get("user_id") or tab.get("roblox_user_id")
+    return uid if not expected or str(expected) == uid else ""
+
+
+def _rotation_result(state, baseline, completed):
+    """Return a status and absolute next check, or None while awaiting evidence."""
+    uid = str(state["user_id"])
+    coins, count, seconds = (state.get(k) for k in ("garden_coins", "total_rebirths", "ascension_cooldown"))
+    if completed.get(uid) or (type(coins) is int and coins >= 400):
+        completed[uid] = True
+        return "Done", 0
+    if any(type(v) is not int or v < 0 for v in (coins, count, seconds)):
+        return None
+    if seconds:
+        verified = (baseline and count == baseline[0] + 1 and coins == baseline[1] + 10)
+        return ("Verified +10" if verified else "Cooldown"), state["ts"] + seconds + 60
+    if state.get("garden_funded") is False:
+        return "Low funds", now() + 86400
+    return None
+
+
+def _rotation_visit(tab, cfg, completed, previous):
+    pkg = tab["package"]
+    if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+        raise ValueError(f"{pkg} is running or unverified. Close it before starting rotation.")
+    started = now()
+    uid = _rotation_identity(tab, previous)
+    baseline = None
+    if uid and all(type(previous.get(k)) is int for k in ("total_rebirths", "garden_coins")):
+        baseline = previous["total_rebirths"], previous["garden_coins"]
+    print(f"Opening {pkg} • {tab['user_name']} • waiting for a fresh garden report", flush=True)
+    try:
+        ok, note = open_roblox(pkg, DEFAULT_RESTOCK_LINK, cfg, soft=True, require_stop=False,
+                               reason="ascension rotation")
+        if not ok:
+            print("Launch failed", note)
+            return "Launch failed", now() + 900
+        deadline = time.monotonic() + 120
+        waiting = False
+        while time.monotonic() < deadline:
+            if not _rejoin_only_sleep(5):
+                return "Stopped", 0
+            state, err = read_state(tab)
+            if err or not state or state["ts"] <= started or not 0 <= state["age"] <= 30:
+                continue
+            actual = _rotation_identity(tab, state)
+            if not actual or (uid and actual != uid):
+                return "Check account", 0
+            uid = actual
+            if (str(state.get("place_id")) != "126884695634066" or not state.get("job_id")
+                    or state.get("disconnected")):
+                continue
+            result = _rotation_result(state, baseline, completed)
+            if result:
+                return result
+            if not waiting and garden_cooldown(state) == "Clear" and ascension_progress(state)[0] != "-" and type(state.get("garden_coins")) is int:
+                baseline = state["total_rebirths"], state["garden_coins"]
+                waiting = True
+                deadline = time.monotonic() + 90
+                print("Waiting for EXO / Pandora ascension", flush=True)
+        return ("Unconfirmed" if waiting else "No fresh data"), now() + 900
+    finally:
+        if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+            ok, note = force_stop_package(pkg, cfg)
+            if not ok or package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+                raise ValueError(f"Rotation halted. Could not verify {pkg} closed. {note}")
+
+
+def garden_rotation_menu(cfg):
+    global _STOP_REQUESTED
+    import fcntl
+    _STOP_REQUESTED = False
+    tabs = garden_tracker_tabs(cfg)
+    choices = choose_packages_common(dict(cfg, tabs=tabs), "ASCENSION ROTATION", multi=True,
+                                     enabled_only=True, installed_only=True, include_discovered=False,
+                                     configured_only=True)
+    selected = [t for t in tabs if t["package"] in choices]
+    if not selected:
+        return
+    root = Path.home() / ".nomo"
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "rotation.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _run_garden_rotation(cfg, selected, root)
+
+
+def _run_garden_rotation(cfg, tabs, root):
+    history = root / "garden-400.json"
+    schedule = root / "garden-rotation.json"
+    completed, saved = [json.loads(p.read_text()) if p.exists() else {} for p in (history, schedule)]
+    if not isinstance(completed, dict) or not isinstance(saved, dict):
+        raise ValueError("Invalid local rotation history.")
+    queue, rows = {}, []
+    for tab in tabs:
+        pkg = tab["package"]
+        name = str(tab.get("user_name") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", name):
+            raise ValueError(f"Refresh the Roblox username for {pkg} first.")
+        state, _ = read_state(tab)
+        uid = _rotation_identity(tab, state)
+        key = pkg + "/" + name.casefold()
+        record = saved.get(key, {})
+        due = int(record.get("due", 0))
+        status = record.get("status", "Check") if due > now() else "Check"
+        if uid and completed.get(uid):
+            status, due = "Done", 0
+        elif uid and 0 < state["ts"] <= now() and str(state.get("place_id")) == "126884695634066":
+            seconds = state.get("ascension_cooldown")
+            if type(state.get("garden_coins")) is int and state["garden_coins"] >= 400:
+                completed[uid] = True
+                status, due = "Done", 0
+            elif type(seconds) is int and seconds > 0 and state["ts"] + seconds + 60 > now():
+                status, due = "Cooldown", state["ts"] + seconds + 60
+        if status != "Done":
+            queue[key] = (due, tab)
+        rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
+                     (format_age(max(0, due - now())) if due > now() else "-", WHITE)])
+    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg)
+    if not queue:
+        print("All selected accounts reached 400.")
+        _protected_json_atomic_write(history, completed)
+        return
+    print("One at a time. Close selected apps first. EXO / Pandora must handle ascension.")
+    if input("Open and close selected packages automatically? [y/N] ").strip().lower() != "y":
+        return
+    for tab in tabs:
+        if package_alive_status(tab["package"], cfg, fresh=True)[0] != "DEAD":
+            raise ValueError(f"Close {tab['package']} first or check process access.")
+    _protected_json_atomic_write(history, completed)
+    print("Q + Enter to stop. Low funds retry in 24h. Other failures retry in 15m.")
+    while queue and not _rejoin_only_poll_stop():
+        key = min(queue, key=lambda k: queue[k][0])
+        due, tab = queue[key]
+        delay = due - now()
+        if delay > 0:
+            print(f"Next: {tab['user_name']} in {format_age(delay)}", flush=True)
+            if not _rejoin_only_sleep(delay):
+                break
+        previous, _ = read_state(tab)
+        status, due = _rotation_visit(tab, cfg, completed, previous)
+        if status == "Stopped":
+            break
+        print(f"{tab['user_name']} • {status}", flush=True)
+        _protected_json_atomic_write(history, completed)
+        saved[key] = {"due": due, "status": status}
+        _protected_json_atomic_write(schedule, saved)
+        if due:
+            queue[key] = due, tab
+        else:
+            del queue[key]
+
+
 def garden_coin_tracker(cfg):
     path = Path.home() / ".nomo" / "garden-400.json"
     completed = json.loads(path.read_text()) if path.exists() else {}
@@ -8948,13 +9111,15 @@ def garden_coin_tracker(cfg):
                          (status, GREEN if status == "Done" else WHITE), (age, DIM)])
             version = (state or {}).get("counter_version") or "unknown"
             info = error or ("no coin field" if source == "-" else source)
-            print(f"{name} • {info}" if error else f"{name} • {version} • {info}")
+            funded = (state or {}).get("garden_funded") if status != "Mismatch" else None
+            funding = "Enough" if funded is True else "Low" if funded is False else "Unknown"
+            print(f"{name} • {info}" if error else f"{name} • {version} • {info} • Sheckles: {funding}")
         if before != completed:
             _protected_json_atomic_write(path, completed)
         draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
-        print("Done = observed 400 balance. Clear = cooldown expired. R refreshes the timer (counter v3.17).")
+        print("Done = observed 400 balance. Clear = cooldown expired. R refreshes. Funds need counter v3.18.")
         if input("R refresh | Enter back: ").strip().lower() != "r":
             return
 
@@ -34203,7 +34368,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.17 SESSION
+--       v3.18 SESSION
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -34280,7 +34445,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.17-session"
+Config.Version = "v3.18-session"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -35133,6 +35298,33 @@ local function cooldownSeconds(data)
     return math.max(0, math.ceil(last + resetSeconds - math.floor(server)))
 end
 
+-- Read the same price as the confirmation screen. Never block the heartbeat on require.
+local priceModule, priceLookupAt, priceLoading
+local function gardenFunds(data)
+    local r = type(data) == "table" and data.RebirthData
+    if type(r) ~= "table" or type(r.TotalRebirths) ~= "number" or type(data.Sheckles) ~= "number" then return nil end
+    if not priceModule and not priceLoading and (not priceLookupAt or os.clock() - priceLookupAt >= 30) then
+        priceLookupAt, priceLoading = os.clock(), true
+        task.spawn(function()
+            local ok, mod = pcall(function()
+                local folder = ReplicatedStorage:FindFirstChild("Modules")
+                local source = folder and folder:FindFirstChild("RebirthShared")
+                if source then return require(source) end
+            end)
+            if ok and type(mod) == "table" then priceModule = mod end
+            priceLoading = false
+        end)
+    end
+    if not priceModule then return nil end
+    local ok, price = pcall(function()
+        return priceModule:CalculatePrice(r.TotalRebirths, LocalPlayer)
+    end)
+    if ok and type(price) == "number" and price > 0 and price < math.huge and data.Sheckles >= 0 then
+        return data.Sheckles >= price
+    end
+    return nil
+end
+
 local function ascensionCount(data)
     local r = type(data) == "table" and data.RebirthData
     if type(r) ~= "table" then return nil end
@@ -35193,7 +35385,7 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenBalance(data)
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenFunds(data), gardenBalance(data)
 end
 
 --========================================================--
@@ -35471,7 +35663,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details, ascensions, cooldown, coins, coinSource = pcall(function()
+    local okCount, a, b, c, details, ascensions, cooldown, funded, coins, coinSource = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -35543,6 +35735,7 @@ local function buildState()
         garden_coin_source = coinSource,
         total_rebirths = ascensions,
         ascension_cooldown = cooldown,
+        garden_funded = funded,
         divine_known = details ~= nil,
         egg_total = eggTotal,
         eggs = eggs,
@@ -37958,7 +38151,7 @@ def pet_counter_autoexec_source():
 
     return f'''-- NOMO Pet Counter updater/loader
 -- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.17
+-- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.18
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -52658,6 +52851,14 @@ def main():
         if choice is None:
             print(col("Invalid option. Use one of the numbers shown in the menu.", RED))
             time.sleep(1)
+            continue
+
+        if choice == "24":
+            try:
+                garden_rotation_menu(cfg)
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                print("Rotation stopped", exc)
+            pause()
             continue
 
         if choice == "23":
