@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.217"
+__version__ = "V4.81.218"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9131,36 +9131,40 @@ def _rotation_private_plan(tabs, selected, profiles, cfg):
 
 def _rotation_background(pkg, cfg, replacement):
     """Accept a stable taskless replacement only after the account counter goes quiet."""
+    def blocked(reason):
+        print(f"{pkg} background check blocked • {reason}", flush=True)
+        return False
+
     tab = cfg.get("_rotation_tabs", {}).get(pkg)
     if not tab or not replacement:
-        return False
+        return blocked("missing account or PID")
     stamp = None
     for delay in (0, 5, 10, 15, 5):
         if delay and not _rejoin_only_sleep(delay):
             raise ValueError("Rotation stopped during background check.")
         ids, tasks = _rotation_snapshot(dict(cfg, _rotation_peers=[pkg]))[pkg]
         if ids is None:
-            return False
+            return blocked("PID query unavailable")
         if not ids:
             return True
         if ids != replacement or tasks != set():
-            return False
+            return blocked("PID changed or Android task present or unreadable")
         dump = _window_dump(cfg)
         if not re.search(r"Window #\d+ Window\{", dump) or pkg + "/" in dump:
-            return False
+            return blocked("window present or window list unavailable")
         state, error = read_state(tab)
         if (error or not state_timestamp_valid(state) or not _rotation_identity(tab, state)
                 or int(state["ts"]) > now()):
-            return False
+            return blocked("counter missing, invalid or account mismatch")
         current = (state["ts"], state.get("write_seq"), state.get("job_id"))
         if stamp is not None and stamp != current:
-            return False
+            return blocked("counter updated during check")
         stamp = current
         if delay >= 5 and now() - int(state["ts"]) >= 30:
             cfg.setdefault("_rotation_idle", {})[pkg] = (ids, current)
             print(f"{pkg} background PID {sorted(ids)} • no task, window or new heartbeat. Left running.")
             return True
-    return False
+    return blocked("counter still recent")
 
 
 class _RotationConflict(ValueError):
@@ -9186,10 +9190,6 @@ def _rotation_idle_matches(pkg, cfg, ids, tasks):
 def _rotation_preflight(pkg, cfg):
     """Recheck late Android respawns without signalling any running process."""
     status, detail = package_alive_status(pkg, cfg, fresh=True)
-    if status == "UNKNOWN":
-        if not _rejoin_only_sleep(2):
-            raise ValueError("Rotation stopped during process check.")
-        status, detail = package_alive_status(pkg, cfg, fresh=True)
     idle = cfg.get("_rotation_idle", {})
     if status == "DEAD":
         idle.pop(pkg, None)
@@ -9200,7 +9200,7 @@ def _rotation_preflight(pkg, cfg):
     if ids is None or tasks is None:
         return f"{pkg} PID or task query unavailable"
     if tasks:
-        return f"{pkg} active Android task {sorted(tasks)}"
+        return f"{pkg} Android task {sorted(tasks)} present, PID {sorted(ids)} (session unknown)"
     if not ids:
         return f"{pkg} process changed during check"
     if pkg in idle and ids == idle[pkg][0] and _rotation_idle_matches(pkg, cfg, ids, tasks):
@@ -9237,19 +9237,30 @@ def _rotation_check_peers(cfg, targets, before=None):
     return peers
 
 
+def _rotation_ready(pkg, cfg, testing=False):
+    """Retry read-only checks only. A failed launch must never be replayed here."""
+    for delay in (0, 5, 15, 30):
+        if delay:
+            print(f"{pkg} blocked • {reason} • rechecking in {delay}s", flush=True)
+            if not _rejoin_only_sleep(delay):
+                return None, ("Stopped", 0)
+        try:
+            reason = _rotation_preflight(pkg, cfg)
+            if not reason:
+                return _rotation_check_peers(cfg, {pkg}), None
+        except _RotationConflict as exc:
+            reason = str(exc).removeprefix("Rotation halted. ")
+        cfg.get("_rotation_idle", {}).pop(pkg, None)
+    print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry in 5m"), flush=True)
+    return None, ("Deferred", now() + 300)
+
+
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False):
     global _STOP_REQUESTED
     pkg = tab["package"]
-    try:
-        reason = _rotation_preflight(pkg, cfg)
-        if not reason:
-            peers = _rotation_check_peers(cfg, {pkg})
-    except _RotationConflict as exc:
-        reason = str(exc).removeprefix("Rotation halted. ")
-    if reason:
-        cfg.get("_rotation_idle", {}).pop(pkg, None)
-        print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry in 15m"), flush=True)
-        return "Deferred", now() + 900
+    peers, outcome = _rotation_ready(pkg, cfg, testing)
+    if outcome:
+        return outcome
     started = now()
     uid = _rotation_identity(tab, previous)
     baseline = None
@@ -9588,7 +9599,7 @@ def _run_garden_rotation(cfg, tabs, root):
         return
     _rotation_prepare(cfg, tabs)
     _protected_json_atomic_write(history, completed)
-    print("Q + Enter to stop. Low funds retry in 24h. Other failures retry in 15m.")
+    print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
     while queue and not _rejoin_only_poll_stop():
         key = min(queue, key=lambda k: queue[k][0])
         due, tab = queue[key]

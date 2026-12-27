@@ -105,7 +105,8 @@ class Rotation(unittest.TestCase):
                 app, "_rejoin_only_poll_stop", side_effect=[False, False, True]), patch.object(
                 app, "now", return_value=1000), patch.object(app, "_rotation_snapshot",
                 return_value={"free.nokaB": ({"23"}, {"32"})}), patch.object(
-                app, "package_alive_status", side_effect=[("ALIVE", ""), ("DEAD", ""), ("DEAD", "")]), patch.object(
+                app, "package_alive_status", side_effect=[("ALIVE", "")]*4 + [("DEAD", "")]*2), patch.object(
+                app, "_rejoin_only_sleep", return_value=True) as wait, patch.object(
                 app, "open_roblox", return_value=(False, "offline")) as launch, patch.object(
                 app, "force_stop_package") as stop:
             app._run_garden_rotation({}, tabs, Path(folder))
@@ -113,7 +114,8 @@ class Rotation(unittest.TestCase):
             self.assertEqual(launch.call_args.args[0], "free.nokaC")
             stop.assert_not_called()
             saved = json.loads((Path(folder) / "garden-rotation.json").read_text())
-            self.assertEqual(saved["free.nokaB/bob"], {"status":"Deferred", "due":1900})
+            self.assertEqual(saved["free.nokaB/bob"], {"status":"Deferred", "due":1300})
+            self.assertEqual([c.args[0] for c in wait.call_args_list], [5, 15, 30])
 
     def test_completion_and_cooldown_skip(self):
         with TemporaryDirectory() as folder, patch("builtins.input",return_value="y"), \

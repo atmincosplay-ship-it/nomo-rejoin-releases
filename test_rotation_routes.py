@@ -88,13 +88,20 @@ class Replacement(TestCase):
         for status in ("ALIVE", "UNKNOWN"):
             with patch.object(app, "package_alive_status", return_value=(status, "")), patch.object(
                     app, "open_roblox") as launch, patch.object(app, "force_stop_package") as stop:
-                self.assertEqual(app._rotation_visit(Routes.tab, self.cfg, {}, None), ("Deferred", 1800000940))
+                self.assertEqual(app._rotation_visit(Routes.tab, self.cfg, {}, None), ("Deferred", 1800000340))
                 launch.assert_not_called()
                 stop.assert_not_called()
 
     def test_transient_query_retried(self):
         with patch.object(app, "package_alive_status", side_effect=[("UNKNOWN", ""), ("DEAD", "")]):
-            self.assertEqual(app._rotation_preflight(self.pkg, self.cfg), "")
+            self.assertEqual(app._rotation_ready(self.pkg, self.cfg), ({}, None))
+
+    def test_stop_during_recheck(self):
+        with patch.object(app, "package_alive_status", return_value=("UNKNOWN", "")), patch.object(
+                app, "_rejoin_only_sleep", return_value=False), patch.object(app, "open_roblox") as launch:
+            self.assertEqual(app._rotation_visit(Routes.tab, self.cfg, {}, None), ("Stopped", 0))
+            launch.assert_not_called()
+
 
     def test_block_task_unreadable_or_different_process(self):
         for ids, tasks in [({"8265"}, {"12"}), ({"8265"}, None), (None, None), ({"1"}, set())]:
