@@ -47,3 +47,26 @@ class InviteSetup(unittest.TestCase):
         self.generate.return_value = (self.item, "")
         self.assertFalse(app._invite_found(self.setup_link()))
         self.assertFalse(app._dashboard_experience_url({"server_link":"roblox://placeId=33&accessCode=app"}))
+
+    def test_owned_list_without_owner_and_blank_link(self):
+        server = dict(id=11, accessCode="app", rootPlaceId=33, link=None)
+        with patch.object(app, "_roblox_json_request", return_value=({"data":[server]}, "", {})):
+            self.item = app.fetch_owned_private_servers("test", "33", "44", "22")[0][0]
+        self.fresh.return_value = app._normalize_private_server_item(server)
+        self.assertEqual(self.setup_link()["link_code"], "new")
+        self.generate.assert_called_once()
+
+    def test_place_list_or_saved_owner_is_insufficient(self):
+        server = dict(id=11, accessCode="app", rootPlaceId=33, link="")
+        replies = [(None,"failed",{}), (None,"failed",{}), ({"data":[server]},"",{})]
+        with patch.object(app, "_roblox_json_request", side_effect=replies):
+            self.item = app.fetch_owned_private_servers("test","33","44","22")[0][0]
+        self.fresh.return_value = app._normalize_private_server_item(server)
+        self.setup_link(dict(id="11",owner_id="22"))
+        self.generate.assert_not_called()
+
+    def test_owned_list_conflicting_metadata(self):
+        self.item.update(owned_list_uid="22")
+        self.fresh.return_value = dict(self.item,owner_id="99",raw={"link":None})
+        self.setup_link()
+        self.generate.assert_not_called()

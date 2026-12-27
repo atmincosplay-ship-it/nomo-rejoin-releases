@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.186"
+__version__ = "V4.81.187"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -38952,7 +38952,7 @@ def _normalize_private_server_item(item):
         "vipServerId", "privateServerId", "serverId", "id"
     ))
     link_code = _first_value(item, (
-        "privateServerLinkCode", "linkCode", "joinCode", "privateServerCode"
+        "privateServerLinkCode", "vipServerLinkCode", "linkCode", "joinCode", "privateServerCode"
     ))
     access_code = _first_value(item, (
         "accessCode", "reservedServerAccessCode"
@@ -39094,12 +39094,13 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
                 errors.append(err)
                 break
             for item in _private_server_items_from_response(data):
-                # The first two endpoints are explicitly "my" servers. The place
-                # endpoint can contain invited servers, so filter by owner when it
-                # exposes an owner id.
-                if "games/" in endpoint and user_id and item.get("owner_id"):
-                    if str(item.get("owner_id")) != str(user_id):
-                        continue
+                # Preserve provenance only for the authenticated owner's list.
+                # The place listing can include servers the caller merely joined.
+                if user_id and item.get("owner_id") and str(item["owner_id"]) != str(user_id):
+                    continue
+                if (user_id and item.get("id") and "/my-private-servers?" in endpoint
+                        and item["raw"].get("isOwner") is not False):
+                    item["owned_list_uid"] = str(user_id)
                 dedupe = item.get("id") or item.get("link_code") or item.get("access_code")
                 if dedupe in seen:
                     continue
@@ -39339,12 +39340,22 @@ def _setup_owned_invite(cookie, item, saved, uid, place, created=False):
     current = _merge_private_server_item(item, fresh, prefer_extra=True)
     if _invite_found(current):
         return current, "Existing invite retrieved"
-    if str(current.get("owner_id") or "") != owner:
-        return current, "Invite skipped: unconfirmed owner"
     raw = fresh.get("raw") or {}
-    fields = ("privateServerLinkCode", "linkCode", "joinCode", "privateServerCode")
+    if raw.get("isOwner") is False or item.get("raw", {}).get("isOwner") is False:
+        return current, "Invite skipped: ownership denied"
+    if not (str(current.get("owner_id") or "") == owner or item.get("owned_list_uid") == owner
+            or raw.get("isOwner") is True or created):
+        return current, "Invite skipped: unconfirmed owner"
+    fields = ("privateServerLinkCode", "vipServerLinkCode", "linkCode", "joinCode", "privateServerCode")
     def empty(data):
-        return isinstance(data, dict) and any(k in data and data[k] in (None, "") for k in fields)
+        if not isinstance(data, dict):
+            return False
+        codes = [data[k] for k in fields if k in data]
+        if codes:
+            return all(value in (None, "") for value in codes)
+        # Some versions represent an ungenerated invitation as a blank URL.
+        links = [data[k] for k in ("link", "privateServerLink") if k in data]
+        return bool(links) and all(value in (None, "") for value in links)
     missing = empty(raw) or empty(raw.get("permissions"))
     if not missing and not created:
         permissions, err = fetch_private_server_permissions_raw(cookie, sid)
@@ -39355,11 +39366,13 @@ def _setup_owned_invite(cookie, item, saved, uid, place, created=False):
             return current, "Invite unchanged: permissions mismatch"
         if _invite_found(extra):
             return _merge_private_server_item(current, extra), "Existing invite retrieved"
-        if not empty(permissions):
+        if not (empty(permissions) or empty(permissions.get("permissions"))):
             return current, "Invite unchanged: Roblox omitted invite status"
     generated, err = refresh_private_server_join_code(cookie, sid)
     if not _invite_found(generated) or not matches(generated):
-        return current, "Invite unavailable: Roblox did not confirm a new invite"
+        status = re.match(r"HTTP [0-9]{3}", str(err or ""))
+        detail = status.group() if status else "no invite returned"
+        return current, f"Invite request unconfirmed ({detail})"
     return _merge_private_server_item(current, generated), "Private invitation generated"
 
 
@@ -40629,7 +40642,7 @@ def auto_fetch_private_servers(
                     or str(existing.get("id")) == str(saved_item.get("id"))
                 )
                 if same_server:
-                    existing = _merge_private_server_item(existing, saved_item)
+                    existing = _merge_private_server_item(existing, dict(saved_item, owner_id=""))
             usable = existing
             if usable.get("link_code") or usable.get("access_code"):
                 print(col("Owned server found; Roblox omitted its join code, reusing the saved local code.", YELLOW))
@@ -40802,6 +40815,7 @@ def auto_fetch_private_servers(
             results.append((pkg, f"WRONG PLACE {actual_place_id}"))
             continue
         usable, invite_note = _setup_owned_invite(cookie, usable, saved_item, user_id, place_id, created)
+        profile["invite_setup_note"] = invite_note
         print(col(invite_note, CYAN))
         owner_note = str(usable.get("owner_id") or "-")
         root_note = str(usable.get("root_place_id") or "-")
@@ -40915,7 +40929,7 @@ def auto_fetch_private_servers(
         else:
             action = f"{base_action} + FRIENDS / NO JOIN CODE" if friends_ok else f"{base_action} / NO JOIN CODE / FRIENDS FAILED"
             print(col("Existing server kept; Roblox returned no join code. No duplicate create was attempted.", YELLOW))
-        results.append((pkg, action))
+        results.append((pkg, f"{action} | {invite_note}"))
 
     if changed:
         save_hatcher_config(hcfg)
@@ -45257,10 +45271,13 @@ def diagnose_hatcher_private_server_proof(cfg=None):
         ["Saved route", short_link(saved_link) or "-"],
         ["Saved share", short_link(browser_link) or "-"],
         ["Launch route", short_link(launch_route) or "-"],
-        ["Saved share code", saved_share_code or "-"],
-        ["Saved link code", saved_link_code or "-"],
+        ["Saved share code", "present" if saved_share_code else "-"],
+        ["Saved link code", "present" if saved_link_code or profile.get("private_server_link_code") else "-"],
+        ["Last invite setup", profile.get("invite_setup_note") or "No result recorded"],
+        ["Dashboard link", "Share" if _dashboard_share_url(profile) else
+         "Experience" if _dashboard_experience_url(profile) else "App only" if saved_link else "None"],
         ["Launch kind", launch_kind],
-        ["Launch code", launch_code],
+        ["Launch code", "present" if launch_code != "-" else "-"],
     ]
 
     metadata = None
