@@ -114,11 +114,20 @@ class Rotation(unittest.TestCase):
     def test_prepare_while_running(self):
         tabs = [self.tab, {"package":"free.nokaB"}, {"package":"free.nokaC"}]
         dead, alive = ("DEAD",""), ("ALIVE","")
-        with patch.object(app,"package_alive_status",side_effect=[alive,dead,alive,dead,dead,dead]), \
+        with patch.object(app,"package_alive_status",side_effect=[alive,dead,alive,dead,dead,dead,dead,dead]), \
                 patch.object(app,"force_stop_package",return_value=(True,"")) as stop:
             app._rotation_prepare({},tabs)
             self.assertEqual([c.args[0] for c in stop.call_args_list], ["free.nokaA","free.nokaC"])
 
+    def test_prepare_retries_selected_package(self):
+        alive, dead = ("ALIVE", ""), ("DEAD", "")
+        with patch.object(app.time, "sleep"), patch.object(
+                app, "package_alive_status", side_effect=[alive]*4 + [dead]), patch.object(
+                app, "force_stop_package", return_value=(True, "")) as stop:
+            app._rotation_prepare({}, [{"package": "free.nokaC"}])
+            self.assertEqual([c.args[0] for c in stop.call_args_list], ["free.nokaC"] * 2)
+
+    @patch.object(app.time, "sleep", lambda _: None)
     def test_prepare_unknown_or_respawn(self):
         with patch.object(app,"package_alive_status",side_effect=[("ALIVE",""),("UNKNOWN","")]), \
                 patch.object(app,"force_stop_package") as stop:
@@ -127,7 +136,7 @@ class Rotation(unittest.TestCase):
             stop.assert_not_called()
         with patch.object(app,"package_alive_status",return_value=("ALIVE","")), \
                 patch.object(app,"force_stop_package",return_value=(True,"")):
-            with self.assertRaisesRegex(ValueError,"stayed closed"):
+            with self.assertRaisesRegex(ValueError,"still running"):
                 app._rotation_prepare({},[self.tab])
 
     def test_immediate_report(self):

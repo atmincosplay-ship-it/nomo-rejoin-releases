@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.206"
+__version__ = "V4.81.207"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9095,10 +9095,9 @@ def _rotation_prepare(cfg, tabs):
             raise ValueError(f"Cannot verify {pkg}. Check process access. {note}")
     for pkg in running:
         print(f"Closing {pkg}...", flush=True)
-        ok, note = force_stop_package(pkg, cfg)
-        if not ok:
-            raise ValueError(f"Could not close {pkg}. {note}")
-    if running:
+        _rotation_close(pkg, cfg)
+    # Earlier packages may restart while later ones are closing.
+    if running and len(tabs) > 1:
         for tab in tabs:
             pkg = tab["package"]
             if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
