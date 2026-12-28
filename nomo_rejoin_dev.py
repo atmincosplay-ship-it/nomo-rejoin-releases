@@ -2402,7 +2402,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.229"
+__version__ = "V4.81.230"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -45195,6 +45195,17 @@ def cookie_import_mode_entries(cfg, mode=None):
     return rows
 
 
+def _package_username_cell(package, entry):
+    if not isinstance(entry, dict):
+        return ("-", DIM)
+    # A name from a previous import can still be present when the latest
+    # supplied record had no username. Do not attribute it to the new account.
+    name = _usable_detected_username(entry.get("last_import_name", entry.get("username")))
+    if name != package and re.fullmatch(r"[A-Za-z0-9_]{1,20}", name):
+        return (name, GREEN)
+    return ("Imported", YELLOW) if entry.get("last_import") else ("-", DIM)
+
+
 def choose_cookie_package_for_mode(cfg, mode):
     entries = cookie_import_mode_entries(cfg, mode)
     if not entries:
@@ -45206,22 +45217,25 @@ def choose_cookie_package_for_mode(cfg, mode):
 
     clear()
     banner(f"LOGIN COOKIE: {str(mode).upper()} PACKAGE", cfg)
+    saved = _cookie_cache_read()
     rows = []
     for index, item in enumerate(entries, 1):
         rows.append([
             (str(index), CYAN),
             (short_pkg(item["package"]), WHITE),
-            (item["username"], WHITE),
+            (item["username"] if item["username"] != item["package"] else "-", WHITE),
+            _package_username_cell(item["package"], saved.get(item["package"])),
         ])
+    del saved
     draw_table(
-        ["No", "Package", "Configured account"],
+        ["No", "Package", "Configured", "Username"],
         rows,
-        [3, 13, 22],
+        [3, 13, 20, 20],
         cfg,
     )
     print("")
     print(col(
-        "This selector follows the active role, not the Market tab list.",
+        "Username shows saved data only. Imported = name unknown. - = no saved name.",
         DIM,
     ))
     drain_stdin()
@@ -45258,6 +45272,7 @@ def _import_cookie_menu_impl(cfg, locked_mode):
         current["cookie"] = cookie
         current["username"] = username or current.get("username", pkg)
         current["last_import"] = time.time()
+        current["last_import_name"] = username or ""
         if password:
             current["password"] = password
         cache[pkg] = current
@@ -45434,36 +45449,39 @@ def _import_cookie_menu_impl(cfg, locked_mode):
             return
 
         if ch == "1":
-            pkg = choose_cookie_package_for_mode(cfg, locked_mode)
-            if not pkg:
-                continue
+            while True:
+                pkg = choose_cookie_package_for_mode(cfg, locked_mode)
+                if not pkg:
+                    break
 
-            print(col(f"[+] Selected: {pkg}", GREEN))
-            cookie_input = input("Enter cookie: ").strip()
-            if not cookie_input:
-                print("No cookie provided.")
+                print(col(f"[+] Selected: {pkg}", GREEN))
+                cookie_input = input("Enter cookie: ").strip()
+                if not cookie_input:
+                    print("No cookie provided.")
+                    pause()
+                    continue
+
+                username, password, cookie = parse_cookie_line(clean_cookie(cookie_input))
+                if not cookie:
+                    print(col("Could not parse cookie.", RED))
+                    pause()
+                    continue
+
+                if len(cookie) < 500 or not cookie.startswith(("_|WARNING", "_WARNING", "__|WARNING")):
+                    print(col("Parsed cookie does not look like a full Roblox cookie.", YELLOW))
+
+                ok, msg = inject_with_first_launch(pkg, cookie)
+                if ok:
+                    cache = load_cache()
+                    save_imported_cookie(cache, pkg, cookie, username, password)
+                    write_cache(cache)
+                    print(col(f"Cookie injected into {pkg}", GREEN))
+                    print(col(f"  {msg}", DIM))
+                else:
+                    print(col(f"Injection failed: {msg}", RED))
                 pause()
                 continue
 
-            username, password, cookie = parse_cookie_line(clean_cookie(cookie_input))
-            if not cookie:
-                print(col("Could not parse cookie.", RED))
-                pause()
-                continue
-
-            if len(cookie) < 500 or not cookie.startswith(("_|WARNING", "_WARNING", "__|WARNING")):
-                print(col("Parsed cookie does not look like a full Roblox cookie.", YELLOW))
-
-            ok, msg = inject_with_first_launch(pkg, cookie)
-            if ok:
-                cache = load_cache()
-                save_imported_cookie(cache, pkg, cookie, username, password)
-                write_cache(cache)
-                print(col(f"Cookie injected into {pkg}", GREEN))
-                print(col(f"  {msg}", DIM))
-            else:
-                print(col(f"Injection failed: {msg}", RED))
-            pause()
             continue
 
         if ch == "2":
