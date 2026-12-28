@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.251 — Option 7: saved export status, explicit cached-session API refresh, and game-state fallback.
 # V4.81.177 — Option 7: cached account status and read-only refresh.
 # V4.81.176 — Filter EXO installs to installed profiles and verify per-account team overlays.
 # V4.81.175 — Option 17 → 10 cloud EXO pull and install preview.
@@ -2404,7 +2405,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.177"
+__version__ = "V4.81.251"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -41124,8 +41125,137 @@ def _option7_saved_status(rt_tab, hold, stamp, unavailable=False):
     return ("Unknown", 0) if unavailable or rt.get("manual_login_needed") else ("Not checked", 0)
 
 
-def _option7_status_snapshot(entries):
-    """Read persisted package status only; no cookie, network or session calls."""
+def _option7_auth_cache_path():
+    return BASE_DIR / "option7_account_status.json"
+
+
+def _option7_read_auth_status():
+    data, error = _protected_json_parse_dict(_option7_auth_cache_path())
+    if data is None and error != "missing":
+        data, _ = _protected_json_parse_dict(_protected_json_backup_path(_option7_auth_cache_path()))
+    return data or {}
+
+
+def _option7_auth_label(info, expected):
+    """Keep a generic 403 ambiguous rather than guessing CAPTCHA or Invalid."""
+    if not isinstance(info, dict):
+        return "Unknown"
+    if info.get("valid") is True:
+        name = str(info.get("username") or "").strip()
+        return "Valid" if name and name.casefold() == expected.casefold() else "Unknown"
+    status = str(info.get("status") or "").strip().lower()
+    if status == "challenge/invalid":
+        return "Chal/Invalid"
+    if status == "invalid/expired":
+        return "Invalid"
+    return "Unknown"
+
+
+def _option7_record_auth(records, package, username, info, stamp):
+    """Store status metadata only, never the session credential or raw API reply."""
+    username = str(username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", username):
+        return
+    records[package] = {"username": username, "status": _option7_auth_label(info, username),
+                        "checked_at": stamp}
+
+
+def _option7_refresh_cached_auth(entries):
+    """Explicit refresh using only existing cache entries and the Option 2 GET helper."""
+    sessions, _ = _protected_json_parse_dict(COOKIE_CACHE)
+    sessions = sessions or {}
+    records = _option7_read_auth_status()
+    checked = 0
+    skipped = 0
+    for entry in entries:
+        pkg, username = entry["package"], str(entry.get("username") or "").strip()
+        session = sessions.get(pkg)
+        if (not isinstance(session, dict)
+                or not username
+                or str(session.get("username") or "").strip().casefold() != username.casefold()
+                or not session.get("cookie")):
+            skipped += 1
+            continue
+        print(col(f"Checking {short_pkg(pkg)} ({username})...", DIM))
+        try:
+            info = get_roblox_user_info(session["cookie"])
+        except Exception:
+            info = None
+        _option7_record_auth(records, pkg, username, info, now())
+        checked += 1
+    if checked and not _protected_json_write_dict(_option7_auth_cache_path(), records):
+        print(col("Could not save account status cache.", YELLOW))
+    print(col(f"Checked: {checked}; no matching cached session: {skipped}.", DIM))
+    return records
+
+
+def _option7_state_observation(entry, profiles, stamp, stale_seconds):
+    """Return last fresh, username-matched game-state evidence; no session actions."""
+    package = entry.get("package")
+    username = str(entry.get("username") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", username):
+        return None
+    if username.casefold() == str(package or "").casefold():
+        return None
+
+    paths = set()
+    for profile in profiles:
+        if not isinstance(profile, dict) or profile.get("package") != package:
+            continue
+        name = str(profile.get("user_name") or profile.get("username")
+                   or profile.get("hatcher_name") or profile.get("booster_name") or "")
+        if name.casefold() != username.casefold():
+            continue
+        raw = str(profile.get("stat_file") or profile.get("state_file") or "").strip()
+        if raw:
+            path = Path(raw)
+            for folder in _state_folder_candidates(path.parent):
+                paths.add(folder / f"{_sanitize_state_name(username)}_state.json")
+                paths.add(folder / path.name)
+        if is_delta_global_tab(profile):
+            exact = delta_global_state_path(username)
+            if exact is not None:
+                paths.add(exact)
+
+    best = None
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            state = _read_state_json_stable(path)
+            if not isinstance(state, dict):
+                continue
+            # Never accept read_state's configured-name fallback as proof of identity.
+            if str(state.get("username") or "").strip().casefold() != username.casefold():
+                continue
+            ts = _option7_timestamp(state.get("ts"), stamp)
+            if not ts or stamp - ts > stale_seconds:
+                continue
+            state = dict(state)
+            state["age"] = stamp - ts
+            state["disconnected"] = any(bool(state.get(k)) for k in (
+                "disconnected", "is_disconnected", "disconnect_detected", "kicked",
+            ))
+            if state_login_challenge_detail(state):
+                label = "Captcha"
+            elif state["disconnected"] or state_disconnect_ui(state):
+                label = "Unknown"
+            elif str(state.get("job_id") or state.get("JobId") or "").strip():
+                label = "In game"
+            else:
+                label = "Unknown"
+            candidate = (label, ts)
+            # Restrictive evidence wins equal-timestamp ties.
+            priority = {"In game": 0, "Unknown": 1, "Captcha": 2}
+            if best is None or (ts, priority[label]) > (best[1], priority[best[0]]):
+                best = candidate
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            continue
+    return best
+
+
+def _option7_status_snapshot(entries, cfg=None, auth_records=None):
+    """Read persisted auth and game-state evidence; no cookie, API or session calls."""
     stamp = now()
     data, error = _nomo_parse_dict_file(NOMO_FILE)
     unavailable = data is None and error != "missing"
@@ -41144,12 +41274,55 @@ def _option7_status_snapshot(entries):
         unavailable = True
         holds, _ = _protected_json_parse_dict(_protected_json_backup_path(_CAPTCHA_HOLD_FILE))
     holds = holds or {}
-    return {
-        e["package"]: _option7_saved_status(
-            runtime.get(e["package"]), holds.get(e["package"]), stamp, unavailable,
-        )
-        for e in entries
-    }
+
+    cfg = cfg if isinstance(cfg, dict) else {}
+    profiles = [e.get("tab") for e in entries]
+    for section, key, legacy in (
+        ("hatcher", "hatchers", HATCHER_CONFIG_FILE),
+        ("booster", "boosters", BOOSTER_CONFIG_FILE),
+    ):
+        source = (data or {}).get(section)
+        if source is None and data is None:
+            source, _ = _nomo_parse_dict_file(legacy)
+        if isinstance(source, dict) and isinstance(source.get(key), list):
+            profiles.extend(source[key])
+
+    try:
+        stale_seconds = max(1, min(180, int(cfg.get("state_stale_seconds", 180))))
+    except (ValueError, TypeError, OverflowError):
+        stale_seconds = 180
+    # A repeated configured username cannot establish package-local identity.
+    username_counts = {}
+    for e in entries:
+        name = str(e.get("username") or "").casefold()
+        username_counts[name] = username_counts.get(name, 0) + 1
+
+    result = {}
+    if auth_records is None:
+        auth_records = _option7_read_auth_status()
+    for e in entries:
+        pkg = e["package"]
+        status, ts = _option7_saved_status(runtime.get(pkg), holds.get(pkg), stamp, unavailable)
+        if (status in ("Not checked", "Unknown")
+                and username_counts.get(str(e.get("username") or "").casefold()) == 1):
+            observed = _option7_state_observation(e, profiles, stamp, stale_seconds)
+            if observed and observed[1] >= ts:
+                status, ts = observed
+        record = auth_records.get(pkg)
+        if isinstance(record, dict) and (
+            str(record.get("username") or "").casefold() == str(e.get("username") or "").casefold()
+        ):
+            api_label = record.get("status")
+            api_ts = _option7_timestamp(record.get("checked_at"), stamp)
+            if api_ts and api_label in ("Valid", "Invalid", "Chal/Invalid", "Unknown"):
+                # A usable cookie or an ambiguous 403 does not disprove a specific
+                # existing moderation / verification observation.
+                if status not in ("Face Lock", "Banned", "Captcha") and (
+                    api_ts >= ts or status in ("In game", "Not checked")
+                ):
+                    status, ts = api_label, api_ts
+        result[pkg] = (status, ts)
+    return result
 
 
 def _draw_option7_account_table(cfg, entries, snapshot, picker=False):
@@ -41157,15 +41330,16 @@ def _draw_option7_account_table(cfg, entries, snapshot, picker=False):
     if not entries:
         print(col("No installed packages found.", YELLOW))
         return
-    labels = {"Valid": GREEN, "Invalid": RED, "Face Lock": RED,
+    labels = {"Valid": GREEN, "In game": GREEN, "Invalid": RED, "Face Lock": RED,
               "Captcha": YELLOW, "Banned": RED, "Unknown": YELLOW,
-              "Not checked": DIM}
+              "Chal/Invalid": YELLOW, "Not checked": DIM}
     # At 48 columns, use short date/time labels; wider terminals show both.
     width = term_width(cfg)
     long_time = width >= 60
     time_width = 11 if long_time else 5
     num_width = 3 if picker else 2
-    available = width - (16 + num_width + 11 + time_width)
+    status_width = 12
+    available = width - (16 + num_width + status_width + time_width)
     pkg_width = max(5, min(13, available // 2))
     name_width = max(5, available - pkg_width)
     headers = ["No", "Package", "Username", "Status", "Checked" if long_time else "Seen"]
@@ -41182,9 +41356,10 @@ def _draw_option7_account_table(cfg, entries, snapshot, picker=False):
         rows.append([(number, CYAN), (short_pkg(e["package"]), WHITE),
                      (e.get("username", e["package"]), WHITE),
                      (status, labels.get(status, DIM)), (when, DIM)])
-    draw_table(headers, rows, [num_width, pkg_width, name_width, 11, time_width],
+    draw_table(headers, rows, [num_width, pkg_width, name_width, status_width, time_width],
                cfg, identities=[e.get("tab") or e for e in entries])
-    print(col("Saved status by package; account changes may make it stale.", DIM))
+    print(col("Saved auth / game-state results. 5 = check cached sessions.", DIM))
+    print(col("In game = matching heartbeat; Chal/Invalid = ambiguous 403.", DIM))
     if not long_time:
         print(col("Seen: HH:MM today, DD/MM for older records.", DIM))
     if picker:
@@ -41193,7 +41368,7 @@ def _draw_option7_account_table(cfg, entries, snapshot, picker=False):
 
 def cookie_menu(cfg):
     entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
-    account_status = _option7_status_snapshot(entries)
+    account_status = _option7_status_snapshot(entries, cfg)
     refreshed_at = now()
     while True:
         clear()
@@ -41222,7 +41397,16 @@ def cookie_menu(cfg):
         elif ch == "2":
             selected = select_packages_menu(cfg, account_status=account_status)
             if selected:
-                export_cookies_webhook(cfg, selected)
+                records = _option7_read_auth_status()
+                expected = {e["package"]: e["username"] for e in entries}
+                def remember_status(pkg, info):
+                    if pkg in expected:
+                        _option7_record_auth(records, pkg, expected[pkg], info, now())
+                        if not _protected_json_write_dict(_option7_auth_cache_path(), records):
+                            print(col("Could not save account status cache.", YELLOW))
+                export_cookies_webhook(cfg, selected, status_observer=remember_status)
+                account_status = _option7_status_snapshot(entries, cfg, records)
+                refreshed_at = now()
         elif ch == "3":
             url = input("Paste webhook URL (Discord): ").strip()
             if url:
@@ -41234,7 +41418,8 @@ def cookie_menu(cfg):
             test_webhook(cfg)
         elif ch == "5":
             entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
-            account_status = _option7_status_snapshot(entries)
+            records = _option7_refresh_cached_auth(entries)
+            account_status = _option7_status_snapshot(entries, cfg, records)
             refreshed_at = now()
         else:
             print("Invalid.")
@@ -45352,7 +45537,7 @@ def get_roblox_user_info(cookie):
         return {"valid": False, "status": f"Error: {str(e)}"}
     
 
-def export_cookies_webhook(cfg, selected_packages=None):
+def export_cookies_webhook(cfg, selected_packages=None, status_observer=None):
     import urllib.request
     import urllib.error
     import random
@@ -45426,6 +45611,12 @@ def export_cookies_webhook(cfg, selected_packages=None):
             info = get_roblox_user_info(cookie)
         else:
             info = {"valid": False, "status": "No cookie"}
+
+        if status_observer is not None:
+            try:
+                status_observer(pkg, info)
+            except Exception:
+                print(col("Could not save status observation.", YELLOW))
 
         username = pkg
         cfg_local = load_config()
