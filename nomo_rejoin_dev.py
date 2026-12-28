@@ -2374,6 +2374,7 @@ import os
 import base64
 import copy
 import functools
+from contextlib import contextmanager
 import re
 import sys
 import json
@@ -2401,7 +2402,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.226"
+__version__ = "V4.81.227"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -5618,7 +5619,9 @@ def _wake_session(tab, cfg, target, runtime):
                 and _rotation_identity(tab, state) and str(state.get("place_id")) == place
                 and _hatcher_session_status(state, place, runtime)[0] in ("Linked", "Reported")
                 and not state.get("disconnected")):
+            log_activity("Window recovery verified by new matching game report", pkg, GREEN)
             return True
+    log_activity("Window recovery unconfirmed after 12s. No matching game report.", pkg, YELLOW)
     return False
 
 
@@ -9608,6 +9611,38 @@ def _focus_existing_task(cfg, pkg, expected=None):
     return True, f"Task {task} focus requested. PID unchanged. Android did not confirm visibility."
 
 
+@contextmanager
+def _rejoin_controller(label):
+    """One interactive watchdog or manual restart per Termux home."""
+    import fcntl
+    try:
+        directory = Path.home() / ".nomo"
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = (directory / "controller.lock").open("a+")
+    except OSError:
+        print("Cannot open NOMO controller lock. Check Termux storage.")
+        yield False
+        return
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.seek(0)
+            owner = handle.read(100).strip() or "another NOMO session"
+            print(f"Busy • {owner} controls rejoin. Stop it before starting {label}.")
+            yield False
+            return
+        except OSError:
+            print("Cannot verify controller ownership. No apps changed.")
+            yield False
+            return
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{label} (PID {os.getpid()})")
+        handle.flush()
+        yield True
+
+
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -9635,23 +9670,26 @@ def garden_rotation_menu(cfg):
             return _garden_refresh(selected, tabs, root / "garden-accounts.json")
         if mode == "n":
             return _rotation_discord_settings(root / "rotation-discord.url")
-        if mode == "w":
+        with _rejoin_controller("Ascension") as owned:
+            if not owned:
+                return
+            if mode == "w":
+                for tab in selected:
+                    print(_rotation_restore_window(cfg, tab["package"]))
+                pause()
+                return
+            profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
+            selected = _rotation_private_plan(tabs, selected, profiles, cfg)
+            cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
+            cfg["_rotation_idle"] = {}
             for tab in selected:
-                print(_rotation_restore_window(cfg, tab["package"]))
-            pause()
-            return
-        profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
-        selected = _rotation_private_plan(tabs, selected, profiles, cfg)
-        cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
-        cfg["_rotation_idle"] = {}
-        for tab in selected:
-            label = "PRIVATE via " + tab["_rotation_host"]
-            print(f"{tab['package']} • requested route {label}")
-        print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
-        if mode == "t":
-            _test_garden_rotation(cfg, selected)
-        elif not mode:
-            _run_garden_rotation(cfg, selected, root)
+                label = "PRIVATE via " + tab["_rotation_host"]
+                print(f"{tab['package']} • requested route {label}")
+            print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
+            if mode == "t":
+                _test_garden_rotation(cfg, selected)
+            elif not mode:
+                _run_garden_rotation(cfg, selected, root)
 
 
 def _test_garden_rotation(cfg, tabs):
@@ -50625,25 +50663,40 @@ def _rejoin_only_link(tab, cfg):
 
 
 def _rejoin_only_state(tab):
-    path_text = str(tab.get("stat_file") or tab.get("state_file") or "").strip()
-    if not path_text:
-        return None
-    path = Path(path_text)
-    if not path.exists() or not path.is_file():
+    """Use the same workspace resolution as the other modes, including shared folders."""
+    if not (tab.get("stat_file") or tab.get("state_file")):
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        ts = int(data.get("ts", 0) or 0)
-        if ts <= 0:
+        state, error = read_state(dict(tab, stat_file=tab.get("stat_file") or tab.get("state_file")))
+        if error or not state_timestamp_valid(state) or int(state["ts"]) > now():
             return None
-        return {
-            "ts": ts,
-            "age": max(0, now() - ts),
-            "username": str(data.get("username") or tab.get("user_name") or ""),
-        }
-    except Exception:
+        expected = str(tab.get("user_name") or tab.get("username") or "").strip()
+        uid = str(tab.get("user_id") or tab.get("roblox_user_id") or "")
+        if expected and expected.casefold() != str(state.get("username") or "").strip().casefold():
+            return None
+        if uid and uid != str(state.get("user_id") or ""):
+            return None
+        return dict(state, age=now() - int(state["ts"]))
+    except (OSError, ValueError, TypeError):
         return None
 
+
+def _local_restore_one(candidates, cfg):
+    """Focus at most one hidden task per pass. Never launch or stop a live package."""
+    if not candidates or not cfg.get("minimized_window_detection_enabled", True):
+        return
+    dump = _window_dump(cfg)
+    for tab, item in sorted(candidates, key=lambda pair: pair[1].get("window_wake_at", 0)):
+        pkg = tab["package"]
+        if (not _window_hidden(dump, pkg) or item.get("manual_login_needed")
+                or item.get("face_lock_detected") or item.get("captcha_ui_visible") or is_on_hold(pkg)):
+            continue
+        place = extract_place_id_from_link(_rejoin_only_link(tab, cfg)) or tab.get("expected_place_id")
+        if not place or package_alive_status(pkg, cfg, fresh=True)[0] != "ALIVE":
+            continue
+        resumed = _wake_session(dict(tab, expected_place_id=str(place)), cfg, "local", item)
+        item["status"] = "restored: fresh report" if resumed else "hidden: unconfirmed"
+        return
 
 
 def _rejoin_only_open(tab, cfg, reason, hard=True):
@@ -50758,11 +50811,12 @@ def start_rejoin_only(cfg):
         current_time = now()
         rows = []
         actions = []
+        wake_candidates = []
         use_state = bool(cfg.get("rejoin_only_use_state_heartbeat", False))
         stale_seconds = max(60, int(cfg.get("rejoin_only_stale_seconds", 300) or 300))
         max_state_age = max(stale_seconds, int(cfg.get("rejoin_only_state_max_valid_age_seconds", 86400) or 86400))
         grace = max(30, int(cfg.get("rejoin_only_post_open_grace_seconds", 300) or 300))
-        dead_confirm = max(0, int(cfg.get("rejoin_only_dead_confirm_seconds", 20) or 20))
+        dead_confirm = max(0, int(cfg.get("rejoin_only_dead_confirm_seconds", 20) or 0))
         reopen_cooldown = max(15, int(cfg.get("rejoin_only_min_reopen_seconds", 60) or 60))
         stagger = max(0, int(cfg.get("rejoin_only_delay_between_open_seconds", 20) or 20))
 
@@ -50775,6 +50829,9 @@ def start_rejoin_only(cfg):
             state = _rejoin_only_state(tab) if use_state else None
             state_age = state.get("age") if state else None
             state_fresh = state is not None and state_age <= stale_seconds
+
+            interrupted = bool(state_fresh and (state.get("disconnected") or not state_is_clean(state)
+                                                 or state.get("session_signal") == "no_game"))
 
             # A fresh heartbeat overrides a false-negative/inconclusive PID check.
             if state_fresh:
@@ -50798,7 +50855,7 @@ def start_rejoin_only(cfg):
             status = "healthy" if alive else "dead confirm"
 
             _observe_recovery_stability(
-                item, process_status == "ALIVE" and (state_fresh or not use_state),
+                item, process_status == "ALIVE" and ((state_fresh and not interrupted) or not use_state),
                 state.get("ts", 0) if use_state and state else current_time,
             )
             if hold_reason:
@@ -50815,12 +50872,16 @@ def start_rejoin_only(cfg):
                     status = "queued: closed"
                 else:
                     status = f"dead {dead_for}s"
-            else:
-                if use_state and state is not None and state_age <= max_state_age:
-                    if state_age > stale_seconds:
-                        status = f"stale {state_age}s"
-                elif in_grace:
-                    status = "loading"
+            elif interrupted:
+                status = "session interrupted"
+            elif in_grace:
+                status = "loading"
+            elif use_state and not state_fresh:
+                status = f"stale {state_age}s" if state and state_age <= max_state_age else "no valid report"
+                if (state and process_status == "ALIVE" and _is_noka_clone_package(pkg)
+                        and current_time - item.get("window_wake_at", 0) >= 60
+                        and not _automatic_open_blocked(item)):
+                    wake_candidates.append((tab, item))
 
             item["alive"] = alive
             item["status"] = status
@@ -50863,7 +50924,8 @@ def start_rejoin_only(cfg):
 
         # One package at a time. Recheck health immediately before acting.
         if actions:
-            tab, item, reason, hard = actions[0]
+            tab, item, reason, hard = min(actions, key=lambda a: a[1].get("last_check_attempt", 0))
+            item["last_check_attempt"] = now()
             pkg = str(tab.get("package") or "")
             wait_for_stagger = stagger - max(0, current_time - last_open_any)
             if wait_for_stagger > 0 and not _rejoin_only_sleep(wait_for_stagger):
@@ -50885,6 +50947,10 @@ def start_rejoin_only(cfg):
                 item["status"] = "opened" if ok else f"open failed: {note}"
                 last_open_any = now()
                 _rejoin_only_save_runtime(runtime)
+
+        elif wake_candidates:
+            _local_restore_one(wake_candidates, cfg)
+            _rejoin_only_save_runtime(runtime)
 
         first_cycle = False
         interval = max(2, int(cfg.get("rejoin_only_check_interval_seconds", 10) or 10))
@@ -51105,7 +51171,11 @@ def rejoin_only_menu(cfg):
             rejoin_only_settings_menu(cfg)
             cfg = load_config()
         elif ch == "5":
-            rejoin_only_force_restart_all(cfg)
+            with _rejoin_controller("Local restart") as owned:
+                if owned:
+                    rejoin_only_force_restart_all(cfg)
+                else:
+                    pause()
         else:
             print("Invalid choice.")
             time.sleep(1)
@@ -54030,34 +54100,38 @@ def main():
             cfg = load_config()
             mode = active_rejoin_mode(cfg)
 
-            # Same pre-start stage for every mode, just like other startup
-            # preparation such as Market workspace/config export.
-            run_startup_cache_cleanup(
-                cfg,
-                selected_packages=None,
-                reason=(
-                    "Option 1 pre-start "
-                    + mode
-                ),
-                setup=False,
-                show_screen=True,
-            )
+            with _rejoin_controller(mode) as owned:
+                if not owned:
+                    pause()
+                    continue
+                # Same pre-start stage for every mode, just like other startup
+                # preparation such as Market workspace/config export.
+                run_startup_cache_cleanup(
+                    cfg,
+                    selected_packages=None,
+                    reason=(
+                        "Option 1 pre-start "
+                        + mode
+                    ),
+                    setup=False,
+                    show_screen=True,
+                )
 
-            print("")
-            print(col(
-                "Cache cleanup complete -> starting " + str(mode).upper() + " watchdog...",
-                CYAN,
-            ))
-            try:
-                sys.stdout.flush()
-            except Exception:
-                pass
+                print("")
+                print(col(
+                    "Cache cleanup complete -> starting " + str(mode).upper() + " watchdog...",
+                    CYAN,
+                ))
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
 
-            try:
-                start_active_rejoin_mode(cfg)
-            finally:
-                reset_terminal()
-                drain_stdin()
+                try:
+                    start_active_rejoin_mode(cfg)
+                finally:
+                    reset_terminal()
+                    drain_stdin()
             cfg = load_config()
             normalize_active_mode_flags(cfg)
 
@@ -54083,7 +54157,11 @@ def main():
 
         elif choice == "6":
             try:
-                force_restart_active_tabs_once(cfg)
+                with _rejoin_controller("Manual restart") as owned:
+                    if owned:
+                        force_restart_active_tabs_once(cfg)
+                    else:
+                        pause()
             finally:
                 reset_terminal()
                 drain_stdin()
