@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.227"
+__version__ = "V4.81.226"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -44710,9 +44710,7 @@ def clean_cookie(raw):
 def inject_and_restart(package, cookie, cfg):
     """Inject cookie, force-stop, verify, then reopen."""
     # Step 1: Force-stop the app to release DB lock
-    stopped, why = force_stop_package(package, cfg)
-    if not stopped:
-        return False, f"stop failed, cookie not injected: {why}"
+    force_stop_package(package, cfg)
     time.sleep(1)
 
     # Step 2: Actually inject the cookie
@@ -44737,9 +44735,7 @@ def inject_and_restart(package, cookie, cfg):
         pass
 
     # Step 4: Force-stop again so app re-reads the fresh cookie on next launch
-    stopped, why = force_stop_package(package, cfg)
-    if not stopped:
-        return False, f"cookie written, but final stop failed: {why}"
+    force_stop_package(package, cfg)
     time.sleep(1)
 
     return True, msg + " (app stopped; ready to reopen)"
