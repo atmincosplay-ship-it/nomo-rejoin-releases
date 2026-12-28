@@ -96,8 +96,6 @@ class AscensionSetup(TestCase):
         detect.assert_not_called()
 
     def test_wizard_selection_through_local_setup(self):
-        self.stub("_setup_secret", "test-secret")
-        self.stub("cloudflare_request", ({"accounts": []}, None))
         selected = list(self.tabs)
         cfg = dict(tabs=list(self.tabs.values()))
         for name in ("clear", "banner", "pause", "save_config", "save_hatcher_config",
@@ -126,8 +124,6 @@ class AscensionSetup(TestCase):
         finish = self.stub("_ascension_finish", True)
         app.new_redfinger_setup_wizard(cfg)
         layout.assert_not_called()
-        self.assertEqual(cfg["cloudflare_secret"], "test-secret")
-        self.assertFalse(cfg["jsonbin_hatchers_enabled"])
         self.assertEqual(server.call_args.kwargs["place_id_override"], "126884695634066")
         self.assertFalse(server.call_args.kwargs["sync_market_access"])
         finish.assert_called_once_with(cfg, selected, counters, True)

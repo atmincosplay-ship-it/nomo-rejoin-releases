@@ -2375,7 +2375,6 @@ import base64
 import copy
 import functools
 from contextlib import contextmanager
-from contextvars import ContextVar
 import re
 import sys
 import json
@@ -2403,7 +2402,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.235"
+__version__ = "V4.81.229"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3908,70 +3907,7 @@ def draw_boxed_menu(rows, cfg, num_w=3, cmd_w=None, border=CYAN):
     print(col("└" + seg1 + "┴" + seg2 + "┘", border))
 
 
-def _account_conflicts(accounts):
-    """Group independent identity signals by exact package. Ignore placeholder labels."""
-    groups = {}
-    for account in accounts:
-        pkg = str(account.get("package") or "").strip()
-        if not pkg:
-            continue
-        uid = str(account.get("user_id") or account.get("roblox_user_id") or "").strip()
-        if re.fullmatch(r"[1-9][0-9]*", uid):
-            groups.setdefault(("ID", uid), set()).add(pkg)
-        for key in ("user_name", "username", "hatcher_name", "booster_name", "saved_name"):
-            name = str(account.get(key) or "").strip()
-            if name.casefold() in {"unknown", "none", "null", "imported", "unassigned",
-                                    pkg.casefold(), short_pkg(pkg).casefold()}:
-                continue
-            if re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
-                groups.setdefault(("name", name.casefold()), set()).add(pkg)
-    return {key: sorted(pkgs) for key, pkgs in groups.items() if len(pkgs) > 1}
-
-
-def _show_conflicts(conflicts):
-    for (kind, value), packages in conflicts.items():
-        print(col(f"Duplicate {kind} {value} • " + ", ".join(packages), RED))
-
-
-def _role_accounts(cfg, mode, selected=None):
-    tabs = list(cfg.get("tabs") or [])
-    if mode in ("hatcher", "booster"):
-        tabs.extend(hatcher_profiles(load_hatcher_config(), enabled_only=True))
-    if mode == "booster":
-        tabs.extend(booster_profiles(load_booster_config(), enabled_only=True))
-    return [tab for tab in tabs if (tab.get("enabled", True) if selected is None
-                                   else tab.get("package") in selected)]
-
-
-def _check_accounts(accounts, automatic=False):
-    conflicts = _account_conflicts(accounts)
-    if not conflicts:
-        return True
-    _show_conflicts(conflicts)
-    if automatic:
-        print("Resume paused. Review duplicate account mappings.")
-        return False
-    return input("Continue with duplicate account mappings? [y/N] ").strip().lower() == "y"
-
-
-def _table_conflicts(headers, rows, identities):
-    fields = {"username", "user", "account", "configured", "configuser", "name", "hatcher", "booster", "market username"}
-    names = [i for i, h in enumerate(headers) if h.lower() in fields]
-    package = next((i for i, h in enumerate(headers) if h.lower() in ("package", "pkg", "local package")), None)
-    if not names or (package is None and identities is None):
-        return [], {}
-    accounts = []
-    for index, row in enumerate(rows):
-        base = dict(identities[index]) if identities is not None else {"package": row[package][0]}
-        for field, i in zip(("username", "saved_name"), names):
-            base[field] = row[i][0]
-        if "User ID" in headers:
-            base["user_id"] = row[headers.index("User ID")][0]
-        accounts.append(base)
-    return [a.get("package") for a in accounts], _account_conflicts(accounts)
-
-
-def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
+def draw_table(headers, rows, widths, cfg, border=CYAN):
     """headers: list[str]; rows: list of list[(text, color, right?)]; widths: list[int]."""
     def hline(l, m, r):
         segs = ["─" * (wd + 2) for wd in widths]
@@ -3984,20 +3920,15 @@ def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
     print(bar + bar.join(hcells) + bar)
     print(hline("├", "┼", "┤"))
 
-    rows = list(rows)
-    packages, conflicts = _table_conflicts(headers, rows, identities)
-    flagged = {pkg for group in conflicts.values() for pkg in group}
-    for index, row in enumerate(rows):
-        duplicate = bool(flagged and packages[index] in flagged)
+    for row in rows:
         cells = []
         for cell, wd in zip(row, widths):
             txt, cl = cell[0], cell[1]
             right = cell[2] if len(cell) > 2 else False
-            cells.append(" " + pad(txt, wd, RED if duplicate else cl, right=right) + " ")
+            cells.append(" " + pad(txt, wd, cl, right=right) + " ")
         print(bar + bar.join(cells) + bar)
 
     print(hline("└", "┴", "┘"))
-    _show_conflicts(conflicts)
 
 
 # ============================================================
@@ -9794,8 +9725,6 @@ def _resume_run():
             return False
         if not checkpoint.exists():
             return False
-        if not _check_accounts(selected if mode == "ascension" else _role_accounts(cfg, mode), automatic=True):
-            return False
         print(f"Resuming {mode}. Use nomo-dev resume stop to end this session.")
         if mode != "ascension":
             with _resume_session(cfg, mode, attempts=attempts + 1):
@@ -9891,8 +9820,6 @@ def garden_rotation_menu(cfg):
                 for tab in selected:
                     print(_rotation_restore_window(cfg, tab["package"]))
                 pause()
-                return
-            if not _check_accounts(selected):
                 return
             profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
             selected = _rotation_private_plan(tabs, selected, profiles, cfg)
@@ -10005,7 +9932,7 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         headers = headers[1:]
         widths = [18, 5, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
-    draw_table(headers, rows, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
+    draw_table(headers, rows, widths, cfg)
     print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
     print(headline)
     for entry in recent[-3:]:
@@ -10142,7 +10069,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
-    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
+    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg)
     if not queue:
         print("All selected accounts reached 400.")
     else:
@@ -10258,7 +10185,7 @@ def garden_coin_tracker(cfg):
             print(f"{name} • {info}" if error else f"{name} • {version} • {info} • Sheckles: {funding}")
         if before != completed:
             _protected_json_atomic_write(path, completed)
-        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg, identities=tabs)
+        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
         print("~ = estimated from the last report. ~Clear needs a fresh check.")
@@ -10289,7 +10216,6 @@ def main_menu(cfg):
     print("")
     active = active_mode_label(cfg)
     print(col("Active mode:", BOLD), col(active, GREEN))
-    _show_conflicts(_account_conflicts(_role_accounts(cfg, active_rejoin_mode(cfg))))
     print("")
 
 
@@ -10556,7 +10482,7 @@ def status_screen(rows, cfg, session_start, loops):
         ["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
         table_rows,
         widths,
-        cfg, identities=[{"package": r["pkg"]} for r in rows],
+        cfg,
     )
     render_verification_coordinate_summary(rows, cfg)
 
@@ -11882,8 +11808,6 @@ def _nomo_force_restart_active_tabs_once_original(
     if not selected:
         return
 
-    if not _check_accounts(_role_accounts(cfg, mode, selected)):
-        return
     if mode in ("hatcher", "booster"):
         return open_all_hatcher_tabs_once(
             cfg,
@@ -25997,8 +25921,7 @@ def booster_status_screen(rows, bcfg, cfg, session_start, loops, last_msg=""):
             (row.get("note", ""), note_color(row.get("note", ""))),
         ])
     draw_table(["User", "Pkg", "Pets", "Boost", "Status", "Age", "Session", "Note"],
-               table_rows, [14, 8, 5, 5, 10, 6, 9, 28], cfg,
-               identities=[{"package": r.get("pkg")} for r in rows])
+               table_rows, [14, 8, 5, 5, 10, 6, 9, 28], cfg)
     print(col(f"Uptime {format_uptime(now()-session_start)} | checks {loops} | Q+ENTER stops", DIM))
     render_activity_log(cfg, int(cfg.get("activity_log_lines", 6) or 6))
 
@@ -28360,7 +28283,7 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
         ])
 
     draw_table(["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
-               table_rows, widths, cfg, identities=[{"package": r.get("pkg")} for r in rows])
+               table_rows, widths, cfg)
     render_verification_coordinate_summary(rows, cfg)
 
     render_activity_log(cfg, lines=int(cfg.get("activity_log_lines", 6) or 6))
@@ -33893,59 +33816,6 @@ def install_exotic_master_plan(manifest, plan):
     ), backups
 
 
-def _exo_download_error(err, version):
-    # Worker bodies and network errors can contain private request details.
-    message = str(err or "").lower()
-    if message.startswith("missing cloudflare secret"):
-        return "EXO download needs the NOMO secret. Use Option 17 > 10."
-    if message.startswith(("http 401:", "http 403:")):
-        return "Worker denied EXO access. Check the NOMO secret and Worker URL."
-    if message.startswith("http 404:"):
-        if "version unavailable" in message:
-            return (f"EXO version {version} unavailable. Press Enter for latest."
-                    if version else "No latest EXO config available. Check the published master on this Worker.")
-        return "EXO endpoint missing (404). Check Worker URL and /exo/config deployment."
-    hold = re.match(r"cloudflare cooldown active ([0-9]+)s", message)
-    if hold:
-        return f"Worker cooldown active. Retry in {hold[1]}s."
-    if message.startswith(("http 429:", "cloudflare rate limited")):
-        return "Worker rate limit reached. Wait before retrying."
-    status = re.match(r"http ([0-9]{3}):", message)
-    if status:
-        return f"EXO download failed (HTTP {status[1]}). Check Worker status."
-    if "timed out" in message or "timeout" in message:
-        return "EXO download timed out. Check connection and retry."
-    if message and not message.startswith("expecting value"):
-        return "EXO request failed. Check connection and Worker URL."
-    return "Unexpected EXO response. Check Worker URL and /exo/config deployment."
-
-
-def _interactive_exo_registry(registry):
-    import warnings
-    from urllib.parse import urlsplit
-    cfg = dict(registry)
-    url = cloudflare_base_url(cfg)
-    if is_placeholder_value(url):
-        url = DEFAULT_CLOUDFLARE_WORKER_URL
-    target = urlsplit(url)
-    if (not url.startswith("https://") or not target.hostname or target.username is not None
-            or target.query or target.fragment):
-        raise ValueError("Check the HTTPS Worker URL before downloading EXO.")
-    cfg["cloudflare_worker_url"] = url
-    if is_placeholder_value(cfg.get("cloudflare_secret")):
-        print(f"EXO Worker {target.hostname!r} • Only enter a secret for a trusted Worker.")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            try:
-                secret = getpass.getpass("NOMO secret for this install only (blank cancels): ").strip()
-            except (getpass.GetPassWarning, EOFError):
-                raise ValueError("Hidden input unavailable. Open an interactive Termux session.") from None
-        if is_placeholder_value(secret):
-            raise ValueError("EXO install cancelled. No NOMO secret supplied.")
-        cfg["cloudflare_secret"] = secret
-    return cfg
-
-
 def _pull_exo_config(registry, version):
     import base64
     import io
@@ -33956,7 +33826,7 @@ def _pull_exo_config(registry, version):
         raise ValueError("HTTPS Worker required.")
     data, err = cloudflare_request(registry, "GET", "/exo/config" + ("?version=" + version if version else ""))
     if err or not isinstance(data, dict) or data.get("ok") is not True:
-        raise ValueError(_exo_download_error(err, version))
+        raise ValueError("Cloud version unavailable. Check Worker setup and version.")
     rev = data.get("version")
     archive = data.get("archive")
     if (type(rev) is not int or rev <= 0 or (version and str(rev) != version)
@@ -34261,7 +34131,6 @@ def workspace_zip_tools_menu(cfg):
                 try:
                     registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
                     version = input("Cloud version [ENTER latest]: ").strip()
-                    registry = _interactive_exo_registry(registry)
                     rev, manifest = _pull_exo_config(registry, version)
                     zip_path = f"Cloud v{rev}"
                 except (ValueError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
@@ -34294,8 +34163,7 @@ def workspace_zip_tools_menu(cfg):
             print(f"  Local Market UIDs    : {len(local_groups['market'])}")
             if input("Use live Cloudflare roles for this install? [y/N] ").strip().lower() in ("y", "yes"):
                 try:
-                    roles_cfg = registry if choice == "10" else _hatcher_registry_cfg(cfg, load_hatcher_config())
-                    manifest["cloud_accounts"] = _exo_registry(roles_cfg)
+                    manifest["cloud_accounts"] = _exo_registry(_hatcher_registry_cfg(cfg, load_hatcher_config()))
                 except (ValueError, OSError) as exc:
                     print(col(str(exc), RED))
                     pause()
@@ -35474,7 +35342,7 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
             (e.get("username", ""), WHITE),
         ])
     draw_table(["No", "Use", "Inst", "Package", "Username"], rows,
-               [3, 4, 4, 12, 18], cfg, identities=[e.get("tab") or e for e in entries])
+               [3, 4, 4, 12, 18], cfg)
     print("")
     if multi:
         print(col("Enter numbers/packages, comma lists, or ranges (example: 1,3-5).", DIM))
@@ -35611,10 +35479,6 @@ def refresh_usernames_for_packages(cfg, packages):
     if non_delta_changed:
         save_hatcher_config(non_delta_hcfg)
     if resolved:
-        _show_conflicts(_account_conflicts(
-            {"package": pkg, "username": name, "user_id": uid}
-            for pkg, (name, uid) in resolved.items()
-        ))
         try:
             _garden_sync_accounts(original_tabs, resolved)
         except (OSError, ValueError):
@@ -40877,75 +40741,6 @@ def roblox_http_error_text(e):
 
 
 
-# Only the interactive server batch can suspend and restart a package.
-_server_attempt = ContextVar("server_attempt", default=None)
-
-
-class _ServerRateLimit(Exception):
-    def __init__(self, headers):
-        super().__init__("HTTP 429")
-        self.retry_after = next((str(v).strip() for k, v in (headers or {}).items()
-                                 if k.lower() == "retry-after"), "")
-
-
-def _server_delay(value, retry):
-    from email.utils import parsedate_to_datetime
-    from math import ceil
-    if re.fullmatch(r"[0-9]{1,15}", value):
-        return max(1, int(value))
-    try:
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is not None:
-            return max(1, ceil(date.timestamp() - time.time()))
-    except (TypeError, ValueError, OverflowError, OSError):
-        pass
-    return min(3600, 900 * 2 ** retry)
-
-
-def _server_wait(pkg, seconds):
-    from math import ceil
-    deadline = time.monotonic() + seconds
-    while True:
-        remaining = ceil(deadline - time.monotonic())
-        if remaining <= 0:
-            return True
-        minutes, secs = divmod(remaining, 60)
-        print(f"[{pkg}] HTTP 429 • batch paused • retry in {minutes}m {secs:02d}s • Q + Enter to stop", flush=True)
-        for _ in range(min(remaining, 60)):
-            # Read only this menu's input. A previous watchdog may have
-            # stopped with Q and left its global stop flag set.
-            try:
-                if select.select([sys.stdin], [], [], 0)[0]:
-                    if sys.stdin.readline().strip().lower() in {"q", "quit", "stop", "exit"}:
-                        return False
-            except (OSError, ValueError, TypeError):
-                pass
-            time.sleep(1)
-
-
-def _server_batch(selected, process, checkpoint):
-    for pkg in selected:
-        attempt = {"retry": 0}
-        while True:
-            token = _server_attempt.set(attempt)
-            try:
-                process(pkg, attempt)
-                break
-            except _ServerRateLimit as exc:
-                wait = _server_delay(exc.retry_after, attempt["retry"])
-            finally:
-                _server_attempt.reset(token)
-            checkpoint()
-            if attempt["retry"] >= 3:
-                print(col(f"[{pkg}] HTTP 429 persists. Stop here and wait at least {wait}s before retrying.", RED))
-                return pkg
-            if not _server_wait(pkg, wait):
-                return pkg
-            attempt["retry"] += 1
-            print(f"[{pkg}] Resuming • checking account and existing servers again.")
-    return None
-
-
 def _roblox_json_request(url, cookie="", method="GET", payload=None, timeout=20, xsrf_token=""):
     """Return (json_data, error_text, response_headers) for a Roblox web API call."""
     headers = {
@@ -40967,9 +40762,6 @@ def _roblox_json_request(url, cookie="", method="GET", payload=None, timeout=20,
             data = json.loads(raw) if raw.strip() else {}
             return data, "", dict(resp.headers.items())
     except urllib.error.HTTPError as e:
-        if e.code == 429 and _server_attempt.get() is not None:
-            e.close()
-            raise _ServerRateLimit(e.headers)
         detail = roblox_http_error_text(e)
         return None, f"HTTP {e.code}" + (f" {detail}" if detail else ""), dict(e.headers.items())
     except Exception as e:
@@ -41133,7 +40925,6 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
     seen = set()
     all_items = []
     errors = []
-    owner_checked = False
     for endpoint in endpoints:
         url = endpoint
         pages = 0
@@ -41142,11 +40933,6 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             data, err, _ = _roblox_json_request(url, cookie=cookie, timeout=20)
             if err:
                 errors.append(err)
-                break
-            valid_page = isinstance(data, list) or (isinstance(data, dict) and any(
-                isinstance(data.get(key), list) for key in ("data", "privateServers", "vipServers", "servers")))
-            if not valid_page:
-                errors.append("invalid server list")
                 break
             for item in _private_server_items_from_response(data):
                 # Preserve provenance only for the authenticated owner's list.
@@ -41165,8 +40951,6 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             if isinstance(data, dict):
                 cursor = str(data.get("nextPageCursor") or data.get("nextCursor") or "").strip()
             if not cursor:
-                if "/my-private-servers?" in endpoint:
-                    owner_checked = True
                 break
             sep = "&" if "?" in endpoint else "?"
             url = endpoint + sep + urllib.parse.urlencode({"cursor": cursor})
@@ -41181,9 +40965,6 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             item = _merge_private_server_item(item, fetch_private_server_metadata(cookie, item["id"]), prefer_extra=True)
         enriched.append(item)
     enriched.sort(key=lambda x: (not bool(x.get("active", True)), not bool(x.get("link_code") or x.get("access_code"))))
-    attempt = _server_attempt.get()
-    if attempt is not None:
-        attempt["owner_checked"] = owner_checked
     return enriched, "; ".join(dict.fromkeys(errors))
 
 
@@ -41276,7 +41057,7 @@ def create_private_server(cookie, universe_id, name="NOMO Hatcher", expected_pri
         timeout=25,
         xsrf_token=xsrf_token,
     )
-    if err and err.split()[:2] == ["HTTP", "403"]:
+    if err:
         # Roblox can rotate the token between the probe and purchase request.
         token2 = headers.get("x-csrf-token") or headers.get("X-CSRF-TOKEN")
         if token2 and token2 != xsrf_token:
@@ -41290,9 +41071,6 @@ def create_private_server(cookie, universe_id, name="NOMO Hatcher", expected_pri
             )
     if err or not data:
         return None, err or "empty create response"
-    attempt = _server_attempt.get()
-    if attempt is not None:
-        attempt["created"] = True
     item = _normalize_private_server_item(data)
     if item and item.get("id") and not (item.get("link_code") or item.get("access_code")):
         item = _merge_private_server_item(item, fetch_private_server_metadata(cookie, item["id"]), prefer_extra=True)
@@ -42472,8 +42250,7 @@ def auto_fetch_private_servers(
     changed = False
     results = []
 
-    def process(pkg, attempt):
-        nonlocal changed
+    for pkg in selected:
         print(col(f"\n[{pkg}]", CYAN))
         cookie, username, user_id, preflight_status, preflight_note = (
             private_server_cookie_preflight(pkg, cfg, cache)
@@ -42481,14 +42258,10 @@ def auto_fetch_private_servers(
         if not cookie:
             print(col(f"{preflight_note}; skipped.", RED))
             results.append((pkg, preflight_status))
-            return
+            continue
         print(col(f"Identity preflight: {preflight_note}", DIM))
         print(f"Account: {username} ({user_id})")
 
-        if attempt.setdefault("account", str(user_id)) != str(user_id):
-            print(col("Account changed during pause. Skipping this package.", RED))
-            results.append((pkg, "ACCOUNT CHANGED"))
-            return
         profile = _hatcher_profile_for_package(hcfg, cfg, pkg, username=username)
         previous_name = str(profile.get("hatcher_name") or "").strip()
         saved_owner_id = str(profile.get("private_server_owner_id") or "").strip()
@@ -42589,7 +42362,6 @@ def auto_fetch_private_servers(
                 YELLOW,
             ))
 
-        attempt["owner_checked"] = False
         servers, fetch_err = fetch_owned_private_servers(cookie, place_id, universe_id, user_id=user_id)
         wrong_place_servers = []
         correct_or_unknown_servers = []
@@ -42637,10 +42409,6 @@ def auto_fetch_private_servers(
         # create and hit the one-server limit. A local-only saved link is not
         # trusted here because packages can change accounts and then keep a
         # stale private link that returns Roblox 524 "no permission".
-        if not existing and attempt["retry"] and not attempt["owner_checked"]:
-            print(col("Ownership lookup incomplete after pause. Skipping creation.", RED))
-            results.append((pkg, "OWNERSHIP UNVERIFIED"))
-            return
         if not existing and saved_item:
             verified = None
             if saved_item.get("id"):
@@ -42707,10 +42475,6 @@ def auto_fetch_private_servers(
                 ))
 
         if not existing and create_missing:
-            if attempt.get("created"):
-                print(col("Creation already succeeded. Recheck the join link later.", YELLOW))
-                results.append((pkg, "CREATED • LINK PENDING"))
-                return
             server_name = f"NOMO {username}"[:50]
 
             # First try expectedPrice=0. This is safe: a paid purchase cannot go
@@ -42741,7 +42505,7 @@ def auto_fetch_private_servers(
                     if confirm != f"BUY {paid_price}":
                         print(col("Paid creation skipped.", YELLOW))
                         results.append((pkg, "PAID SKIPPED"))
-                        return
+                        continue
                     usable, create_err = create_private_server(
                         cookie,
                         universe_id,
@@ -42752,7 +42516,7 @@ def auto_fetch_private_servers(
             if not usable:
                 print(col(f"Create API rejected this account: {create_err}", RED))
                 results.append((pkg, "CREATE FAILED"))
-                return
+                continue
 
             usable = _refresh_created_private_server(
                 cookie,
@@ -42768,7 +42532,7 @@ def auto_fetch_private_servers(
             detail = fetch_err or "no owned or saved private server"
             print(col(f"No server found: {detail}", YELLOW))
             results.append((pkg, "NOT FOUND"))
-            return
+            continue
 
         usable = usable or existing
         actual_place_id = str(
@@ -42804,7 +42568,7 @@ def auto_fetch_private_servers(
                 RED,
             ))
             results.append((pkg, f"WRONG PLACE {actual_place_id}"))
-            return
+            continue
         usable, invite_note = _setup_owned_invite(cookie, usable, saved_item, user_id, place_id, created)
         profile["invite_setup_note"] = invite_note
         print(col(invite_note, CYAN))
@@ -42922,26 +42686,17 @@ def auto_fetch_private_servers(
             print(col("Existing server kept; Roblox returned no join code. No duplicate create was attempted.", YELLOW))
         results.append((pkg, f"{action} | {invite_note}"))
 
-    def checkpoint():
-        if changed:
-            save_hatcher_config(hcfg)
-
-    stopped = _server_batch(selected, process, checkpoint)
-    if stopped:
-        results.append((stopped, "RATE LIMITED • STOPPED"))
-        print(col(f"Server batch stopped at {stopped}. Later packages were left untouched.", YELLOW))
-    else:
-        checkpoint()
+    if changed:
+        save_hatcher_config(hcfg)
 
     print("\nResult:")
     for pkg, result in results:
         color = YELLOW if "FRIENDS FAILED" in result or "SKIPPED" in result or result == "NOT FOUND" else (GREEN if "SAVED" in result else RED)
         print(f"  {short_pkg(pkg):<10} {col(result, color)}")
-    if not stopped:
-        print(col("\nDone. These links will be used on the next private-server rejoin; nothing was added to a loop.", GREEN if changed else YELLOW))
+    print(col("\nDone. These links will be used on the next private-server rejoin; nothing was added to a loop.", GREEN if changed else YELLOW))
     if pause_at_end:
         pause()
-    return {"changed": changed, "results": results, "stopped": stopped}
+    return {"changed": changed, "results": results}
 
 
 # ============================================================
@@ -45722,13 +45477,6 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                 pause()
                 continue
 
-            conflicts = _account_conflicts(mode_entries)
-            if conflicts:
-                _show_conflicts(conflicts)
-                print("Bulk import paused. Resolve duplicate names or select one package.")
-                pause()
-                continue
-
             path = choose_local_cookie_file()
             if not path:
                 continue
@@ -46330,24 +46078,12 @@ def _setup_validate_cloudflare_credentials(cfg):
     return True, f"{health_msg}; authenticated accounts={len(accounts)}", False
 
 
-def _setup_validate_local_cloud(cfg):
-    # Read only. Avoid importing registry or cleanup data into local mode.
-    data, err = cloudflare_request(cfg, "GET", "/accounts?role=market&limit=1")
-    if err:
-        rejected = _setup_cloudflare_auth_error(err) or err.startswith("http 403:")
-        return False, "access denied" if rejected else "Worker unavailable", rejected
-    if not isinstance(data, dict) or data.get("ok") is False or not isinstance(data.get("accounts"), list):
-        return False, "unexpected Worker response", False
-    return True, "Cloud access verified", False
-
-
-def _setup_configure_cloudflare(cfg, automatic=False, *, reporting=True):
+def _setup_configure_cloudflare(cfg, automatic=False):
     """Configure Cloudflare/D1; fresh devices only need NOMO_SECRET.
 
     Option 13 passes automatic=True so saved credentials are reused without an
     extra Y/n prompt. The normal settings flow can still ask before replacement.
     """
-    validate = _setup_validate_cloudflare_credentials if reporting else _setup_validate_local_cloud
     cfg = load_config()
     hcfg = load_hatcher_config()
     saved_url = cloudflare_base_url(cfg) or cloudflare_base_url(hcfg)
@@ -46363,8 +46099,6 @@ def _setup_configure_cloudflare(cfg, automatic=False, *, reporting=True):
     clear()
     banner("SETUP: CLOUDFLARE / D1", cfg)
 
-    if not reporting:
-        print("Save the NOMO secret for cloud downloads. Reporting stays off.")
     if saved_complete:
         print(f"Worker: {saved_url}")
         print(f"Secret: {mask_secret(saved_secret)}")
@@ -46377,12 +46111,12 @@ def _setup_configure_cloudflare(cfg, automatic=False, *, reporting=True):
             # first so an explicit 401 immediately leads to a replacement prompt.
             probe_cfg = dict(cfg)
             probe_cfg["backend_provider"] = "cloudflare"
-            probe_cfg["jsonbin_hatchers_enabled"] = reporting
+            probe_cfg["jsonbin_hatchers_enabled"] = True
             probe_cfg["cloudflare_worker_url"] = saved_url
             probe_cfg["cloudflare_secret"] = saved_secret
 
             probe_ok, probe_msg, probe_auth_rejected = (
-                validate(probe_cfg)
+                _setup_validate_cloudflare_credentials(probe_cfg)
             )
             if probe_ok:
                 reuse_saved = True
@@ -46450,14 +46184,14 @@ def _setup_configure_cloudflare(cfg, automatic=False, *, reporting=True):
 
     for target in (cfg, hcfg):
         target["backend_provider"] = "cloudflare"
-        target["jsonbin_hatchers_enabled"] = reporting
+        target["jsonbin_hatchers_enabled"] = True
         target["cloudflare_worker_url"] = worker_url
         target["cloudflare_secret"] = secret
-    hcfg["enabled"] = reporting
+    hcfg["enabled"] = True
     save_config(cfg)
     save_hatcher_config(hcfg)
 
-    ok, msg, auth_rejected = validate(cfg)
+    ok, msg, auth_rejected = _setup_validate_cloudflare_credentials(cfg)
     if ok:
         print(col("D1 backend authentication: OK", GREEN))
     elif auth_rejected or _setup_cloudflare_auth_error(msg):
@@ -47091,7 +46825,7 @@ def run_private_server_fetch_shared(
     changed = bool(
         result.get("changed")
     )
-    ok = bool(ready) and not missing and not result.get("stopped")
+    ok = bool(ready) and not missing
 
     result.update({
         "ok": ok,
@@ -47474,7 +47208,7 @@ def setup_hatcher_private_servers_shared(
         or []
     )
 
-    ok = bool(ready) and not missing and not shared.get("stopped")
+    ok = bool(ready) and not missing
     if ok:
         message = (
             "Hatcher private-server setup ready for "
@@ -47709,7 +47443,8 @@ def _ascension_finish(cfg, selected, counters, local_ok):
 def new_redfinger_setup_wizard(cfg=None):
     """Full-auto one-time setup with Delta-global or Arceus per-clone storage.
 
-    The user still selects the role/packages and enters NOMO_SECRET for cloud access. All safe recommended actions then run automatically. Paid private
+    The user still selects the role/packages and enters NOMO_SECRET for backend
+    roles. All safe recommended actions then run automatically. Paid private
     server creation remains protected by the explicit BUY confirmation.
     """
     cfg = load_config() if cfg is None else cfg
@@ -47720,7 +47455,7 @@ def new_redfinger_setup_wizard(cfg=None):
     print("1. MARKET Redfinger")
     print("2. HATCHER Redfinger")
     print("3. BOOSTER Redfinger")
-    print("4. LOCAL REJOIN ONLY (cloud downloads, no reporting or allowlist)")
+    print("4. LOCAL REJOIN ONLY (no backend / no allowlist)")
     print("5. ASCENSION (Local + Garden + Hatching EXO config)")
     print("0. Cancel")
     mode_choice = read_menu_choice("Select role: ", {"0", "1", "2", "3", "4", "5"})
@@ -47814,8 +47549,6 @@ def new_redfinger_setup_wizard(cfg=None):
     cfg = load_config()
 
     clear()
-    if not _check_accounts(_role_accounts(cfg, runtime_mode, selected)):
-        return
     banner("SETUP: PACKAGE / WORKSPACE MAPPING", cfg)
     if executor_mode == "delta_global":
         print(col("Using Delta GLOBAL storage for every selected package.", GREEN))
@@ -47876,7 +47609,8 @@ def new_redfinger_setup_wizard(cfg=None):
         show_screen=True,
     )
 
-    # All roles can download config. Local and Ascension never enable reporting.
+    # Backend roles ask only for NOMO_SECRET. LOCAL intentionally disables all
+    # registration/reporting while preserving any previously saved credentials.
     if role == "local":
         cfg["local_rejoin_only"] = True
         cfg["jsonbin_hatchers_enabled"] = False
@@ -47885,9 +47619,8 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["enabled"] = False
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
-        cfg, hcfg, downloads_ok = _setup_configure_cloudflare(cfg, automatic=True, reporting=False)
         backend_ok = False
-        print(col("Local mode • registration and reporting disabled", CYAN))
+        print(col("Backend/reporting: DISABLED (local-only role)", CYAN))
     else:
         cfg["local_rejoin_only"] = False
         save_config(cfg)
@@ -47995,7 +47728,7 @@ def new_redfinger_setup_wizard(cfg=None):
             or ""
         )
 
-        if backend_ok and not (server_result or {}).get("stopped"):
+        if backend_ok:
             print(
                 col(
                     "Force first Hatcher D1 report: YES (automatic)",
@@ -48057,7 +47790,7 @@ def new_redfinger_setup_wizard(cfg=None):
         bcfg["enabled"] = True
         save_booster_config(bcfg)
 
-        if backend_ok and not (server_result or {}).get("stopped"):
+        if backend_ok:
             print(
                 col(
                     "Force first Booster D1 report: YES (automatic)",
@@ -48116,11 +47849,6 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["enabled"] = False
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
-
-    if isinstance(server_result, dict) and server_result.get("stopped"):
-        print(col("Setup paused at private servers. Run setup again for unfinished packages.", YELLOW))
-        pause()
-        return
 
     if not ascension:
         clear()
@@ -48192,8 +47920,7 @@ def new_redfinger_setup_wizard(cfg=None):
     if setup_place_id:
         print(f"Place ID   : {setup_place_id}")
     if role == "local":
-        print("Downloads  :", "Verified" if downloads_ok else "Check NOMO secret or Worker")
-        print("Reporting  : Disabled")
+        print(f"Backend    : {col('DISABLED (LOCAL ONLY)', CYAN)}")
         print(f"Allowlist  : {col('DISABLED', CYAN)}")
     else:
         print(f"Backend    : {col('READY' if backend_ok else 'SAVED / CHECK NEEDED', GREEN if backend_ok else YELLOW)}")
@@ -50206,7 +49933,7 @@ def select_package_menu(cfg):
                 ],
                 rows,
                 [3, 4, 4, 14, 18],
-                cfg, identities=[e.get("tab") or e for e in entries],
+                cfg,
             )
         else:
             print(
@@ -51188,7 +50915,6 @@ def _rejoin_only_print_dashboard(rows, cfg):
     print(col("Generic mode: no pet routing, no hatcher backend, no automatic server switching.", DIM))
     print(col("Q + Enter = return to menu", YELLOW))
     print("")
-    _show_conflicts(_account_conflicts(_role_accounts(cfg, "rejoin_only")))
     print(f"{'Package':<20} {'Alive':<6} {'State':<9} {'Status':<22} Link")
     print("-" * min(term_width(cfg), 110))
     for row in rows:
@@ -51407,8 +51133,6 @@ def rejoin_only_force_restart_all(cfg):
         pause()
         return
 
-    if not _check_accounts(tabs):
-        return
     run_startup_cache_cleanup(
         cfg,
         selected_packages=[
@@ -54537,8 +54261,6 @@ def main():
             with _rejoin_controller(mode) as owned:
                 if not owned:
                     pause()
-                    continue
-                if not _check_accounts(_role_accounts(cfg, mode)):
                     continue
                 # Same pre-start stage for every mode, just like other startup
                 # preparation such as Market workspace/config export.
