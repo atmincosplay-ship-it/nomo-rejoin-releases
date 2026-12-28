@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.240"
+__version__ = "V4.81.241"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9498,6 +9498,10 @@ def _ascension_timeout_status(tab, started, job):
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=None):
     global _STOP_REQUESTED
     pkg = tab["package"]
+    if len(cfg.get("_rotation_tabs", {})) > 1 and _is_noka_clone_package(pkg):
+        _, placed, detail = _ascension_layout(cfg, [pkg], runtime=True)[0]
+        if not placed:
+            print(f"{pkg} layout skipped • {detail}", flush=True)
     peers, outcome = _rotation_ready(pkg, cfg, testing)
     if outcome:
         return outcome
@@ -47757,7 +47761,7 @@ def _ascension_finish(cfg, selected, counters, local_ok):
     return ready
 
 
-def _ascension_layout(cfg, selected):
+def _ascension_layout(cfg, selected, *, runtime=False):
     # All selected clones use one slot. Leave Termux and grid settings alone.
     try:
         width, height = _screen_size(cfg)
@@ -47771,7 +47775,10 @@ def _ascension_layout(cfg, selected):
     results = []
     for pkg in selected:
         try:
-            ok, note = _set_app_cloner_bounds(pkg, rect, cfg)
+            if runtime:
+                ok, note = _rotation_window_bounds(pkg, rect, cfg)
+            else:
+                ok, note = _set_app_cloner_bounds(pkg, rect, cfg)
         except (OSError, ValueError, RuntimeError) as exc:
             ok, note = False, type(exc).__name__
         results.append((pkg, ok, note))
@@ -50854,10 +50861,41 @@ def _set_app_cloner_bounds(pkg, rect, cfg):
     pref = _app_cloner_pref_file(pkg, cfg)
     if not pref:
         return False, "App Cloner window XML not found"
-    left, top, right, bottom = [int(x) for x in rect]
     stopped, stop_note = force_stop_package(pkg, cfg, tries=2, wait_after=0.5, settle=0.5)
     if not stopped:
         return False, stop_note
+    return _write_cloner_bounds(pref, rect, cfg)
+
+
+def _rotation_window_bounds(pkg, rect, cfg):
+    pref = _app_cloner_pref_file(pkg, cfg)
+    if not pref:
+        return False, "App Cloner window XML not found"
+    def read_bounds():
+        code, out = shell_timeout(
+            f"grep app_cloner_current_window_ {shlex.quote(pref)}",
+            cfg, capture=True, timeout=5)
+        if code:
+            return None
+        values = dict(re.findall(
+            r'app_cloner_current_window_(left|top|right|bottom)" value="(-?\d+)"', out))
+        if len(values) == 4:
+            return [int(values[k]) for k in ("left", "top", "right", "bottom")]
+    old = read_bounds()
+    if old is None:
+        return False, "incomplete window preferences"
+    if old == rect:
+        return True, "already positioned"
+    if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+        return False, "clone still running or unverified"
+    ok, note = _write_cloner_bounds(pref, rect, cfg)
+    if ok and read_bounds() != rect:
+        return False, "window preferences did not persist"
+    return ok, note
+
+
+def _write_cloner_bounds(pref, rect, cfg):
+    left, top, right, bottom = map(int, rect)
     expr = "; ".join([
         rf's/app_cloner_current_window_left" value="[0-9-]+/app_cloner_current_window_left" value="{left}/',
         rf's/app_cloner_current_window_top" value="[0-9-]+/app_cloner_current_window_top" value="{top}/',

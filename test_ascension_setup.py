@@ -177,3 +177,29 @@ class AscensionDisplay(TestCase):
                 return_value=[{"package":"clone"}]), patch.object(app, "autoexec_paths_for_tab",
                 return_value=[Path(folder)/"test.lua"]), patch.object(app, "_write_nomo_autoexec_text"):
             self.assertFalse(app._setup_install_market_loader_for_packages({},["clone"],"1")[0][1])
+
+class RotationWindow(TestCase):
+    def test_repair_only_stopped_clone(self):
+        import tempfile
+        import subprocess
+        from pathlib import Path
+        def shell(cmd, *args, **kwargs):
+            run = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+            return run.returncode, run.stdout
+        with tempfile.TemporaryDirectory() as folder:
+            pref = Path(folder) / "window.xml"
+            pref.write_text("\n".join(f'<int name="app_cloner_current_window_{k}" value="2" />'
+                                      for k in ("left", "top", "right", "bottom")))
+            with patch.object(app, "_app_cloner_pref_file", return_value=str(pref)), patch.object(
+                    app, "shell_timeout", side_effect=shell), patch.object(
+                    app, "package_alive_status", return_value=("ALIVE", "")) as status, patch.object(
+                    app, "force_stop_package") as stop, patch.object(app, "_screen_size", return_value=(1280,720)):
+                def apply():
+                    return app._ascension_layout({}, ["free.nokaD"], runtime=True)[0][1]
+                self.assertFalse(apply())
+                status.return_value = ("DEAD", "")
+                self.assertTrue(apply())
+                self.assertIn('left" value="8"', pref.read_text())
+                self.assertTrue(apply())
+                self.assertEqual(status.call_count, 2)
+                stop.assert_not_called()
