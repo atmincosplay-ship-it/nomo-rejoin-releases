@@ -47,3 +47,20 @@ class VerificationReport(TestCase):
             path, = (Path(d)/".nomo").glob("verification-*.txt")
             self.assertIn("CAPTCHA", path.read_text())
             self.assertNotIn("Login required", path.read_text())
+
+    def test_status_column_opt_in(self):
+        entries = [dict(package="A", username="Alice"), dict(package="B", username="Bob")]
+        snapshot = ([("A", "Alice", "CAPTCHA", "-")], {
+            "A/alice": {"status":"Done"}, "B/bob":{"status":"No fresh data"}})
+        with patch.object(app, "package_registry_entries", return_value=entries), patch.object(
+                app, "_saved_verification_snapshot", return_value=snapshot) as load, patch.object(
+                app, "clear"), patch.object(app, "banner"), patch.object(app, "drain_stdin"), patch.object(
+                app, "draw_table") as table, patch("builtins.input", return_value="0"):
+            app.choose_packages_common({})
+            load.assert_not_called()
+            self.assertEqual(table.call_args.args[0][-1], "Username")
+            app.choose_packages_common({}, show_status=True)
+            headers, rows = table.call_args.args[:2]
+            self.assertEqual(headers[-2:], ["Username", "Status"])
+            self.assertEqual([row[-1][0] for row in rows], ["CAPTCHA", "Unverified timeout"])
+            self.assertEqual(app._rotation_status_cell(dict(package="B", username="New"), {}, snapshot[1])[0], "-")

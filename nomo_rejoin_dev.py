@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.249"
+__version__ = "V4.81.250"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10044,7 +10044,7 @@ def garden_rotation_menu(cfg):
     tabs = garden_tracker_tabs(cfg)
     choices = choose_packages_common(dict(cfg, tabs=tabs), "ASCENSION ROTATION", multi=True,
                                      enabled_only=True, installed_only=True, include_discovered=False,
-                                     configured_only=True)
+                                     configured_only=True, show_status=True)
     selected = [t for t in tabs if t["package"] in choices]
     if not selected:
         return
@@ -35708,7 +35708,7 @@ def _parse_package_selection(raw, entries):
 
 def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_only=False,
                            installed_only=False, include_discovered=True,
-                           configured_only=False, allow_all=True):
+                           configured_only=False, allow_all=True, show_status=False):
     """Shared package picker. Returns package names; [] means back/cancel."""
     entries = package_registry_entries(cfg, include_discovered=include_discovered,
                                        configured_only=configured_only)
@@ -35722,6 +35722,13 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
 
     clear()
     banner(title, cfg)
+    headers = ["No", "Use", "Inst", "Package", "Username"]
+    widths = [3, 4, 4, 12, 18]
+    if show_status:
+        headers.append("Status")
+        widths.append(18)
+        flags, schedule = _saved_verification_snapshot(cfg)
+        by_package = {pkg: label for pkg, _, label, _ in flags if label != "Unverified timeout"}
     rows = []
     for i, e in enumerate(entries, 1):
         rows.append([
@@ -35732,8 +35739,11 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
             (short_pkg(e.get("package", "")), WHITE),
             (e.get("username", ""), WHITE),
         ])
-    draw_table(["No", "Use", "Inst", "Package", "Username"], rows,
-               [3, 4, 4, 12, 18], cfg, identities=[e.get("tab") or e for e in entries])
+        if show_status:
+            rows[-1].append(_rotation_status_cell(e, by_package, schedule))
+    draw_table(headers, rows, widths, cfg, identities=[e.get("tab") or e for e in entries])
+    if show_status:
+        print(col("Saved status only. A timeout does not confirm a lock.", DIM))
     print("")
     if multi:
         print(col("Enter numbers/packages, comma lists, or ranges (example: 1,3-5).", DIM))
@@ -54821,10 +54831,26 @@ def _verification_groups(rows):
     return groups
 
 
-def verification_report_menu(cfg):
+def _rotation_status_cell(entry, flags, schedule):
+    pkg = entry["package"]
+    if pkg in flags:
+        return flags[pkg], RED
+    name = str(entry.get("username") or "").strip().casefold()
+    record = schedule.get(pkg + "/" + name)
+    status = record.get("status") if isinstance(record, dict) else None
+    if status == "No fresh data":
+        return "Unverified timeout", YELLOW
+    if status in ("Verified +10", "Done"):
+        return status, GREEN
+    if status == "Cooldown":
+        return status, CYAN
+    if status in ("Low funds", "Check account", "Deferred", "Launch failed", "Unconfirmed"):
+        return status, YELLOW
+    return ("Last visit failed", YELLOW) if isinstance(record, dict) and record.get("failures") else ("-", DIM)
+
+
+def _saved_verification_snapshot(cfg):
     root = Path.home() / ".nomo"
-    clear()
-    banner("VERIFICATION REPORT", cfg)
     holds, health = _load_captcha_holds()
     if health.get("status") in ("corrupt", "recovered"):
         print("Hold data may be incomplete. Check local storage.")
@@ -54843,7 +54869,14 @@ def verification_report_menu(cfg):
         pass
     except (OSError, ValueError):
         print("Rotation data unreadable. Showing holds only.")
-    rows = _verification_report_rows(cfg, holds, mappings, schedule, time.time())
+    return _verification_report_rows(cfg, holds, mappings, schedule, time.time()), schedule
+
+
+def verification_report_menu(cfg):
+    root = Path.home() / ".nomo"
+    clear()
+    banner("VERIFICATION REPORT", cfg)
+    rows, _ = _saved_verification_snapshot(cfg)
     print("Saved records only. Names reflect current mappings. Timeouts do not confirm a lock.")
     if not rows:
         print("No saved active holds or rotation timeouts found.")
