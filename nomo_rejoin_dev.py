@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.236"
+__version__ = "V4.81.237"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9466,6 +9466,35 @@ def _rotation_shopping(progress, state, result):
             return False
 
 
+def _ascension_timeout_status(tab, started, job):
+    try:
+        report = exotic_status_for_username(tab["user_name"]) or {}
+        if (job and str(report.get("job_id") or report.get("jobId")) == str(job)
+                and started <= int(report.get("ts") or 0) <= now()):
+            stage = str(report.get("stage", "")).upper()
+            return {
+                "KEY_MISSING": "EXO key missing",
+                "EXOTIC_DOWNLOAD_FAILED": "EXO download failed",
+                "EXOTIC_COMPILE_FAILED": "EXO compile failed",
+                "EXOTIC_SOURCE_UNAVAILABLE": "EXO unavailable",
+                "EXOTIC_RUNTIME_FAILED": "EXO runtime failed",
+                "EXOTIC_STARTED": "Unconfirmed",
+            }.get(stage, "EXO start unclear")
+        paths = autoexec_paths_for_tab(tab, "1", filename=AUTOEXEC_MARKET_LOADER_FILE)
+        if paths:
+            for path in paths:
+                try:
+                    Path(path).stat()
+                    break
+                except FileNotFoundError:
+                    continue
+            else:
+                return "NOMO loader missing"
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return "EXO unverified"
+
+
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=None):
     global _STOP_REQUESTED
     pkg = tab["package"]
@@ -9535,9 +9564,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
             if not waiting and garden_cooldown(state) == "Clear" and ascension_progress(state)[0] != "-" and type(state.get("garden_coins")) is int:
                 baseline = state["total_rebirths"], state["garden_coins"]
                 waiting = True
+                waiting_job = state["job_id"]
                 deadline = time.monotonic() + 90
                 print("Waiting for EXO / Pandora ascension", flush=True)
-        return ("Unconfirmed" if waiting else "No fresh data"), now() + 900
+        return (_ascension_timeout_status(tab, started, waiting_job) if waiting else "No fresh data"), now() + 900
     finally:
         if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
             _rotation_close(pkg, cfg, peers)
@@ -46795,6 +46825,8 @@ def _setup_install_market_loader_for_packages(cfg, packages, path_mode):
                     continue
 
                 _write_nomo_autoexec_text(path, MARKET_LOADER_AUTOEXEC_TEMPLATE)
+                if path.read_text(encoding="utf-8") != MARKET_LOADER_AUTOEXEC_TEMPLATE:
+                    raise OSError("GAG loader read-back mismatch")
                 written[key] = (True, f"saved: {path}")
                 ok_count += 1
                 notes.append(f"saved: {path}")
@@ -47720,6 +47752,27 @@ def _ascension_finish(cfg, selected, counters, local_ok):
     return ready
 
 
+def _ascension_layout(cfg, selected):
+    # All selected clones use one slot. Leave Termux and grid settings alone.
+    try:
+        width, height = _screen_size(cfg)
+        top = max(0, int(cfg.get("layout_top", 60))) + 8
+        right = int(width * 0.47)
+        rect = [8, top, right, min(height - 8, top + int((right - 8) * 0.75))]
+        if right < 100 or rect[3] - top < 80:
+            return [(pkg, False, "invalid screen bounds") for pkg in selected]
+    except (OSError, ValueError, TypeError):
+        return [(pkg, False, "screen size unavailable") for pkg in selected]
+    results = []
+    for pkg in selected:
+        try:
+            ok, note = _set_app_cloner_bounds(pkg, rect, cfg)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ok, note = False, type(exc).__name__
+        results.append((pkg, ok, note))
+    return results
+
+
 @_preserve_option13_solver_settings
 def new_redfinger_setup_wizard(cfg=None):
     """Full-auto one-time setup with Delta-global or Arceus per-clone storage.
@@ -47948,7 +48001,7 @@ def new_redfinger_setup_wizard(cfg=None):
         )
 
     market_loader_results = []
-    if role in ("market", "hatcher"):
+    if ascension or role in ("market", "hatcher"):
         clear()
         banner("SETUP: MARKET / HATCHER GAG LOADER", cfg)
         print(col("Install/update NOMO GAG/Market loader: YES (automatic)", GREEN))
@@ -48137,7 +48190,10 @@ def new_redfinger_setup_wizard(cfg=None):
         pause()
         return
 
-    if not ascension:
+    if ascension:
+        print("Saving one left-side window for selected clones. Termux stays in place.")
+        ascension_bounds = _ascension_layout(cfg, selected)
+    else:
         clear()
         banner("SETUP: AUTO FLOATING LAYOUT", cfg)
         print(col("Auto layout for selected packages: YES (automatic)", GREEN))
@@ -48292,7 +48348,7 @@ def new_redfinger_setup_wizard(cfg=None):
                 f"{note}"
             )
 
-    if role in ("market", "hatcher"):
+    if ascension or role in ("market", "hatcher"):
         print("")
         print(col("GAG / Market loader:", BOLD))
         for pkg, ok, note in market_loader_results:
@@ -48326,8 +48382,15 @@ def new_redfinger_setup_wizard(cfg=None):
     print("")
     if ascension:
         try:
+            for pkg, ok, note in ascension_bounds:
+                if not ok:
+                    print(f"{pkg} • layout skipped • {note}")
+            verified = {pkg for pkg, ok, _ in market_loader_results if ok}
+            missing = set(selected) - verified
+            if missing:
+                print("GAG loader unverified • check 12 → 7 • " + ", ".join(sorted(missing)))
             _ascension_finish(cfg, selected, counter_results,
-                              final_mode_ok and final_active_mode == runtime_mode and package_lock_ok)
+                              not missing and final_mode_ok and final_active_mode == runtime_mode and package_lock_ok)
         except (OSError, ValueError) as exc:
             print(f"Setup checks incomplete ({type(exc).__name__}). Verify accounts in option 23.")
         pause()

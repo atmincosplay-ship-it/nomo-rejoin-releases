@@ -121,11 +121,15 @@ class AscensionSetup(TestCase):
         self.stub("_setup_install_counter_for_packages", counters)
         server = self.stub("run_private_server_fetch_shared", dict(ok=True, hcfg={}))
         layout = self.stub("_apply_auto_layout_from_setup", {})
+        asc_layout = self.stub("_ascension_layout", [])
+        loader = self.stub("_setup_install_market_loader_for_packages", counters)
         self.stub("active_rejoin_mode", "rejoin_only")
         self.stub("active_mode_label", "LOCAL")
         finish = self.stub("_ascension_finish", True)
         app.new_redfinger_setup_wizard(cfg)
         layout.assert_not_called()
+        asc_layout.assert_called_once_with(cfg, selected)
+        loader.assert_called_once_with(cfg, selected, "1")
         self.assertEqual(cfg["cloudflare_secret"], "test-secret")
         self.assertFalse(cfg["jsonbin_hatchers_enabled"])
         self.assertEqual(server.call_args.kwargs["place_id_override"], "126884695634066")
@@ -142,3 +146,32 @@ class AscensionSetup(TestCase):
         self.assertEqual(len(self.install.call_args.args[1]), 14)
         self.assertNotIn("pkg2", [item["pkg"] for item in self.stop.call_args.args[1]])
         self.assertEqual(self.save.call_args.args[0]["market"], {"2", "99"})
+
+class AscensionDisplay(TestCase):
+    def test_all_share_left_slot(self):
+        with patch.object(app, "_screen_size", return_value=(1280,720)), patch.object(
+                app, "_set_app_cloner_bounds", return_value=(True, "ok")) as bounds, patch.object(
+                app, "_set_termux_float_bounds") as termux:
+            packages = [f"clone{i}" for i in range(15)]
+            app._ascension_layout({}, packages)
+            self.assertEqual([c.args[0] for c in bounds.call_args_list], packages)
+            self.assertEqual(len({tuple(c.args[1]) for c in bounds.call_args_list}), 1)
+            self.assertLess(bounds.call_args.args[1][2], 640)
+            termux.assert_not_called()
+
+    def test_current_job_only(self):
+        status = dict(stage="EXOTIC_RUNTIME_FAILED", ts=101, job_id="abc")
+        with patch.object(app, "exotic_status_for_username", return_value=status), patch.object(
+                app, "autoexec_paths_for_tab", return_value=[]):
+            tab = {"user_name":"Test"}
+            self.assertEqual(app._ascension_timeout_status(tab,100,"abc"), "EXO runtime failed")
+            self.assertEqual(app._ascension_timeout_status(tab,100,"other"), "EXO unverified")
+            self.assertEqual(app._ascension_timeout_status(tab,102,"abc"), "EXO unverified")
+
+    def test_bad_write(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "autoexec_tabs",
+                return_value=[{"package":"clone"}]), patch.object(app, "autoexec_paths_for_tab",
+                return_value=[Path(folder)/"test.lua"]), patch.object(app, "_write_nomo_autoexec_text"):
+            self.assertFalse(app._setup_install_market_loader_for_packages({},["clone"],"1")[0][1])
