@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.235"
+__version__ = "V4.81.236"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -38332,19 +38332,21 @@ def _exotic_writer_readiness(cfg, state):
     return f"ACTIVE - NEXT GENERATION {_exotic_menu_wait(refresh_at)}", GREEN
 
 
+def _exotic_menu_tick(cfg):
+    try:
+        exotic_key_manager_tick(cfg)
+    except Exception as exc:
+        log_activity(f"Exotic key manager menu tick failed: {cut(exc, 90)}", "", YELLOW)
+
+
 def exotic_key_settings_menu(cfg):
-    # V4.81.50: this menu used to block indefinitely inside input(), freezing both
-    # the visible countdowns and the normal Exotic manager tick.  Keep the menu
-    # live with a short select() wait so scheduled writer/reader work continues
-    # while an operator leaves this screen open.
+    # Termux does not report scrollback position. Keep idle ticks separate
+    # from screen updates so users can read a long snapshot without jumps.
     drain_stdin()
-    menu_refresh_seconds = 2.0
+    live = False
     while True:
         cfg = load_config()
-        try:
-            exotic_key_manager_tick(cfg)
-        except Exception as exc:
-            log_activity(f"Exotic key manager menu tick failed: {cut(exc, 90)}", "", YELLOW)
+        _exotic_menu_tick(cfg)
         state = load_exotic_key_state()
         clear()
         banner("EXOTIC KEY MANAGER", cfg)
@@ -38421,20 +38423,33 @@ def exotic_key_settings_menu(cfg):
         print("9. Import legacy key_cloudflare.json")
         print("10. Re-sync saved key to local UID files")
         print("0. Back")
-        print(col("Live refresh: ~2s (Key Manager keeps running while this menu is open)", DIM))
+        mode = "Live (~2s)" if live else "Snapshot"
+        print(col(f"{mode} | R refresh | L toggle live | Key Manager runs as configured", DIM))
         print("\nChoose: ", end="", flush=True)
-        try:
-            ready, _, _ = select.select([sys.stdin], [], [], menu_refresh_seconds)
-        except Exception:
-            # Fallback for an unusual TTY where select() is unavailable.
-            ch = normalize_menu_choice(input())
-        else:
-            if not ready:
-                # No completed input line yet: redraw from fresh state.
-                continue
-            raw_choice = sys.stdin.readline()
-            ch = normalize_menu_choice(raw_choice)
+        while True:
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 2.0)
+            except (OSError, ValueError, TypeError):
+                ch = normalize_menu_choice(input())
+                break
+            if ready:
+                line = sys.stdin.readline()
+                if not line:
+                    return
+                ch = normalize_menu_choice(line)
+                break
+            if live:
+                ch = "r"
+                break
+            cfg = load_config()
+            _exotic_menu_tick(cfg)
+            writer = bool(cfg.get("exotic_key_writer_enabled", False))
 
+        if ch == "l":
+            live = not live
+            continue
+        if ch in ("r", ""):
+            continue
         if ch == "0":
             return
         if ch == "1":
@@ -38530,7 +38545,7 @@ def exotic_key_settings_menu(cfg):
             }
             text = labels.get(result, f"Writer result: {result}")
             print(col(text, RED if text.startswith("BLOCKED") else CYAN))
-            print(col("This menu refreshes automatically; Generated/Cloud/Secret status will update here.", DIM))
+            print(col("Use R to refresh status or L to toggle live updates.", DIM))
             time.sleep(1)
         elif ch == "9":
             ok, note = exotic_key_import_legacy_config(cfg)
