@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.177 — Option 7: cached account status and read-only refresh.
 # V4.81.176 — Filter EXO installs to installed profiles and verify per-account team overlays.
 # V4.81.175 — Option 17 → 10 cloud EXO pull and install preview.
 # V4.81.174 — Option 17 → 9 reversible UID cleanup.
@@ -2403,7 +2404,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.250"
+__version__ = "V4.81.177"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -11001,11 +11002,12 @@ def add_package_template(store, cfg=None):
     store.setdefault("package_templates", {})[name] = {"base": base, "count": count, "suffix_mode": suffix_mode}
     return True
 
-def select_packages_menu(cfg=None):
+def select_packages_menu(cfg=None, account_status=None):
     if cfg is None:
         cfg = load_config()
     return choose_packages_common(cfg, "SELECT PACKAGES FOR EXPORT", multi=True,
-                                  installed_only=True, include_discovered=True)
+                                  installed_only=True, include_discovered=True,
+                                  account_status=account_status)
 
 def select_package_template_common(store, cfg=None, kind="market"):
     while True:
@@ -35708,7 +35710,8 @@ def _parse_package_selection(raw, entries):
 
 def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_only=False,
                            installed_only=False, include_discovered=True,
-                           configured_only=False, allow_all=True, show_status=False):
+                           configured_only=False, allow_all=True, show_status=False,
+                           account_status=None):
     """Shared package picker. Returns package names; [] means back/cancel."""
     entries = package_registry_entries(cfg, include_discovered=include_discovered,
                                        configured_only=configured_only)
@@ -35741,7 +35744,10 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
         ])
         if show_status:
             rows[-1].append(_rotation_status_cell(e, by_package, schedule))
-    draw_table(headers, rows, widths, cfg, identities=[e.get("tab") or e for e in entries])
+    if account_status is not None:
+        _draw_option7_account_table(cfg, entries, account_status, picker=True)
+    else:
+        draw_table(headers, rows, widths, cfg, identities=[e.get("tab") or e for e in entries])
     if show_status:
         print(col("Saved status only. A timeout does not confirm a lock.", DIM))
     print("")
@@ -41007,14 +41013,199 @@ def export_cookies(selected_packages=None):
 
 
 
+
+def _option7_timestamp(value, stamp):
+    """Only plausible saved observation times; never invent a check time."""
+    try:
+        value = int(value)
+        return value if 0 < value <= stamp else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _option7_reason_status(reason, detail="", authoritative_face=False):
+    """Conservative interpretation of existing runtime/hold classifications."""
+    reason = str(reason or "").strip().lower().replace("_", " ")
+    detail = str(detail or "").lower()
+    text = reason + " " + detail
+    if authoritative_face or any(term in text for term in (
+        "explicit account locked", "unlock your account", "suspicious activity",
+        "account is locked",
+    )):
+        return "Face Lock"
+    if "face lock" in reason or "account locked" in text:
+        # Legacy generic/numeric-only face flags do not establish a real lock.
+        return "Unknown"
+    if any(term in text for term in (
+        "account banned", "user banned", "account terminated",
+        "user terminated", "account has been terminated",
+        "api user moderated/banned", "user is moderated",
+        "account is moderated", "account has been moderated",
+    )):
+        return "Banned"
+    if any(term in text for term in ("invalid/expired", "invalid cookie", "cookie invalid")) or reason == "invalid":
+        return "Invalid"
+    if "captcha" in reason or "challenge" in reason or reason == "verification":
+        return "Captcha"
+    return "Unknown"
+
+
+def _option7_saved_status(rt_tab, hold, stamp, unavailable=False):
+    """Pure, display-only interpretation; do not call recovery/auth helpers."""
+    rt = rt_tab if isinstance(rt_tab, dict) else {}
+    hold = hold if isinstance(hold, dict) else {}
+    candidates = []
+    active = []
+
+    def add(status, value, *, blocking=False):
+        ts = _option7_timestamp(value, stamp)
+        if ts:
+            candidates.append((ts, status))
+            if blocking and status != "Unknown":
+                active.append((ts, status))
+
+    api_status = str(rt.get("disconnect_ui_api_last_status") or "").lower()
+    api_ts = rt.get("disconnect_ui_api_last_check")
+    if api_status:
+        status = {
+            "valid": "Valid", "invalid": "Invalid", "challenge": "Captcha",
+        }.get(api_status, "Unknown")
+        if api_status == "moderated":
+            status = _option7_reason_status(
+                api_status, rt.get("disconnect_ui_api_last_detail"),
+                _authoritative_face_lock_runtime(rt),
+            )
+        add(status, api_ts)
+
+    face_authoritative = _authoritative_face_lock_runtime(rt)
+    moderation = str(rt.get("moderation_guard_last_status") or "").lower()
+    if moderation:
+        status = _option7_reason_status(
+            moderation, rt.get("moderation_guard_last_detail"),
+            face_authoritative and moderation == "face_lock",
+        )
+        # A clear moderation-only result is not a positive authentication test.
+        # It may invalidate an older restriction, but must not hide a known
+        # valid authentication result when there is no contradictory evidence.
+        if moderation != "clear" or not any(v == "Valid" for _, v in candidates):
+            add(status, rt.get("moderation_guard_last_check"))
+
+    if rt.get("face_lock_detected"):
+        add("Face Lock" if face_authoritative else "Unknown",
+            rt.get("face_lock_last_seen_at") or rt.get("face_lock_detected_at"),
+            blocking=True)
+    if rt.get("captcha_ui_visible"):
+        add("Captcha", rt.get("captcha_ui_last_seen_at"), blocking=True)
+    if rt.get("manual_login_needed"):
+        retry = _option7_timestamp(rt.get("manual_login_retry_at"), stamp)
+        reason = rt.get("manual_login_reason")
+        status = _option7_reason_status(
+            reason, rt.get("manual_login_detail"),
+            face_authoritative and "face" in str(reason or "").lower(),
+        )
+        add(status, rt.get("manual_login_detected_at"), blocking=not retry)
+    if hold:
+        retry = _option7_timestamp(hold.get("retry_at"), stamp)
+        status = _option7_reason_status(
+            hold.get("reason"), authoritative_face=(
+                face_authoritative and "face" in str(hold.get("reason") or "").lower()
+            ),
+        )
+        add(status, hold.get("timestamp"), blocking=not retry)
+
+    # An active explicit block outranks a valid-cookie check (a valid cookie can
+    # coexist with verification). Otherwise use the latest actual observation.
+    priority = {"Face Lock": 5, "Banned": 4, "Captcha": 3, "Invalid": 2,
+                "Unknown": 1, "Valid": 0}
+    records = active or candidates
+    if records:
+        ts, status = max(records, key=lambda item: (item[0], priority[item[1]]))
+        return status, ts
+    return ("Unknown", 0) if unavailable or rt.get("manual_login_needed") else ("Not checked", 0)
+
+
+def _option7_status_snapshot(entries):
+    """Read persisted package status only; no cookie, network or session calls."""
+    stamp = now()
+    data, error = _nomo_parse_dict_file(NOMO_FILE)
+    unavailable = data is None and error != "missing"
+    if data is None and unavailable:
+        data, _ = _nomo_parse_dict_file(NOMO_LAST_GOOD_FILE)
+    if data is None and error == "missing":
+        runtime, error = _nomo_parse_dict_file(RUNTIME_FILE)
+        unavailable = runtime is None and error != "missing"
+    else:
+        runtime = (data or {}).get("runtime_market", {})
+    if not isinstance(runtime, dict):
+        runtime, unavailable = {}, True
+
+    holds, error = _protected_json_parse_dict(_CAPTCHA_HOLD_FILE)
+    if holds is None and error != "missing":
+        unavailable = True
+        holds, _ = _protected_json_parse_dict(_protected_json_backup_path(_CAPTCHA_HOLD_FILE))
+    holds = holds or {}
+    return {
+        e["package"]: _option7_saved_status(
+            runtime.get(e["package"]), holds.get(e["package"]), stamp, unavailable,
+        )
+        for e in entries
+    }
+
+
+def _draw_option7_account_table(cfg, entries, snapshot, picker=False):
+    """Compact width-aware table for Termux, with the status next to Username."""
+    if not entries:
+        print(col("No installed packages found.", YELLOW))
+        return
+    labels = {"Valid": GREEN, "Invalid": RED, "Face Lock": RED,
+              "Captcha": YELLOW, "Banned": RED, "Unknown": YELLOW,
+              "Not checked": DIM}
+    # At 48 columns, use short date/time labels; wider terminals show both.
+    width = term_width(cfg)
+    long_time = width >= 60
+    time_width = 11 if long_time else 5
+    num_width = 3 if picker else 2
+    available = width - (16 + num_width + 11 + time_width)
+    pkg_width = max(5, min(13, available // 2))
+    name_width = max(5, available - pkg_width)
+    headers = ["No", "Package", "Username", "Status", "Checked" if long_time else "Seen"]
+    rows = []
+    today = datetime.now().date()
+    for index, e in enumerate(entries, 1):
+        status, ts = snapshot.get(e["package"], ("Not checked", 0))
+        when = "-"
+        if ts:
+            dt = datetime.fromtimestamp(ts)
+            when = dt.strftime("%d/%m %H:%M" if long_time else
+                               ("%H:%M" if dt.date() == today else "%d/%m"))
+        number = str(index) + ("*" if picker and e.get("enabled") else "")
+        rows.append([(number, CYAN), (short_pkg(e["package"]), WHITE),
+                     (e.get("username", e["package"]), WHITE),
+                     (status, labels.get(status, DIM)), (when, DIM)])
+    draw_table(headers, rows, [num_width, pkg_width, name_width, 11, time_width],
+               cfg, identities=[e.get("tab") or e for e in entries])
+    print(col("Saved status by package; account changes may make it stale.", DIM))
+    if not long_time:
+        print(col("Seen: HH:MM today, DD/MM for older records.", DIM))
+    if picker:
+        print(col("* = enabled", DIM))
+
+
 def cookie_menu(cfg):
+    entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
+    account_status = _option7_status_snapshot(entries)
+    refreshed_at = now()
     while True:
         clear()
         banner("COOKIE EXPORT", cfg)
+        _draw_option7_account_table(cfg, entries, account_status)
+        print(col("Snapshot read: " + datetime.fromtimestamp(refreshed_at).strftime("%H:%M:%S"), DIM))
+        print("")
         print("1. Export to local files")
         print("2. Export to webhook (with package selection)")
         print("3. Set webhook URL")
         print("4. Test webhook")
+        print("5. Refresh account status")
         print("0. Back")
         print("")
         webhook = cfg.get("cookie_webhook_url", "").strip()
@@ -41025,11 +41216,11 @@ def cookie_menu(cfg):
         if ch == "0":
             return
         elif ch == "1":
-            selected = select_packages_menu(cfg)
+            selected = select_packages_menu(cfg, account_status=account_status)
             if selected:
                 export_cookies(selected)
         elif ch == "2":
-            selected = select_packages_menu(cfg)
+            selected = select_packages_menu(cfg, account_status=account_status)
             if selected:
                 export_cookies_webhook(cfg, selected)
         elif ch == "3":
@@ -41041,6 +41232,10 @@ def cookie_menu(cfg):
                 pause()
         elif ch == "4":
             test_webhook(cfg)
+        elif ch == "5":
+            entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
+            account_status = _option7_status_snapshot(entries)
+            refreshed_at = now()
         else:
             print("Invalid.")
             time.sleep(1)
