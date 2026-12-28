@@ -2374,7 +2374,6 @@ import os
 import base64
 import copy
 import functools
-from contextlib import contextmanager
 import re
 import sys
 import json
@@ -2402,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.229"
+__version__ = "V4.81.226"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -5392,7 +5391,7 @@ def short_link(link):
 
 
 def stop_requested():
-    if _STOP_REQUESTED or _resume_stopped():
+    if _STOP_REQUESTED:
         return True
 
     try:
@@ -5619,9 +5618,7 @@ def _wake_session(tab, cfg, target, runtime):
                 and _rotation_identity(tab, state) and str(state.get("place_id")) == place
                 and _hatcher_session_status(state, place, runtime)[0] in ("Linked", "Reported")
                 and not state.get("disconnected")):
-            log_activity("Window recovery verified by new matching game report", pkg, GREEN)
             return True
-    log_activity("Window recovery unconfirmed after 12s. No matching game report.", pkg, YELLOW)
     return False
 
 
@@ -9611,181 +9608,6 @@ def _focus_existing_task(cfg, pkg, expected=None):
     return True, f"Task {task} focus requested. PID unchanged. Android did not confirm visibility."
 
 
-@contextmanager
-def _rejoin_controller(label):
-    """One interactive watchdog or manual restart per Termux home."""
-    import fcntl
-    try:
-        directory = Path.home() / ".nomo"
-        directory.mkdir(parents=True, exist_ok=True)
-        handle = (directory / "controller.lock").open("a+")
-    except OSError:
-        print("Cannot open NOMO controller lock. Check Termux storage.")
-        yield False
-        return
-    with handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.seek(0)
-            owner = handle.read(100).strip() or "another NOMO session"
-            print(f"Busy • {owner} controls rejoin. Stop it before starting {label}.")
-            yield False
-            return
-        except OSError:
-            print("Cannot verify controller ownership. No apps changed.")
-            yield False
-            return
-        handle.seek(0)
-        handle.truncate()
-        handle.write(f"{label} (PID {os.getpid()})")
-        handle.flush()
-        yield True
-
-
-# Only long-running controllers own a checkpoint. Never replay manual operations.
-_resume_active = None
-
-
-def _resume_root():
-    return Path.home() / ".nomo"
-
-
-def _resume_stopped():
-    return _resume_active is not None and not _resume_active.exists()
-
-
-def _resume_accounts(cfg, mode, selected=None):
-    def identities(tabs):
-        return [[str(t["package"]), str(t.get("user_id") or t.get("roblox_user_id") or ""),
-                 str(t.get("user_name") or t.get("hatcher_name") or t.get("booster_name") or "").casefold()]
-                for t in tabs if t.get("package") and t.get("enabled", True)]
-
-    if mode == "ascension":
-        return [identities(selected)]
-    groups = [identities(cfg.get("tabs", []))]
-    if mode in ("hatcher", "booster"):
-        groups.append(identities(hatcher_profiles(load_hatcher_config(), enabled_only=True)))
-    if mode == "booster":
-        groups.append(identities(booster_profiles(load_booster_config(), enabled_only=True)))
-    return groups
-
-
-@contextmanager
-def _resume_session(cfg, mode, selected=None, attempts=0):
-    global _resume_active
-    root = _resume_root()
-    checkpoint = root / "resume.json"
-    if not (root / "resume.enabled").exists():
-        if attempts:
-            raise ValueError("Resume disabled.")
-        yield
-        return
-    record = dict(mode=mode, accounts=_resume_accounts(cfg, mode, selected), attempts=attempts)
-    if attempts and not checkpoint.exists():
-        raise ValueError("Resume cancelled.")
-    _protected_json_atomic_write(checkpoint, record)
-    _resume_active = checkpoint
-    try:
-        yield
-    finally:
-        # Normal returns, safety halts and Ctrl+C disarm recovery. Process
-        # termination (including Android reclaiming Termux) leaves it armed.
-        _resume_active = None
-        checkpoint.unlink(missing_ok=True)
-
-
-def _resume_run():
-    import fcntl
-    root = _resume_root()
-    checkpoint = root / "resume.json"
-    if not checkpoint.exists() or not (root / "resume.enabled").exists():
-        return False
-    with _rejoin_controller("Resume") as owned:
-        if not owned or not checkpoint.exists():
-            return False
-        try:
-            record = json.loads(checkpoint.read_text())
-            mode = record["mode"]
-            attempts = record["attempts"]
-            if type(attempts) is not int or not 0 <= attempts < 2:
-                raise ValueError("Repeated interruptions")
-            cfg = load_config()
-            if mode == "ascension":
-                tabs = garden_tracker_tabs(cfg)
-                packages = [row[0] for row in record["accounts"][0]]
-                selected = [t for t in tabs if t["package"] in packages]
-                if not selected or _resume_accounts(cfg, mode, selected) != record["accounts"]:
-                    raise ValueError("Garden selection changed")
-            elif (mode not in REJOIN_MODE_ORDER or active_rejoin_mode(cfg) != mode
-                  or _resume_accounts(cfg, mode) != record["accounts"]):
-                raise ValueError("Mode or accounts changed")
-        except (ValueError, TypeError, KeyError, IndexError, OSError):
-            print("Resume paused. Check accounts and start manually.")
-            return False
-        if not checkpoint.exists():
-            return False
-        print(f"Resuming {mode}. Use nomo-dev resume stop to end this session.")
-        if mode != "ascension":
-            with _resume_session(cfg, mode, attempts=attempts + 1):
-                start_active_rejoin_mode(cfg)
-        else:
-            with (root / "rotation.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
-                peers.update(t["package"] for t in tabs)
-                cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=packages,
-                           _rotation_idle={})
-                selected = _rotation_private_plan(tabs, selected, list(hatcher_profiles(
-                    load_hatcher_config(), enabled_only=False)), cfg)
-                cfg["_rotation_tabs"] = {t["package"]: t for t in selected}
-                if checkpoint.exists():
-                    _run_garden_rotation(cfg, selected, root, attempts + 1)
-        return True
-
-
-def _resume_command(action):
-    import shlex
-    root = _resume_root()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    enabled = root / "resume.enabled"
-    checkpoint = root / "resume.json"
-    hook = Path.home() / ".termux/boot/nomo-dev-resume"
-    if action in ("stop", "off"):
-        checkpoint.unlink(missing_ok=True)
-        if action == "off":
-            enabled.unlink(missing_ok=True)
-            hook.unlink(missing_ok=True)
-            (root / "resume-app.py").unlink(missing_ok=True)
-        print("Resume stop requested. Allow the current operation to finish.")
-    elif action in ("on", "boot"):
-        if action == "boot":
-            hook.parent.mkdir(parents=True, exist_ok=True)
-            # The dev launcher lives on shared storage. Pin the approved build.
-            source = Path(__file__).resolve()
-            build = source.read_bytes()
-            digest = hashlib.sha256(build).hexdigest()
-            (root / "resume-app.py").write_bytes(build)
-            hook.write_text("#!/data/data/com.termux/files/usr/bin/sh\n"
-                            "umask 077\n"
-                            "sleep 30\n"
-                            'test -f "$HOME/.nomo/resume.json" || exit 0\n'
-                            f"app={shlex.quote(str(source))}\n"
-                            f'test "$(sha256sum < "$app" | cut -c1-64)" = "{digest}" || exit 1\n'
-                            'python -I -u "$HOME/.nomo/resume-app.py" resume run </dev/null >"$HOME/.nomo/resume.log" 2>&1 &\n')
-            hook.chmod(0o700)
-            print("Termux:Boot required. Repeat resume boot after updating NOMO.")
-        enabled.touch(mode=0o600)
-        print("Resume enabled for future Option 1 and normal Option 24 runs.")
-    elif action == "run":
-        if not _resume_run():
-            print("No session resumed.")
-    else:
-        print("Resume", "on" if enabled.exists() else "off", "| checkpoint", checkpoint.exists(),
-              "| boot hook", hook.exists())
-        print("nomo-dev resume [on|boot|run|stop|off]")
-
-
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -9813,26 +9635,23 @@ def garden_rotation_menu(cfg):
             return _garden_refresh(selected, tabs, root / "garden-accounts.json")
         if mode == "n":
             return _rotation_discord_settings(root / "rotation-discord.url")
-        with _rejoin_controller("Ascension") as owned:
-            if not owned:
-                return
-            if mode == "w":
-                for tab in selected:
-                    print(_rotation_restore_window(cfg, tab["package"]))
-                pause()
-                return
-            profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
-            selected = _rotation_private_plan(tabs, selected, profiles, cfg)
-            cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
-            cfg["_rotation_idle"] = {}
+        if mode == "w":
             for tab in selected:
-                label = "PRIVATE via " + tab["_rotation_host"]
-                print(f"{tab['package']} • requested route {label}")
-            print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
-            if mode == "t":
-                _test_garden_rotation(cfg, selected)
-            elif not mode:
-                _run_garden_rotation(cfg, selected, root)
+                print(_rotation_restore_window(cfg, tab["package"]))
+            pause()
+            return
+        profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
+        selected = _rotation_private_plan(tabs, selected, profiles, cfg)
+        cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
+        cfg["_rotation_idle"] = {}
+        for tab in selected:
+            label = "PRIVATE via " + tab["_rotation_host"]
+            print(f"{tab['package']} • requested route {label}")
+        print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
+        if mode == "t":
+            _test_garden_rotation(cfg, selected)
+        elif not mode:
+            _run_garden_rotation(cfg, selected, root)
 
 
 def _test_garden_rotation(cfg, tabs):
@@ -10023,17 +9842,17 @@ class _RotationAlerts:
         self.send("summary", "📊 Six-hour progress • last reported coins\n" + "\n".join(lines))
 
 
-def _run_garden_rotation(cfg, tabs, root, attempts=0):
+def _run_garden_rotation(cfg, tabs, root):
     alerts = _RotationAlerts(root)
     try:
-        _rotation_loop(cfg, tabs, root, alerts, attempts)
+        _rotation_loop(cfg, tabs, root, alerts)
     except Exception:
         if not _STOP_REQUESTED:
             alerts.send("halt", "🔴 Rotation halted. Check the NOMO terminal for details.")
         raise
 
 
-def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
+def _rotation_loop(cfg, tabs, root, alerts):
     history = root / "garden-400.json"
     schedule = root / "garden-rotation.json"
     completed, saved = [json.loads(p.read_text()) if p.exists() else {} for p in (history, schedule)]
@@ -10074,79 +9893,77 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         print("All selected accounts reached 400.")
     else:
         print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
-        if not attempts and input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
+        if input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
             return
-    with _resume_session(cfg, "ascension", tabs, attempts):
-        if queue:
-            _rotation_prepare(cfg, tabs)
-        _protected_json_atomic_write(history, completed)
-        for key in reached:
-            alerts.result(accounts[key])
-        if not queue:
-            return
-        print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
-        while queue and not _rejoin_only_poll_stop():
-            alerts.summary(accounts)
-            key = min(queue, key=lambda k: queue[k][0])
-            due, tab = queue[key]
-            delay = due - now()
-            if delay > 0:
-                if live:
-                    while delay > 0:
-                        alerts.summary(accounts)
-                        _rotation_dashboard(cfg, accounts, recent,
-                                            f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
-                        if not _rejoin_only_sleep(min(delay, 2)):
-                            return
-                        delay = due - now()
-                else:
-                    print(f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}", flush=True)
-                    if alerts.url and delay > alerts.next_summary - now():
-                        if not _rejoin_only_sleep(max(1, alerts.next_summary - now())):
-                            break
-                        continue
-                    if not _rejoin_only_sleep(delay):
-                        break
-            previous, _ = read_state(tab)
-            row = accounts[key]
-            row[3:] = ["Checking", 0]
-            def show_active(message):
-                upcoming = [(when, other["user_name"]) for k, (when, other) in queue.items() if k != key]
-                if row[4]:
-                    upcoming.append((row[4], row[1]))
-                if upcoming:
-                    when, name = min(upcoming, key=lambda item: item[0])
-                    wait = f"in {_rotation_wait_text(when - now())}" if when > now() else "queued"
-                    message += f"  |  Next: {name} {wait}"
-                _rotation_dashboard(cfg, accounts, recent, message)
-
-            def progress(state, result, shopping=None):
-                row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
-                if not live:
-                    return
-                message = f"{row[1]} • {row[3]}"
-                if shopping is not None:
-                    message += f" • Shopping {shopping}s"
-                show_active(message)
-
+        _rotation_prepare(cfg, tabs)
+    _protected_json_atomic_write(history, completed)
+    for key in reached:
+        alerts.result(accounts[key])
+    if not queue:
+        return
+    print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
+    while queue and not _rejoin_only_poll_stop():
+        alerts.summary(accounts)
+        key = min(queue, key=lambda k: queue[k][0])
+        due, tab = queue[key]
+        delay = due - now()
+        if delay > 0:
             if live:
-                show_active(f"Checking {row[1]} • private request")
-            status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
-            if status == "Stopped":
-                break
-            print(f"{tab['user_name']} • {status}", flush=True)
-            _protected_json_atomic_write(history, completed)
-            saved[key] = {"due": due, "status": status}
-            _protected_json_atomic_write(schedule, saved)
-            row[3:] = [status, due]
-            alerts.result(row)
-            recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
-            if live and len(queue) == 1 and not due:
-                _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
-            if due:
-                queue[key] = due, tab
+                while delay > 0:
+                    alerts.summary(accounts)
+                    _rotation_dashboard(cfg, accounts, recent,
+                                        f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
+                    if not _rejoin_only_sleep(min(delay, 2)):
+                        return
+                    delay = due - now()
             else:
-                del queue[key]
+                print(f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}", flush=True)
+                if alerts.url and delay > alerts.next_summary - now():
+                    if not _rejoin_only_sleep(max(1, alerts.next_summary - now())):
+                        break
+                    continue
+                if not _rejoin_only_sleep(delay):
+                    break
+        previous, _ = read_state(tab)
+        row = accounts[key]
+        row[3:] = ["Checking", 0]
+        def show_active(message):
+            upcoming = [(when, other["user_name"]) for k, (when, other) in queue.items() if k != key]
+            if row[4]:
+                upcoming.append((row[4], row[1]))
+            if upcoming:
+                when, name = min(upcoming, key=lambda item: item[0])
+                wait = f"in {_rotation_wait_text(when - now())}" if when > now() else "queued"
+                message += f"  |  Next: {name} {wait}"
+            _rotation_dashboard(cfg, accounts, recent, message)
+
+        def progress(state, result, shopping=None):
+            row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
+            if not live:
+                return
+            message = f"{row[1]} • {row[3]}"
+            if shopping is not None:
+                message += f" • Shopping {shopping}s"
+            show_active(message)
+
+        if live:
+            show_active(f"Checking {row[1]} • private request")
+        status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
+        if status == "Stopped":
+            break
+        print(f"{tab['user_name']} • {status}", flush=True)
+        _protected_json_atomic_write(history, completed)
+        saved[key] = {"due": due, "status": status}
+        _protected_json_atomic_write(schedule, saved)
+        row[3:] = [status, due]
+        alerts.result(row)
+        recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
+        if live and len(queue) == 1 and not due:
+            _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
+        if due:
+            queue[key] = due, tab
+        else:
+            del queue[key]
 
 
 def garden_coin_tracker(cfg):
@@ -14870,21 +14687,11 @@ class RejoinCore:
             self.waiting_package = None
 
     def next_open_index(self):
-        current = time.monotonic()
-        for i, item in enumerate(self.open_queue):
-            if self.waiting_package and item["tab"]["package"] != self.waiting_package:
-                continue
-            if item.get("check_after", 0) <= current:
-                return i
-        return None
-
-    def defer_check(self, item, runtime, check):
-        # Delay this generation only. A retry still goes through full preflight.
-        delay = min(60, 2 * item.get("check_delay", 0)) or 5
-        item.update(check_delay=delay, check_after=time.monotonic() + delay,
-                    check_reason=f"{check} check unavailable")
-        runtime["note"] = f"{item['check_reason']} • retry in {delay}s"
-        self.requeue_front(item)
+        # Keep retries for the loading clone eligible behind queued siblings.
+        if self.waiting_package:
+            return next((i for i, item in enumerate(self.open_queue)
+                         if item["tab"]["package"] == self.waiting_package), None)
+        return 0
 
     def queue(self, tab, target, reason, **kwargs):
         return _queue_open(
@@ -15358,19 +15165,13 @@ class RejoinCore:
         if qpos <= 0:
             return status, note
         reason = ""
-        item = None
         try:
             item = self.latest(package)
             reason = str((item or {}).get("reason", "") or "")
         except Exception:
             reason = ""
         reason = cut(reason, 40) if reason else str(note or "queued")
-        if item and item.get("check_after"):
-            left = item["check_after"] - time.monotonic()
-            if left > 0:
-                return "Waiting", f"{item['check_reason']} • retry in {int(left + 0.999)}s"
-        index = self.next_open_index()
-        if index is not None and qpos == index + 1:
+        if qpos == 1:
             return "Next", f"next: {reason}"
         return "Waiting", f"queue #{qpos}: {reason}"
 
@@ -22570,7 +22371,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             core.save()
             return True
         if effective_status == "UNKNOWN":
-            core.defer_check(item, rt_tab, "Process")
+            core.requeue_front(item)
+            rt_tab["note"] = "queue deferred: process check unavailable"
             log_activity(
                 "queued recovery deferred; effective process state UNKNOWN (no open)",
                 pkg, YELLOW,
@@ -22589,7 +22391,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if is_hard:
         process_status, process_note = package_alive_status(pkg, cfg, fresh=True)
         if process_status == "UNKNOWN":
-            core.defer_check(item, rt_tab, "Process")
+            core.requeue_front(item)
+            rt_tab["note"] = "queued open deferred: process check unavailable"
             log_activity(
                 "hard open deferred; process check unavailable (no PID stop/open)",
                 pkg, YELLOW,
@@ -22620,7 +22423,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             return True
 
         if activity_status == "UNKNOWN":
-            core.defer_check(item, rt_tab, "Activity")
+            core.requeue_front(item)
+            rt_tab["note"] = "task-lost recovery deferred; ActivityRecord query unavailable"
             log_activity(
                 "Hatcher task-lost recovery deferred; ActivityRecord query unavailable",
                 pkg,
@@ -22752,7 +22556,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     ):
         has_peer, peer_note, peer_query_ok = noka_live_sibling_detail(pkg, cfg)
         if not peer_query_ok:
-            core.defer_check(item, rt_tab, "Sibling PID")
+            core.requeue_front(item)
+            rt_tab["note"] = "Market cache recovery deferred; sibling PID query unavailable"
             log_activity(
                 "Market cache recovery deferred; peer safety query unavailable",
                 pkg,
@@ -22866,7 +22671,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             # not have permission to make a destructive decision this cycle.
             healed_status, healed_note = package_alive_status(pkg, cfg, fresh=True)
             if healed_status == "UNKNOWN":
-                core.defer_check(item, rt_tab, "Process")
+                core.requeue_front(item)
+                rt_tab["note"] = "open recheck deferred: process check unavailable"
                 log_activity(
                     "open recheck UNKNOWN; hard recovery deferred (no PID stop/open): "
                     + cut(healed_note, 70),
@@ -22914,7 +22720,8 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if is_hard and cfg.get("preopen_auth_ui_guard_enabled", True):
         auth_status, auth_process_note = package_alive_status(pkg, cfg, fresh=True)
         if auth_status == "UNKNOWN":
-            core.defer_check(item, rt_tab, "Process")
+            core.requeue_front(item)
+            rt_tab["note"] = "auth pre-open check deferred: process UNKNOWN"
             log_activity("auth pre-open guard UNKNOWN; no PID stop/open", pkg, YELLOW)
             core.save()
             return True
@@ -49669,9 +49476,6 @@ def handle_nomo_cli_command():
     if len(sys.argv) < 2:
         return False
     command = clean_terminal_input(sys.argv[1]).lower()
-    if command == "resume":
-        _resume_command(sys.argv[2].lower() if len(sys.argv) > 2 else "status")
-        return True
     if command in {"menu", "open", "ui", "main"}:
         return False
     if command not in {"update", "install", "version", "rollback", "source", "repo", "repair", "doctor", "diag", "status", "why", "route", "routes", "list", "ls"}:
@@ -50821,40 +50625,25 @@ def _rejoin_only_link(tab, cfg):
 
 
 def _rejoin_only_state(tab):
-    """Use the same workspace resolution as the other modes, including shared folders."""
-    if not (tab.get("stat_file") or tab.get("state_file")):
+    path_text = str(tab.get("stat_file") or tab.get("state_file") or "").strip()
+    if not path_text:
+        return None
+    path = Path(path_text)
+    if not path.exists() or not path.is_file():
         return None
     try:
-        state, error = read_state(dict(tab, stat_file=tab.get("stat_file") or tab.get("state_file")))
-        if error or not state_timestamp_valid(state) or int(state["ts"]) > now():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        ts = int(data.get("ts", 0) or 0)
+        if ts <= 0:
             return None
-        expected = str(tab.get("user_name") or tab.get("username") or "").strip()
-        uid = str(tab.get("user_id") or tab.get("roblox_user_id") or "")
-        if expected and expected.casefold() != str(state.get("username") or "").strip().casefold():
-            return None
-        if uid and uid != str(state.get("user_id") or ""):
-            return None
-        return dict(state, age=now() - int(state["ts"]))
-    except (OSError, ValueError, TypeError):
+        return {
+            "ts": ts,
+            "age": max(0, now() - ts),
+            "username": str(data.get("username") or tab.get("user_name") or ""),
+        }
+    except Exception:
         return None
 
-
-def _local_restore_one(candidates, cfg):
-    """Focus at most one hidden task per pass. Never launch or stop a live package."""
-    if not candidates or not cfg.get("minimized_window_detection_enabled", True):
-        return
-    dump = _window_dump(cfg)
-    for tab, item in sorted(candidates, key=lambda pair: pair[1].get("window_wake_at", 0)):
-        pkg = tab["package"]
-        if (not _window_hidden(dump, pkg) or item.get("manual_login_needed")
-                or item.get("face_lock_detected") or item.get("captcha_ui_visible") or is_on_hold(pkg)):
-            continue
-        place = extract_place_id_from_link(_rejoin_only_link(tab, cfg)) or tab.get("expected_place_id")
-        if not place or package_alive_status(pkg, cfg, fresh=True)[0] != "ALIVE":
-            continue
-        resumed = _wake_session(dict(tab, expected_place_id=str(place)), cfg, "local", item)
-        item["status"] = "restored: fresh report" if resumed else "hidden: unconfirmed"
-        return
 
 
 def _rejoin_only_open(tab, cfg, reason, hard=True):
@@ -50888,7 +50677,7 @@ def _rejoin_only_open(tab, cfg, reason, hard=True):
 
 def _rejoin_only_poll_stop():
     try:
-        if globals().get("_STOP_REQUESTED", False) or _resume_stopped():
+        if globals().get("_STOP_REQUESTED", False):
             return True
         ready, _, _ = select.select([sys.stdin], [], [], 0)
         if ready:
@@ -50969,12 +50758,11 @@ def start_rejoin_only(cfg):
         current_time = now()
         rows = []
         actions = []
-        wake_candidates = []
         use_state = bool(cfg.get("rejoin_only_use_state_heartbeat", False))
         stale_seconds = max(60, int(cfg.get("rejoin_only_stale_seconds", 300) or 300))
         max_state_age = max(stale_seconds, int(cfg.get("rejoin_only_state_max_valid_age_seconds", 86400) or 86400))
         grace = max(30, int(cfg.get("rejoin_only_post_open_grace_seconds", 300) or 300))
-        dead_confirm = max(0, int(cfg.get("rejoin_only_dead_confirm_seconds", 20) or 0))
+        dead_confirm = max(0, int(cfg.get("rejoin_only_dead_confirm_seconds", 20) or 20))
         reopen_cooldown = max(15, int(cfg.get("rejoin_only_min_reopen_seconds", 60) or 60))
         stagger = max(0, int(cfg.get("rejoin_only_delay_between_open_seconds", 20) or 20))
 
@@ -50987,9 +50775,6 @@ def start_rejoin_only(cfg):
             state = _rejoin_only_state(tab) if use_state else None
             state_age = state.get("age") if state else None
             state_fresh = state is not None and state_age <= stale_seconds
-
-            interrupted = bool(state_fresh and (state.get("disconnected") or not state_is_clean(state)
-                                                 or state.get("session_signal") == "no_game"))
 
             # A fresh heartbeat overrides a false-negative/inconclusive PID check.
             if state_fresh:
@@ -51013,7 +50798,7 @@ def start_rejoin_only(cfg):
             status = "healthy" if alive else "dead confirm"
 
             _observe_recovery_stability(
-                item, process_status == "ALIVE" and ((state_fresh and not interrupted) or not use_state),
+                item, process_status == "ALIVE" and (state_fresh or not use_state),
                 state.get("ts", 0) if use_state and state else current_time,
             )
             if hold_reason:
@@ -51030,16 +50815,12 @@ def start_rejoin_only(cfg):
                     status = "queued: closed"
                 else:
                     status = f"dead {dead_for}s"
-            elif interrupted:
-                status = "session interrupted"
-            elif in_grace:
-                status = "loading"
-            elif use_state and not state_fresh:
-                status = f"stale {state_age}s" if state and state_age <= max_state_age else "no valid report"
-                if (state and process_status == "ALIVE" and _is_noka_clone_package(pkg)
-                        and current_time - item.get("window_wake_at", 0) >= 60
-                        and not _automatic_open_blocked(item)):
-                    wake_candidates.append((tab, item))
+            else:
+                if use_state and state is not None and state_age <= max_state_age:
+                    if state_age > stale_seconds:
+                        status = f"stale {state_age}s"
+                elif in_grace:
+                    status = "loading"
 
             item["alive"] = alive
             item["status"] = status
@@ -51082,8 +50863,7 @@ def start_rejoin_only(cfg):
 
         # One package at a time. Recheck health immediately before acting.
         if actions:
-            tab, item, reason, hard = min(actions, key=lambda a: a[1].get("last_check_attempt", 0))
-            item["last_check_attempt"] = now()
+            tab, item, reason, hard = actions[0]
             pkg = str(tab.get("package") or "")
             wait_for_stagger = stagger - max(0, current_time - last_open_any)
             if wait_for_stagger > 0 and not _rejoin_only_sleep(wait_for_stagger):
@@ -51105,10 +50885,6 @@ def start_rejoin_only(cfg):
                 item["status"] = "opened" if ok else f"open failed: {note}"
                 last_open_any = now()
                 _rejoin_only_save_runtime(runtime)
-
-        elif wake_candidates:
-            _local_restore_one(wake_candidates, cfg)
-            _rejoin_only_save_runtime(runtime)
 
         first_cycle = False
         interval = max(2, int(cfg.get("rejoin_only_check_interval_seconds", 10) or 10))
@@ -51329,11 +51105,7 @@ def rejoin_only_menu(cfg):
             rejoin_only_settings_menu(cfg)
             cfg = load_config()
         elif ch == "5":
-            with _rejoin_controller("Local restart") as owned:
-                if owned:
-                    rejoin_only_force_restart_all(cfg)
-                else:
-                    pause()
+            rejoin_only_force_restart_all(cfg)
         else:
             print("Invalid choice.")
             time.sleep(1)
@@ -54258,39 +54030,34 @@ def main():
             cfg = load_config()
             mode = active_rejoin_mode(cfg)
 
-            with _rejoin_controller(mode) as owned:
-                if not owned:
-                    pause()
-                    continue
-                # Same pre-start stage for every mode, just like other startup
-                # preparation such as Market workspace/config export.
-                run_startup_cache_cleanup(
-                    cfg,
-                    selected_packages=None,
-                    reason=(
-                        "Option 1 pre-start "
-                        + mode
-                    ),
-                    setup=False,
-                    show_screen=True,
-                )
+            # Same pre-start stage for every mode, just like other startup
+            # preparation such as Market workspace/config export.
+            run_startup_cache_cleanup(
+                cfg,
+                selected_packages=None,
+                reason=(
+                    "Option 1 pre-start "
+                    + mode
+                ),
+                setup=False,
+                show_screen=True,
+            )
 
-                print("")
-                print(col(
-                    "Cache cleanup complete -> starting " + str(mode).upper() + " watchdog...",
-                    CYAN,
-                ))
-                try:
-                    sys.stdout.flush()
-                except Exception:
-                    pass
+            print("")
+            print(col(
+                "Cache cleanup complete -> starting " + str(mode).upper() + " watchdog...",
+                CYAN,
+            ))
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
 
-                try:
-                    with _resume_session(cfg, mode):
-                        start_active_rejoin_mode(cfg)
-                finally:
-                    reset_terminal()
-                    drain_stdin()
+            try:
+                start_active_rejoin_mode(cfg)
+            finally:
+                reset_terminal()
+                drain_stdin()
             cfg = load_config()
             normalize_active_mode_flags(cfg)
 
@@ -54316,11 +54083,7 @@ def main():
 
         elif choice == "6":
             try:
-                with _rejoin_controller("Manual restart") as owned:
-                    if owned:
-                        force_restart_active_tabs_once(cfg)
-                    else:
-                        pause()
+                force_restart_active_tabs_once(cfg)
             finally:
                 reset_terminal()
                 drain_stdin()
@@ -54415,8 +54178,7 @@ def main():
 if __name__ == "__main__":
     try:
         if not handle_nomo_cli_command():
-            if not _resume_run():
-                main()
+            main()
     except KeyboardInterrupt:
         request_stop()
         reset_terminal()
