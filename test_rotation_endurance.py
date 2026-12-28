@@ -45,7 +45,7 @@ class Endurance(TestCase):
             self.assertLessEqual(len(launches), count * 40 + 3)
             if pkg == "free.nokaB" and launches.count(pkg) <= 2:
                 failures.append(clock)
-                earliest[pkg] = clock + 900
+                earliest[pkg] = clock + 300
                 return False, "offline"
             active = pkg
             return True, "opened"
@@ -109,19 +109,37 @@ class Endurance(TestCase):
 
     @patch.object(app, "now", return_value=1000)
     def test_per_account_retry_schedule(self, clock):
-        for reason, expected in (
-            ("Deferred", [5, 10, 20, 40, 60, 60]),
-            ("No fresh data", [15, 30, 60, 60]),
-            ("EXO key missing", [30, 60, 60]),
-            ("Check private server", [30, 60, 60]),
-        ):
+        for reason in ("Deferred", "No fresh data", "Launch failed", "EXO key missing",
+                       "EXO runtime failed", "Check private server", "Unconfirmed"):
             record = {}
-            for count, minutes in enumerate(expected, 1):
-                record = app._rotation_retry_record(json.loads(json.dumps(record)), reason, 1300)
-                self.assertEqual(record["due"], 1000 + minutes * 60)
+            for count in range(1, 11):
+                record = app._rotation_retry_record(json.loads(json.dumps(record)), reason, 4600)
+                self.assertEqual(record["due"], 1300)
                 self.assertEqual(record["failures"], count)
-            self.assertEqual(app._rotation_retry_record(record, "Launch failed", 1900)["failures"], 1)
+            changed = "Deferred" if reason == "Launch failed" else "Launch failed"
+            self.assertEqual(app._rotation_retry_record(record, changed, 1900)["failures"], 1)
             for status, due in (("Verified +10", 15000), ("Low funds", 87400),
                                 ("Cooldown", 1234), ("Done", 0), ("Check account", 0)):
                 self.assertEqual(app._rotation_retry_record(record, status, due),
                                  dict(status=status, due=due))
+
+    def test_saved_backoff_shortened_once(self):
+        with TemporaryDirectory() as folder, patch.object(app, "_rotation_prepare"), patch.object(
+                app, "_setup_yes_no", return_value=True), patch.object(app, "_rejoin_only_poll_stop",
+                return_value=True), patch.object(app, "read_state", return_value=(None, "missing")), patch.object(
+                app, "now", return_value=1000) as clock:
+            root = Path(folder)
+            schedule = root / "garden-rotation.json"
+            tabs = [dict(package=p, user_name=p) for p in "ABCDE"]
+            schedule.write_text(json.dumps({
+                "A/a": dict(status="No fresh data", failures=6, due=4600),
+                "B/b": dict(status="Cooldown", due=14500),
+                "C/c": dict(status="Low funds", due=87000),
+                "D/d": dict(status="Launch failed", due=1100),
+                "E/e": dict(status="Verified +10", due=14900)}))
+            app._run_garden_rotation({}, tabs, root)
+            clock.return_value = 1050
+            app._run_garden_rotation({}, tabs, root)
+            saved = json.loads(schedule.read_text())
+            self.assertEqual([saved[k]["due"] for k in sorted(saved)], [1300,14500,87000,1100,14900])
+            self.assertEqual(saved["A/a"]["failures"], 6)

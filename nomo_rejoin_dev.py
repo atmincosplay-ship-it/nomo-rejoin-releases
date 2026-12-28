@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.246"
+__version__ = "V4.81.247"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9492,6 +9492,9 @@ def _rotation_check_peers(cfg, targets, before=None):
     return peers
 
 
+_ROTATION_RETRY_SECONDS = 300
+
+
 def _rotation_ready(pkg, cfg, testing=False):
     """Retry read-only checks only. A failed launch must never be replayed here."""
     for delay in (0, 5, 15, 30):
@@ -9507,7 +9510,7 @@ def _rotation_ready(pkg, cfg, testing=False):
             reason = str(exc).removeprefix("Rotation halted. ")
         cfg.get("_rotation_idle", {}).pop(pkg, None)
     print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry scheduled"), flush=True)
-    return None, ("Deferred", now() + 300)
+    return None, ("Deferred", now() + _ROTATION_RETRY_SECONDS)
 
 
 def _rotation_shopping(progress, state, result):
@@ -9579,7 +9582,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                                reason="ascension rotation")
         if not ok:
             print("Launch failed", note)
-            return "Launch failed", now() + 900
+            return "Launch failed", now() + _ROTATION_RETRY_SECONDS
         deadline = time.monotonic() + 120
         waiting = False
         wake_checked = False
@@ -9603,7 +9606,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 owner = str(state.get("private_server_owner_id") or "")
                 expected_owner = uid if host == pkg else tab.get("_rotation_owner")
                 if state.get("is_private_server") is False or (owner and expected_owner and owner != expected_owner):
-                    return "Check private server", now() + 900
+                    return "Check private server", now() + _ROTATION_RETRY_SECONDS
             if testing:
                 coins = state.get("garden_coins")
                 timer = garden_cooldown(state)
@@ -9628,7 +9631,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 waiting_job = state["job_id"]
                 deadline = time.monotonic() + 90
                 print("Waiting for EXO / Pandora ascension", flush=True)
-        return (_ascension_timeout_status(tab, started, waiting_job) if waiting else "No fresh data"), now() + 900
+        return (_ascension_timeout_status(tab, started, waiting_job) if waiting else "No fresh data"), now() + _ROTATION_RETRY_SECONDS
     finally:
         if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
             _rotation_close(pkg, cfg, peers)
@@ -10303,22 +10306,21 @@ def _run_garden_rotation(cfg, tabs, root, attempts=0):
         raise
 
 
+def _rotation_retryable(status):
+    return bool(status) and status not in (
+        "Verified +10", "Cooldown", "Low funds", "Done", "Check account", "Stopped", "Check"
+    )
+
+
 def _rotation_retry_record(previous, status, due):
-    """Back off repeated failures for one package/account pair only."""
+    """Count repeated failures without extending their wait."""
     record = {"due": due, "status": status}
-    if not due or status in ("Verified +10", "Cooldown", "Low funds", "Done", "Check account", "Stopped"):
+    if not due or not _rotation_retryable(status):
         return record
-    if status == "Deferred":
-        minutes = 5
-    elif status in ("EXO key missing", "NOMO loader missing", "Check private server", "EXO compile failed"):
-        minutes = 30
-    else:
-        minutes = 15
     prior = previous.get("failures", 0)
     if type(prior) is not int or prior < 0 or previous.get("status") != status:
         prior = 0
-    minutes = min(60, minutes * 2 ** min(prior, 4))
-    record.update(failures=prior + 1, due=max(due, now() + minutes * 60))
+    record.update(failures=prior + 1, due=now() + _ROTATION_RETRY_SECONDS)
     return record
 
 
@@ -10328,6 +10330,8 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     completed, saved = [json.loads(p.read_text()) if p.exists() else {} for p in (history, schedule)]
     if not isinstance(completed, dict) or not isinstance(saved, dict):
         raise ValueError("Invalid local rotation history.")
+    retry_limit = now() + _ROTATION_RETRY_SECONDS
+    shortened = set()
     queue, rows = {}, []
     accounts, recent = {}, []
     reached = []
@@ -10357,6 +10361,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             elif type(seconds) is int and seconds > 0 and state["ts"] + seconds + 60 > now():
                 status, due = "Cooldown", state["ts"] + seconds + 60
         if status != "Done":
+            # Cap old backoff once, after honoring any real counter cooldown.
+            if due > retry_limit and _rotation_retryable(status):
+                due = retry_limit
+                shortened.add(key)
             queue[key] = (due, tab)
         accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
@@ -10377,8 +10385,12 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             alerts.result(accounts[key])
         if not queue:
             return
+        if shortened:
+            for key in shortened:
+                saved[key]["due"] = retry_limit
+            _protected_json_atomic_write(schedule, saved)
         _rotation_prepare(cfg, active)
-        print("Q + Enter to stop. Retries start at 5–30m and double up to 1h. Low funds retry in 24h.")
+        print("Q + Enter to stop. Failed visits retry in 5m. Low funds retry in 24h.")
         while queue and not _rejoin_only_poll_stop():
             alerts.summary(accounts)
             key = min(queue, key=lambda k: queue[k][0])
