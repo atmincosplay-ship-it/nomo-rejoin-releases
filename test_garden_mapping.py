@@ -49,3 +49,47 @@ class Mapping(TestCase):
         with self.assertRaises(ValueError):
             self.change()
         self.assertFalse(self.path.exists())
+
+    def test_isolated_counter_replaces_old_account(self):
+        self.tab["stat_file"] = "/storage/emulated/0/RobloxClone001/Workspace/Old_state.json"
+        with patch.object(app, "read_state", return_value=(self.state, None)):
+            mapped, = app.garden_tracker_tabs(self.cfg)
+            self.assertEqual(mapped["user_id"], "2")
+            self.assertEqual(mapped["user_name"], "New")
+            self.assertEqual(self.tab["user_name"], "Old")
+            self.assertTrue(mapped["_garden_reassigned"])
+
+    def test_no_shared_or_stale_auto_assignment(self):
+        self.tab["stat_file"] = "/storage/emulated/0/shared/Old_state.json"
+        with patch.object(app, "read_state", return_value=(self.state, None)) as read:
+            self.assertEqual(app.garden_tracker_tabs(self.cfg), [self.tab])
+            read.assert_not_called()
+            self.tab["stat_file"] = "/storage/emulated/0/RobloxClone001/Workspace/Old_state.json"
+            self.state["ts"] = 940
+            self.assertEqual(app.garden_tracker_tabs(self.cfg), [self.tab])
+            self.state["ts"] = 999
+            self.cfg["tabs"].append(dict(self.tab, package="free.nokaB"))
+            self.assertFalse(app._garden_sync_accounts(self.cfg["tabs"]))
+
+    def test_refresh_supersedes_manual_mapping(self):
+        self.change()
+        with patch.object(app, "get_username_from_package_api", return_value=("Third", 3)), patch.object(
+                app, "save_config"), patch.object(app, "normalize_delta_global_mappings", return_value=False):
+            app.refresh_usernames_for_packages(self.cfg, ["free.nokaA"])
+        mapped, = app.garden_tracker_tabs(self.cfg)
+        self.assertEqual((mapped["user_name"], mapped["user_id"]), ("Third", "3"))
+
+    def test_skip_locked_rotation_and_duplicate_candidates(self):
+        import fcntl
+        self.path.parent.mkdir()
+        with (self.path.parent / "rotation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse(app._garden_sync_accounts([self.tab], {"free.nokaA": ("New", "2")}))
+        tabs = [self.tab, dict(package="free.nokaB", user_name="Bob")]
+        self.assertFalse(app._garden_sync_accounts(tabs, {t["package"]: ("New", "2") for t in tabs}))
+
+    def test_report_before_refresh_cannot_undo_mapping(self):
+        self.tab["stat_file"] = "/storage/emulated/0/RobloxClone001/Workspace/Old_state.json"
+        app._garden_sync_accounts([self.tab], {"free.nokaA": ("Third", "3")})
+        with patch.object(app, "read_state", return_value=(self.state, None)):
+            self.assertEqual(app.garden_tracker_tabs(self.cfg)[0]["user_name"], "Third")

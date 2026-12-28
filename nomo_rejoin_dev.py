@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.223"
+__version__ = "V4.81.224"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9029,7 +9029,8 @@ def _garden_mappings(path):
         return {}
     data = json.loads(path.read_text())
     if not isinstance(data, dict) or any(
-            not isinstance(row, dict) or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", str(row.get("user_name", "")))
+            not isinstance(row, dict) or type(row.get("mapped_at", 0)) is not int
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", str(row.get("user_name", "")))
             or not re.fullmatch(r"[1-9][0-9]*", str(row.get("user_id", "")))
             for row in data.values()):
         raise ValueError("Invalid Garden account mappings.")
@@ -9063,13 +9064,80 @@ def _garden_refresh(selected, tabs, path):
                 str(t.get("user_name")).casefold() == name.casefold()
                 or str(t.get("user_id") or t.get("roblox_user_id")) == uid) for t in tabs):
             raise ValueError("That account is already assigned to another Garden clone.")
-        records[pkg] = dict(user_name=state["username"], user_id=uid)
+        records[pkg] = dict(user_name=state["username"], user_id=uid, mapped_at=now())
         print(f"Counter reports {state['username']} (ID {uid}). Confirm this is the account on {pkg}.")
         print("Use a matching Hatcher invite or another configured private server.")
     if input("Save Garden mapping change? [y/N] ").strip().lower() != "y":
         return
     _protected_json_atomic_write(path, records)
     print("Saved. Reopen option 23 or 24. Previous account history retained.")
+
+
+def _garden_sync_accounts(tabs, refreshed=None):
+    """Use isolated counter reports or identities already resolved by username refresh."""
+    import fcntl
+    root = Path.home() / ".nomo"
+    path = root / "garden-accounts.json"
+    records = _garden_mappings(path)
+    current = {t["package"]: dict(t, **records.get(t["package"], {})) for t in tabs}
+    proposals = {}
+    for pkg, tab in current.items():
+        if refreshed is not None:
+            if pkg not in refreshed:
+                continue
+            name, uid = refreshed[pkg]
+        else:
+            raw = tab.get("stat_file")
+            if not raw or is_delta_global_tab(tab) or is_shared_global_executor_tab(tab):
+                continue
+            folder = Path(raw).parent
+            number = _clone_number_from_state_path(raw)
+            if not number and pkg not in folder.parts:
+                continue
+            if any(other != pkg and (
+                    Path(t.get("stat_file") or "").parent == folder or
+                    (number and _clone_number_from_state_path(t.get("stat_file")) == number))
+                   for other, t in current.items()):
+                continue
+            state, err = read_state(tab)
+            if (err or not state or type(state.get("ts")) is not int
+                    or not 0 <= now() - state["ts"] <= 30 or state.get("disconnected")
+                    or not state.get("job_id") or str(state.get("place_id")) != "126884695634066"):
+                continue
+            if state["ts"] <= records.get(pkg, {}).get("mapped_at", 0):
+                continue
+            name, uid = state.get("username"), state.get("user_id")
+        uid = str(uid or "")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", name) or not re.fullmatch(r"[1-9][0-9]*", uid):
+            continue
+        old_id = str(tab.get("user_id") or tab.get("roblox_user_id") or "")
+        if name.casefold() == str(tab.get("user_name")).casefold() and old_id in ("", uid):
+            continue
+        proposals[pkg] = dict(user_name=name, user_id=uid, mapped_at=now())
+
+    changes = {}
+    for pkg, item in proposals.items():
+        if any(other != pkg and (
+                str(row.get("user_name")).casefold() == item["user_name"].casefold()
+                or str(row.get("user_id") or row.get("roblox_user_id")) == item["user_id"])
+               for group in (current, proposals) for other, row in group.items()):
+            continue
+        changes[pkg] = item
+    if changes:
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "rotation.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return records
+            latest = _garden_mappings(path)
+            if latest != records:
+                return latest
+            records.update(changes)
+            _protected_json_atomic_write(path, records)
+            for pkg, item in changes.items():
+                print(f"Garden account updated • {pkg} → {item['user_name']}")
+    return records
 
 
 def garden_tracker_tabs(cfg):
@@ -9083,7 +9151,7 @@ def garden_tracker_tabs(cfg):
                    stat_file=profile.get("state_file", ""))
         if eligible(tab):
             by_package.setdefault(tab["package"], tab)
-    for pkg, identity in _garden_mappings(Path.home() / ".nomo" / "garden-accounts.json").items():
+    for pkg, identity in _garden_sync_accounts(by_package.values()).items():
         if pkg in by_package:
             by_package[pkg] = dict(by_package[pkg], user_name=identity["user_name"],
                                    user_id=identity["user_id"], roblox_user_id=identity["user_id"],
@@ -9903,8 +9971,11 @@ def garden_coin_tracker(cfg):
     completed = json.loads(path.read_text()) if path.exists() else {}
     if not isinstance(completed, dict):
         raise ValueError("Invalid Garden Coin completion history")
-    tabs = garden_tracker_tabs(cfg)
+    next_sync = 0
     while True:
+        if now() >= next_sync:
+            tabs = garden_tracker_tabs(cfg)
+            next_sync = now() + 10
         if sys.stdout.isatty():
             print("\033[H\033[2J", end="")
         print("Garden Coins | Pet 200 + Egg 200 | Last counter readings")
@@ -35099,6 +35170,8 @@ def set_enabled_package_set(cfg, selected):
 
 
 def refresh_usernames_for_packages(cfg, packages):
+    original_tabs = [dict(t) for t in cfg.get("tabs", []) if t.get("package")]
+    resolved = {}
     changed = False
     non_delta_hcfg = load_hatcher_config()
     non_delta_changed = False
@@ -35116,6 +35189,8 @@ def refresh_usernames_for_packages(cfg, packages):
 
         username, uid = get_username_from_package_api(pkg)
         username = _usable_detected_username(username)
+        if username and uid:
+            resolved[pkg] = (username, uid)
         source_name = "cookie/API"
 
         if not username and not is_delta_global_tab(tab):
@@ -35180,6 +35255,11 @@ def refresh_usernames_for_packages(cfg, packages):
         save_config(cfg)
     if non_delta_changed:
         save_hatcher_config(non_delta_hcfg)
+    if resolved:
+        try:
+            _garden_sync_accounts(original_tabs, resolved)
+        except (OSError, ValueError):
+            print("Garden mapping update failed. Check option 24.")
     return changed
 
 
