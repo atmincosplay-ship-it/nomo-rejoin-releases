@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.232"
+__version__ = "V4.81.233"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -33893,6 +33893,59 @@ def install_exotic_master_plan(manifest, plan):
     ), backups
 
 
+def _exo_download_error(err, version):
+    # Worker bodies and network errors can contain private request details.
+    message = str(err or "").lower()
+    if message.startswith("missing cloudflare secret"):
+        return "EXO download needs the NOMO secret. Use Option 17 > 10."
+    if message.startswith(("http 401:", "http 403:")):
+        return "Worker denied EXO access. Check the NOMO secret and Worker URL."
+    if message.startswith("http 404:"):
+        if "version unavailable" in message:
+            return (f"EXO version {version} unavailable. Press Enter for latest."
+                    if version else "No latest EXO config available. Check the published master on this Worker.")
+        return "EXO endpoint missing (404). Check Worker URL and /exo/config deployment."
+    hold = re.match(r"cloudflare cooldown active ([0-9]+)s", message)
+    if hold:
+        return f"Worker cooldown active. Retry in {hold[1]}s."
+    if message.startswith(("http 429:", "cloudflare rate limited")):
+        return "Worker rate limit reached. Wait before retrying."
+    status = re.match(r"http ([0-9]{3}):", message)
+    if status:
+        return f"EXO download failed (HTTP {status[1]}). Check Worker status."
+    if "timed out" in message or "timeout" in message:
+        return "EXO download timed out. Check connection and retry."
+    if message and not message.startswith("expecting value"):
+        return "EXO request failed. Check connection and Worker URL."
+    return "Unexpected EXO response. Check Worker URL and /exo/config deployment."
+
+
+def _interactive_exo_registry(registry):
+    import warnings
+    from urllib.parse import urlsplit
+    cfg = dict(registry)
+    url = cloudflare_base_url(cfg)
+    if is_placeholder_value(url):
+        url = DEFAULT_CLOUDFLARE_WORKER_URL
+    target = urlsplit(url)
+    if (not url.startswith("https://") or not target.hostname or target.username is not None
+            or target.query or target.fragment):
+        raise ValueError("Check the HTTPS Worker URL before downloading EXO.")
+    cfg["cloudflare_worker_url"] = url
+    if is_placeholder_value(cfg.get("cloudflare_secret")):
+        print(f"EXO Worker {target.hostname!r} • Only enter a secret for a trusted Worker.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                secret = getpass.getpass("NOMO secret for this install only (blank cancels): ").strip()
+            except (getpass.GetPassWarning, EOFError):
+                raise ValueError("Hidden input unavailable. Open an interactive Termux session.") from None
+        if is_placeholder_value(secret):
+            raise ValueError("EXO install cancelled. No NOMO secret supplied.")
+        cfg["cloudflare_secret"] = secret
+    return cfg
+
+
 def _pull_exo_config(registry, version):
     import base64
     import io
@@ -33903,7 +33956,7 @@ def _pull_exo_config(registry, version):
         raise ValueError("HTTPS Worker required.")
     data, err = cloudflare_request(registry, "GET", "/exo/config" + ("?version=" + version if version else ""))
     if err or not isinstance(data, dict) or data.get("ok") is not True:
-        raise ValueError("Cloud version unavailable. Check Worker setup and version.")
+        raise ValueError(_exo_download_error(err, version))
     rev = data.get("version")
     archive = data.get("archive")
     if (type(rev) is not int or rev <= 0 or (version and str(rev) != version)
@@ -34208,6 +34261,7 @@ def workspace_zip_tools_menu(cfg):
                 try:
                     registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
                     version = input("Cloud version [ENTER latest]: ").strip()
+                    registry = _interactive_exo_registry(registry)
                     rev, manifest = _pull_exo_config(registry, version)
                     zip_path = f"Cloud v{rev}"
                 except (ValueError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
@@ -34240,7 +34294,8 @@ def workspace_zip_tools_menu(cfg):
             print(f"  Local Market UIDs    : {len(local_groups['market'])}")
             if input("Use live Cloudflare roles for this install? [y/N] ").strip().lower() in ("y", "yes"):
                 try:
-                    manifest["cloud_accounts"] = _exo_registry(_hatcher_registry_cfg(cfg, load_hatcher_config()))
+                    roles_cfg = registry if choice == "10" else _hatcher_registry_cfg(cfg, load_hatcher_config())
+                    manifest["cloud_accounts"] = _exo_registry(roles_cfg)
                 except (ValueError, OSError) as exc:
                     print(col(str(exc), RED))
                     pause()
