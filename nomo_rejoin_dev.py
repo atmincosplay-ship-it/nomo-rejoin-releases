@@ -2374,6 +2374,8 @@ import os
 import base64
 import copy
 import functools
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 import sys
 import json
@@ -2401,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.226"
+__version__ = "V4.81.235"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3906,7 +3908,70 @@ def draw_boxed_menu(rows, cfg, num_w=3, cmd_w=None, border=CYAN):
     print(col("└" + seg1 + "┴" + seg2 + "┘", border))
 
 
-def draw_table(headers, rows, widths, cfg, border=CYAN):
+def _account_conflicts(accounts):
+    """Group independent identity signals by exact package. Ignore placeholder labels."""
+    groups = {}
+    for account in accounts:
+        pkg = str(account.get("package") or "").strip()
+        if not pkg:
+            continue
+        uid = str(account.get("user_id") or account.get("roblox_user_id") or "").strip()
+        if re.fullmatch(r"[1-9][0-9]*", uid):
+            groups.setdefault(("ID", uid), set()).add(pkg)
+        for key in ("user_name", "username", "hatcher_name", "booster_name", "saved_name"):
+            name = str(account.get(key) or "").strip()
+            if name.casefold() in {"unknown", "none", "null", "imported", "unassigned",
+                                    pkg.casefold(), short_pkg(pkg).casefold()}:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
+                groups.setdefault(("name", name.casefold()), set()).add(pkg)
+    return {key: sorted(pkgs) for key, pkgs in groups.items() if len(pkgs) > 1}
+
+
+def _show_conflicts(conflicts):
+    for (kind, value), packages in conflicts.items():
+        print(col(f"Duplicate {kind} {value} • " + ", ".join(packages), RED))
+
+
+def _role_accounts(cfg, mode, selected=None):
+    tabs = list(cfg.get("tabs") or [])
+    if mode in ("hatcher", "booster"):
+        tabs.extend(hatcher_profiles(load_hatcher_config(), enabled_only=True))
+    if mode == "booster":
+        tabs.extend(booster_profiles(load_booster_config(), enabled_only=True))
+    return [tab for tab in tabs if (tab.get("enabled", True) if selected is None
+                                   else tab.get("package") in selected)]
+
+
+def _check_accounts(accounts, automatic=False):
+    conflicts = _account_conflicts(accounts)
+    if not conflicts:
+        return True
+    _show_conflicts(conflicts)
+    if automatic:
+        print("Resume paused. Review duplicate account mappings.")
+        return False
+    return input("Continue with duplicate account mappings? [y/N] ").strip().lower() == "y"
+
+
+def _table_conflicts(headers, rows, identities):
+    fields = {"username", "user", "account", "configured", "configuser", "name", "hatcher", "booster", "market username"}
+    names = [i for i, h in enumerate(headers) if h.lower() in fields]
+    package = next((i for i, h in enumerate(headers) if h.lower() in ("package", "pkg", "local package")), None)
+    if not names or (package is None and identities is None):
+        return [], {}
+    accounts = []
+    for index, row in enumerate(rows):
+        base = dict(identities[index]) if identities is not None else {"package": row[package][0]}
+        for field, i in zip(("username", "saved_name"), names):
+            base[field] = row[i][0]
+        if "User ID" in headers:
+            base["user_id"] = row[headers.index("User ID")][0]
+        accounts.append(base)
+    return [a.get("package") for a in accounts], _account_conflicts(accounts)
+
+
+def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
     """headers: list[str]; rows: list of list[(text, color, right?)]; widths: list[int]."""
     def hline(l, m, r):
         segs = ["─" * (wd + 2) for wd in widths]
@@ -3919,15 +3984,20 @@ def draw_table(headers, rows, widths, cfg, border=CYAN):
     print(bar + bar.join(hcells) + bar)
     print(hline("├", "┼", "┤"))
 
-    for row in rows:
+    rows = list(rows)
+    packages, conflicts = _table_conflicts(headers, rows, identities)
+    flagged = {pkg for group in conflicts.values() for pkg in group}
+    for index, row in enumerate(rows):
+        duplicate = bool(flagged and packages[index] in flagged)
         cells = []
         for cell, wd in zip(row, widths):
             txt, cl = cell[0], cell[1]
             right = cell[2] if len(cell) > 2 else False
-            cells.append(" " + pad(txt, wd, cl, right=right) + " ")
+            cells.append(" " + pad(txt, wd, RED if duplicate else cl, right=right) + " ")
         print(bar + bar.join(cells) + bar)
 
     print(hline("└", "┴", "┘"))
+    _show_conflicts(conflicts)
 
 
 # ============================================================
@@ -5391,7 +5461,7 @@ def short_link(link):
 
 
 def stop_requested():
-    if _STOP_REQUESTED:
+    if _STOP_REQUESTED or _resume_stopped():
         return True
 
     try:
@@ -5618,7 +5688,9 @@ def _wake_session(tab, cfg, target, runtime):
                 and _rotation_identity(tab, state) and str(state.get("place_id")) == place
                 and _hatcher_session_status(state, place, runtime)[0] in ("Linked", "Reported")
                 and not state.get("disconnected")):
+            log_activity("Window recovery verified by new matching game report", pkg, GREEN)
             return True
+    log_activity("Window recovery unconfirmed after 12s. No matching game report.", pkg, YELLOW)
     return False
 
 
@@ -9608,6 +9680,183 @@ def _focus_existing_task(cfg, pkg, expected=None):
     return True, f"Task {task} focus requested. PID unchanged. Android did not confirm visibility."
 
 
+@contextmanager
+def _rejoin_controller(label):
+    """One interactive watchdog or manual restart per Termux home."""
+    import fcntl
+    try:
+        directory = Path.home() / ".nomo"
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = (directory / "controller.lock").open("a+")
+    except OSError:
+        print("Cannot open NOMO controller lock. Check Termux storage.")
+        yield False
+        return
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.seek(0)
+            owner = handle.read(100).strip() or "another NOMO session"
+            print(f"Busy • {owner} controls rejoin. Stop it before starting {label}.")
+            yield False
+            return
+        except OSError:
+            print("Cannot verify controller ownership. No apps changed.")
+            yield False
+            return
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{label} (PID {os.getpid()})")
+        handle.flush()
+        yield True
+
+
+# Only long-running controllers own a checkpoint. Never replay manual operations.
+_resume_active = None
+
+
+def _resume_root():
+    return Path.home() / ".nomo"
+
+
+def _resume_stopped():
+    return _resume_active is not None and not _resume_active.exists()
+
+
+def _resume_accounts(cfg, mode, selected=None):
+    def identities(tabs):
+        return [[str(t["package"]), str(t.get("user_id") or t.get("roblox_user_id") or ""),
+                 str(t.get("user_name") or t.get("hatcher_name") or t.get("booster_name") or "").casefold()]
+                for t in tabs if t.get("package") and t.get("enabled", True)]
+
+    if mode == "ascension":
+        return [identities(selected)]
+    groups = [identities(cfg.get("tabs", []))]
+    if mode in ("hatcher", "booster"):
+        groups.append(identities(hatcher_profiles(load_hatcher_config(), enabled_only=True)))
+    if mode == "booster":
+        groups.append(identities(booster_profiles(load_booster_config(), enabled_only=True)))
+    return groups
+
+
+@contextmanager
+def _resume_session(cfg, mode, selected=None, attempts=0):
+    global _resume_active
+    root = _resume_root()
+    checkpoint = root / "resume.json"
+    if not (root / "resume.enabled").exists():
+        if attempts:
+            raise ValueError("Resume disabled.")
+        yield
+        return
+    record = dict(mode=mode, accounts=_resume_accounts(cfg, mode, selected), attempts=attempts)
+    if attempts and not checkpoint.exists():
+        raise ValueError("Resume cancelled.")
+    _protected_json_atomic_write(checkpoint, record)
+    _resume_active = checkpoint
+    try:
+        yield
+    finally:
+        # Normal returns, safety halts and Ctrl+C disarm recovery. Process
+        # termination (including Android reclaiming Termux) leaves it armed.
+        _resume_active = None
+        checkpoint.unlink(missing_ok=True)
+
+
+def _resume_run():
+    import fcntl
+    root = _resume_root()
+    checkpoint = root / "resume.json"
+    if not checkpoint.exists() or not (root / "resume.enabled").exists():
+        return False
+    with _rejoin_controller("Resume") as owned:
+        if not owned or not checkpoint.exists():
+            return False
+        try:
+            record = json.loads(checkpoint.read_text())
+            mode = record["mode"]
+            attempts = record["attempts"]
+            if type(attempts) is not int or not 0 <= attempts < 2:
+                raise ValueError("Repeated interruptions")
+            cfg = load_config()
+            if mode == "ascension":
+                tabs = garden_tracker_tabs(cfg)
+                packages = [row[0] for row in record["accounts"][0]]
+                selected = [t for t in tabs if t["package"] in packages]
+                if not selected or _resume_accounts(cfg, mode, selected) != record["accounts"]:
+                    raise ValueError("Garden selection changed")
+            elif (mode not in REJOIN_MODE_ORDER or active_rejoin_mode(cfg) != mode
+                  or _resume_accounts(cfg, mode) != record["accounts"]):
+                raise ValueError("Mode or accounts changed")
+        except (ValueError, TypeError, KeyError, IndexError, OSError):
+            print("Resume paused. Check accounts and start manually.")
+            return False
+        if not checkpoint.exists():
+            return False
+        if not _check_accounts(selected if mode == "ascension" else _role_accounts(cfg, mode), automatic=True):
+            return False
+        print(f"Resuming {mode}. Use nomo-dev resume stop to end this session.")
+        if mode != "ascension":
+            with _resume_session(cfg, mode, attempts=attempts + 1):
+                start_active_rejoin_mode(cfg)
+        else:
+            with (root / "rotation.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
+                peers.update(t["package"] for t in tabs)
+                cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=packages,
+                           _rotation_idle={})
+                selected = _rotation_private_plan(tabs, selected, list(hatcher_profiles(
+                    load_hatcher_config(), enabled_only=False)), cfg)
+                cfg["_rotation_tabs"] = {t["package"]: t for t in selected}
+                if checkpoint.exists():
+                    _run_garden_rotation(cfg, selected, root, attempts + 1)
+        return True
+
+
+def _resume_command(action):
+    import shlex
+    root = _resume_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    enabled = root / "resume.enabled"
+    checkpoint = root / "resume.json"
+    hook = Path.home() / ".termux/boot/nomo-dev-resume"
+    if action in ("stop", "off"):
+        checkpoint.unlink(missing_ok=True)
+        if action == "off":
+            enabled.unlink(missing_ok=True)
+            hook.unlink(missing_ok=True)
+            (root / "resume-app.py").unlink(missing_ok=True)
+        print("Resume stop requested. Allow the current operation to finish.")
+    elif action in ("on", "boot"):
+        if action == "boot":
+            hook.parent.mkdir(parents=True, exist_ok=True)
+            # The dev launcher lives on shared storage. Pin the approved build.
+            source = Path(__file__).resolve()
+            build = source.read_bytes()
+            digest = hashlib.sha256(build).hexdigest()
+            (root / "resume-app.py").write_bytes(build)
+            hook.write_text("#!/data/data/com.termux/files/usr/bin/sh\n"
+                            "umask 077\n"
+                            "sleep 30\n"
+                            'test -f "$HOME/.nomo/resume.json" || exit 0\n'
+                            f"app={shlex.quote(str(source))}\n"
+                            f'test "$(sha256sum < "$app" | cut -c1-64)" = "{digest}" || exit 1\n'
+                            'python -I -u "$HOME/.nomo/resume-app.py" resume run </dev/null >"$HOME/.nomo/resume.log" 2>&1 &\n')
+            hook.chmod(0o700)
+            print("Termux:Boot required. Repeat resume boot after updating NOMO.")
+        enabled.touch(mode=0o600)
+        print("Resume enabled for future Option 1 and normal Option 24 runs.")
+    elif action == "run":
+        if not _resume_run():
+            print("No session resumed.")
+    else:
+        print("Resume", "on" if enabled.exists() else "off", "| checkpoint", checkpoint.exists(),
+              "| boot hook", hook.exists())
+        print("nomo-dev resume [on|boot|run|stop|off]")
+
+
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -9635,23 +9884,28 @@ def garden_rotation_menu(cfg):
             return _garden_refresh(selected, tabs, root / "garden-accounts.json")
         if mode == "n":
             return _rotation_discord_settings(root / "rotation-discord.url")
-        if mode == "w":
+        with _rejoin_controller("Ascension") as owned:
+            if not owned:
+                return
+            if mode == "w":
+                for tab in selected:
+                    print(_rotation_restore_window(cfg, tab["package"]))
+                pause()
+                return
+            if not _check_accounts(selected):
+                return
+            profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
+            selected = _rotation_private_plan(tabs, selected, profiles, cfg)
+            cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
+            cfg["_rotation_idle"] = {}
             for tab in selected:
-                print(_rotation_restore_window(cfg, tab["package"]))
-            pause()
-            return
-        profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
-        selected = _rotation_private_plan(tabs, selected, profiles, cfg)
-        cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
-        cfg["_rotation_idle"] = {}
-        for tab in selected:
-            label = "PRIVATE via " + tab["_rotation_host"]
-            print(f"{tab['package']} • requested route {label}")
-        print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
-        if mode == "t":
-            _test_garden_rotation(cfg, selected)
-        elif not mode:
-            _run_garden_rotation(cfg, selected, root)
+                label = "PRIVATE via " + tab["_rotation_host"]
+                print(f"{tab['package']} • requested route {label}")
+            print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
+            if mode == "t":
+                _test_garden_rotation(cfg, selected)
+            elif not mode:
+                _run_garden_rotation(cfg, selected, root)
 
 
 def _test_garden_rotation(cfg, tabs):
@@ -9751,7 +10005,7 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         headers = headers[1:]
         widths = [18, 5, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
-    draw_table(headers, rows, widths, cfg)
+    draw_table(headers, rows, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
     print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
     print(headline)
     for entry in recent[-3:]:
@@ -9842,17 +10096,17 @@ class _RotationAlerts:
         self.send("summary", "📊 Six-hour progress • last reported coins\n" + "\n".join(lines))
 
 
-def _run_garden_rotation(cfg, tabs, root):
+def _run_garden_rotation(cfg, tabs, root, attempts=0):
     alerts = _RotationAlerts(root)
     try:
-        _rotation_loop(cfg, tabs, root, alerts)
+        _rotation_loop(cfg, tabs, root, alerts, attempts)
     except Exception:
         if not _STOP_REQUESTED:
             alerts.send("halt", "🔴 Rotation halted. Check the NOMO terminal for details.")
         raise
 
 
-def _rotation_loop(cfg, tabs, root, alerts):
+def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     history = root / "garden-400.json"
     schedule = root / "garden-rotation.json"
     completed, saved = [json.loads(p.read_text()) if p.exists() else {} for p in (history, schedule)]
@@ -9888,82 +10142,84 @@ def _rotation_loop(cfg, tabs, root, alerts):
         accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
-    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg)
+    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
     if not queue:
         print("All selected accounts reached 400.")
     else:
         print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
-        if input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
+        if not attempts and input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
             return
-        _rotation_prepare(cfg, tabs)
-    _protected_json_atomic_write(history, completed)
-    for key in reached:
-        alerts.result(accounts[key])
-    if not queue:
-        return
-    print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
-    while queue and not _rejoin_only_poll_stop():
-        alerts.summary(accounts)
-        key = min(queue, key=lambda k: queue[k][0])
-        due, tab = queue[key]
-        delay = due - now()
-        if delay > 0:
-            if live:
-                while delay > 0:
-                    alerts.summary(accounts)
-                    _rotation_dashboard(cfg, accounts, recent,
-                                        f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
-                    if not _rejoin_only_sleep(min(delay, 2)):
-                        return
-                    delay = due - now()
-            else:
-                print(f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}", flush=True)
-                if alerts.url and delay > alerts.next_summary - now():
-                    if not _rejoin_only_sleep(max(1, alerts.next_summary - now())):
-                        break
-                    continue
-                if not _rejoin_only_sleep(delay):
-                    break
-        previous, _ = read_state(tab)
-        row = accounts[key]
-        row[3:] = ["Checking", 0]
-        def show_active(message):
-            upcoming = [(when, other["user_name"]) for k, (when, other) in queue.items() if k != key]
-            if row[4]:
-                upcoming.append((row[4], row[1]))
-            if upcoming:
-                when, name = min(upcoming, key=lambda item: item[0])
-                wait = f"in {_rotation_wait_text(when - now())}" if when > now() else "queued"
-                message += f"  |  Next: {name} {wait}"
-            _rotation_dashboard(cfg, accounts, recent, message)
-
-        def progress(state, result, shopping=None):
-            row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
-            if not live:
-                return
-            message = f"{row[1]} • {row[3]}"
-            if shopping is not None:
-                message += f" • Shopping {shopping}s"
-            show_active(message)
-
-        if live:
-            show_active(f"Checking {row[1]} • private request")
-        status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
-        if status == "Stopped":
-            break
-        print(f"{tab['user_name']} • {status}", flush=True)
+    with _resume_session(cfg, "ascension", tabs, attempts):
+        if queue:
+            _rotation_prepare(cfg, tabs)
         _protected_json_atomic_write(history, completed)
-        saved[key] = {"due": due, "status": status}
-        _protected_json_atomic_write(schedule, saved)
-        row[3:] = [status, due]
-        alerts.result(row)
-        recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
-        if live and len(queue) == 1 and not due:
-            _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
-        if due:
-            queue[key] = due, tab
-        else:
-            del queue[key]
+        for key in reached:
+            alerts.result(accounts[key])
+        if not queue:
+            return
+        print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
+        while queue and not _rejoin_only_poll_stop():
+            alerts.summary(accounts)
+            key = min(queue, key=lambda k: queue[k][0])
+            due, tab = queue[key]
+            delay = due - now()
+            if delay > 0:
+                if live:
+                    while delay > 0:
+                        alerts.summary(accounts)
+                        _rotation_dashboard(cfg, accounts, recent,
+                                            f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
+                        if not _rejoin_only_sleep(min(delay, 2)):
+                            return
+                        delay = due - now()
+                else:
+                    print(f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}", flush=True)
+                    if alerts.url and delay > alerts.next_summary - now():
+                        if not _rejoin_only_sleep(max(1, alerts.next_summary - now())):
+                            break
+                        continue
+                    if not _rejoin_only_sleep(delay):
+                        break
+            previous, _ = read_state(tab)
+            row = accounts[key]
+            row[3:] = ["Checking", 0]
+            def show_active(message):
+                upcoming = [(when, other["user_name"]) for k, (when, other) in queue.items() if k != key]
+                if row[4]:
+                    upcoming.append((row[4], row[1]))
+                if upcoming:
+                    when, name = min(upcoming, key=lambda item: item[0])
+                    wait = f"in {_rotation_wait_text(when - now())}" if when > now() else "queued"
+                    message += f"  |  Next: {name} {wait}"
+                _rotation_dashboard(cfg, accounts, recent, message)
+
+            def progress(state, result, shopping=None):
+                row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
+                if not live:
+                    return
+                message = f"{row[1]} • {row[3]}"
+                if shopping is not None:
+                    message += f" • Shopping {shopping}s"
+                show_active(message)
+
+            if live:
+                show_active(f"Checking {row[1]} • private request")
+            status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
+            if status == "Stopped":
+                break
+            print(f"{tab['user_name']} • {status}", flush=True)
+            _protected_json_atomic_write(history, completed)
+            saved[key] = {"due": due, "status": status}
+            _protected_json_atomic_write(schedule, saved)
+            row[3:] = [status, due]
+            alerts.result(row)
+            recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
+            if live and len(queue) == 1 and not due:
+                _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
+            if due:
+                queue[key] = due, tab
+            else:
+                del queue[key]
 
 
 def garden_coin_tracker(cfg):
@@ -10002,7 +10258,7 @@ def garden_coin_tracker(cfg):
             print(f"{name} • {info}" if error else f"{name} • {version} • {info} • Sheckles: {funding}")
         if before != completed:
             _protected_json_atomic_write(path, completed)
-        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
+        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg, identities=tabs)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
         print("~ = estimated from the last report. ~Clear needs a fresh check.")
@@ -10033,6 +10289,7 @@ def main_menu(cfg):
     print("")
     active = active_mode_label(cfg)
     print(col("Active mode:", BOLD), col(active, GREEN))
+    _show_conflicts(_account_conflicts(_role_accounts(cfg, active_rejoin_mode(cfg))))
     print("")
 
 
@@ -10299,7 +10556,7 @@ def status_screen(rows, cfg, session_start, loops):
         ["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
         table_rows,
         widths,
-        cfg,
+        cfg, identities=[{"package": r["pkg"]} for r in rows],
     )
     render_verification_coordinate_summary(rows, cfg)
 
@@ -11625,6 +11882,8 @@ def _nomo_force_restart_active_tabs_once_original(
     if not selected:
         return
 
+    if not _check_accounts(_role_accounts(cfg, mode, selected)):
+        return
     if mode in ("hatcher", "booster"):
         return open_all_hatcher_tabs_once(
             cfg,
@@ -14687,11 +14946,21 @@ class RejoinCore:
             self.waiting_package = None
 
     def next_open_index(self):
-        # Keep retries for the loading clone eligible behind queued siblings.
-        if self.waiting_package:
-            return next((i for i, item in enumerate(self.open_queue)
-                         if item["tab"]["package"] == self.waiting_package), None)
-        return 0
+        current = time.monotonic()
+        for i, item in enumerate(self.open_queue):
+            if self.waiting_package and item["tab"]["package"] != self.waiting_package:
+                continue
+            if item.get("check_after", 0) <= current:
+                return i
+        return None
+
+    def defer_check(self, item, runtime, check):
+        # Delay this generation only. A retry still goes through full preflight.
+        delay = min(60, 2 * item.get("check_delay", 0)) or 5
+        item.update(check_delay=delay, check_after=time.monotonic() + delay,
+                    check_reason=f"{check} check unavailable")
+        runtime["note"] = f"{item['check_reason']} • retry in {delay}s"
+        self.requeue_front(item)
 
     def queue(self, tab, target, reason, **kwargs):
         return _queue_open(
@@ -15165,13 +15434,19 @@ class RejoinCore:
         if qpos <= 0:
             return status, note
         reason = ""
+        item = None
         try:
             item = self.latest(package)
             reason = str((item or {}).get("reason", "") or "")
         except Exception:
             reason = ""
         reason = cut(reason, 40) if reason else str(note or "queued")
-        if qpos == 1:
+        if item and item.get("check_after"):
+            left = item["check_after"] - time.monotonic()
+            if left > 0:
+                return "Waiting", f"{item['check_reason']} • retry in {int(left + 0.999)}s"
+        index = self.next_open_index()
+        if index is not None and qpos == index + 1:
             return "Next", f"next: {reason}"
         return "Waiting", f"queue #{qpos}: {reason}"
 
@@ -22371,8 +22646,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             core.save()
             return True
         if effective_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "queue deferred: process check unavailable"
+            core.defer_check(item, rt_tab, "Process")
             log_activity(
                 "queued recovery deferred; effective process state UNKNOWN (no open)",
                 pkg, YELLOW,
@@ -22391,8 +22665,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if is_hard:
         process_status, process_note = package_alive_status(pkg, cfg, fresh=True)
         if process_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "queued open deferred: process check unavailable"
+            core.defer_check(item, rt_tab, "Process")
             log_activity(
                 "hard open deferred; process check unavailable (no PID stop/open)",
                 pkg, YELLOW,
@@ -22423,8 +22696,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             return True
 
         if activity_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "task-lost recovery deferred; ActivityRecord query unavailable"
+            core.defer_check(item, rt_tab, "Activity")
             log_activity(
                 "Hatcher task-lost recovery deferred; ActivityRecord query unavailable",
                 pkg,
@@ -22556,8 +22828,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     ):
         has_peer, peer_note, peer_query_ok = noka_live_sibling_detail(pkg, cfg)
         if not peer_query_ok:
-            core.requeue_front(item)
-            rt_tab["note"] = "Market cache recovery deferred; sibling PID query unavailable"
+            core.defer_check(item, rt_tab, "Sibling PID")
             log_activity(
                 "Market cache recovery deferred; peer safety query unavailable",
                 pkg,
@@ -22671,8 +22942,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             # not have permission to make a destructive decision this cycle.
             healed_status, healed_note = package_alive_status(pkg, cfg, fresh=True)
             if healed_status == "UNKNOWN":
-                core.requeue_front(item)
-                rt_tab["note"] = "open recheck deferred: process check unavailable"
+                core.defer_check(item, rt_tab, "Process")
                 log_activity(
                     "open recheck UNKNOWN; hard recovery deferred (no PID stop/open): "
                     + cut(healed_note, 70),
@@ -22720,8 +22990,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if is_hard and cfg.get("preopen_auth_ui_guard_enabled", True):
         auth_status, auth_process_note = package_alive_status(pkg, cfg, fresh=True)
         if auth_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "auth pre-open check deferred: process UNKNOWN"
+            core.defer_check(item, rt_tab, "Process")
             log_activity("auth pre-open guard UNKNOWN; no PID stop/open", pkg, YELLOW)
             core.save()
             return True
@@ -25728,7 +25997,8 @@ def booster_status_screen(rows, bcfg, cfg, session_start, loops, last_msg=""):
             (row.get("note", ""), note_color(row.get("note", ""))),
         ])
     draw_table(["User", "Pkg", "Pets", "Boost", "Status", "Age", "Session", "Note"],
-               table_rows, [14, 8, 5, 5, 10, 6, 9, 28], cfg)
+               table_rows, [14, 8, 5, 5, 10, 6, 9, 28], cfg,
+               identities=[{"package": r.get("pkg")} for r in rows])
     print(col(f"Uptime {format_uptime(now()-session_start)} | checks {loops} | Q+ENTER stops", DIM))
     render_activity_log(cfg, int(cfg.get("activity_log_lines", 6) or 6))
 
@@ -28090,7 +28360,7 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
         ])
 
     draw_table(["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
-               table_rows, widths, cfg)
+               table_rows, widths, cfg, identities=[{"package": r.get("pkg")} for r in rows])
     render_verification_coordinate_summary(rows, cfg)
 
     render_activity_log(cfg, lines=int(cfg.get("activity_log_lines", 6) or 6))
@@ -33623,6 +33893,59 @@ def install_exotic_master_plan(manifest, plan):
     ), backups
 
 
+def _exo_download_error(err, version):
+    # Worker bodies and network errors can contain private request details.
+    message = str(err or "").lower()
+    if message.startswith("missing cloudflare secret"):
+        return "EXO download needs the NOMO secret. Use Option 17 > 10."
+    if message.startswith(("http 401:", "http 403:")):
+        return "Worker denied EXO access. Check the NOMO secret and Worker URL."
+    if message.startswith("http 404:"):
+        if "version unavailable" in message:
+            return (f"EXO version {version} unavailable. Press Enter for latest."
+                    if version else "No latest EXO config available. Check the published master on this Worker.")
+        return "EXO endpoint missing (404). Check Worker URL and /exo/config deployment."
+    hold = re.match(r"cloudflare cooldown active ([0-9]+)s", message)
+    if hold:
+        return f"Worker cooldown active. Retry in {hold[1]}s."
+    if message.startswith(("http 429:", "cloudflare rate limited")):
+        return "Worker rate limit reached. Wait before retrying."
+    status = re.match(r"http ([0-9]{3}):", message)
+    if status:
+        return f"EXO download failed (HTTP {status[1]}). Check Worker status."
+    if "timed out" in message or "timeout" in message:
+        return "EXO download timed out. Check connection and retry."
+    if message and not message.startswith("expecting value"):
+        return "EXO request failed. Check connection and Worker URL."
+    return "Unexpected EXO response. Check Worker URL and /exo/config deployment."
+
+
+def _interactive_exo_registry(registry):
+    import warnings
+    from urllib.parse import urlsplit
+    cfg = dict(registry)
+    url = cloudflare_base_url(cfg)
+    if is_placeholder_value(url):
+        url = DEFAULT_CLOUDFLARE_WORKER_URL
+    target = urlsplit(url)
+    if (not url.startswith("https://") or not target.hostname or target.username is not None
+            or target.query or target.fragment):
+        raise ValueError("Check the HTTPS Worker URL before downloading EXO.")
+    cfg["cloudflare_worker_url"] = url
+    if is_placeholder_value(cfg.get("cloudflare_secret")):
+        print(f"EXO Worker {target.hostname!r} • Only enter a secret for a trusted Worker.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                secret = getpass.getpass("NOMO secret for this install only (blank cancels): ").strip()
+            except (getpass.GetPassWarning, EOFError):
+                raise ValueError("Hidden input unavailable. Open an interactive Termux session.") from None
+        if is_placeholder_value(secret):
+            raise ValueError("EXO install cancelled. No NOMO secret supplied.")
+        cfg["cloudflare_secret"] = secret
+    return cfg
+
+
 def _pull_exo_config(registry, version):
     import base64
     import io
@@ -33633,7 +33956,7 @@ def _pull_exo_config(registry, version):
         raise ValueError("HTTPS Worker required.")
     data, err = cloudflare_request(registry, "GET", "/exo/config" + ("?version=" + version if version else ""))
     if err or not isinstance(data, dict) or data.get("ok") is not True:
-        raise ValueError("Cloud version unavailable. Check Worker setup and version.")
+        raise ValueError(_exo_download_error(err, version))
     rev = data.get("version")
     archive = data.get("archive")
     if (type(rev) is not int or rev <= 0 or (version and str(rev) != version)
@@ -33938,6 +34261,7 @@ def workspace_zip_tools_menu(cfg):
                 try:
                     registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
                     version = input("Cloud version [ENTER latest]: ").strip()
+                    registry = _interactive_exo_registry(registry)
                     rev, manifest = _pull_exo_config(registry, version)
                     zip_path = f"Cloud v{rev}"
                 except (ValueError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
@@ -33970,7 +34294,8 @@ def workspace_zip_tools_menu(cfg):
             print(f"  Local Market UIDs    : {len(local_groups['market'])}")
             if input("Use live Cloudflare roles for this install? [y/N] ").strip().lower() in ("y", "yes"):
                 try:
-                    manifest["cloud_accounts"] = _exo_registry(_hatcher_registry_cfg(cfg, load_hatcher_config()))
+                    roles_cfg = registry if choice == "10" else _hatcher_registry_cfg(cfg, load_hatcher_config())
+                    manifest["cloud_accounts"] = _exo_registry(roles_cfg)
                 except (ValueError, OSError) as exc:
                     print(col(str(exc), RED))
                     pause()
@@ -35149,7 +35474,7 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
             (e.get("username", ""), WHITE),
         ])
     draw_table(["No", "Use", "Inst", "Package", "Username"], rows,
-               [3, 4, 4, 12, 18], cfg)
+               [3, 4, 4, 12, 18], cfg, identities=[e.get("tab") or e for e in entries])
     print("")
     if multi:
         print(col("Enter numbers/packages, comma lists, or ranges (example: 1,3-5).", DIM))
@@ -35286,6 +35611,10 @@ def refresh_usernames_for_packages(cfg, packages):
     if non_delta_changed:
         save_hatcher_config(non_delta_hcfg)
     if resolved:
+        _show_conflicts(_account_conflicts(
+            {"package": pkg, "username": name, "user_id": uid}
+            for pkg, (name, uid) in resolved.items()
+        ))
         try:
             _garden_sync_accounts(original_tabs, resolved)
         except (OSError, ValueError):
@@ -40548,6 +40877,75 @@ def roblox_http_error_text(e):
 
 
 
+# Only the interactive server batch can suspend and restart a package.
+_server_attempt = ContextVar("server_attempt", default=None)
+
+
+class _ServerRateLimit(Exception):
+    def __init__(self, headers):
+        super().__init__("HTTP 429")
+        self.retry_after = next((str(v).strip() for k, v in (headers or {}).items()
+                                 if k.lower() == "retry-after"), "")
+
+
+def _server_delay(value, retry):
+    from email.utils import parsedate_to_datetime
+    from math import ceil
+    if re.fullmatch(r"[0-9]{1,15}", value):
+        return max(1, int(value))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(1, ceil(date.timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return min(3600, 900 * 2 ** retry)
+
+
+def _server_wait(pkg, seconds):
+    from math import ceil
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = ceil(deadline - time.monotonic())
+        if remaining <= 0:
+            return True
+        minutes, secs = divmod(remaining, 60)
+        print(f"[{pkg}] HTTP 429 • batch paused • retry in {minutes}m {secs:02d}s • Q + Enter to stop", flush=True)
+        for _ in range(min(remaining, 60)):
+            # Read only this menu's input. A previous watchdog may have
+            # stopped with Q and left its global stop flag set.
+            try:
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    if sys.stdin.readline().strip().lower() in {"q", "quit", "stop", "exit"}:
+                        return False
+            except (OSError, ValueError, TypeError):
+                pass
+            time.sleep(1)
+
+
+def _server_batch(selected, process, checkpoint):
+    for pkg in selected:
+        attempt = {"retry": 0}
+        while True:
+            token = _server_attempt.set(attempt)
+            try:
+                process(pkg, attempt)
+                break
+            except _ServerRateLimit as exc:
+                wait = _server_delay(exc.retry_after, attempt["retry"])
+            finally:
+                _server_attempt.reset(token)
+            checkpoint()
+            if attempt["retry"] >= 3:
+                print(col(f"[{pkg}] HTTP 429 persists. Stop here and wait at least {wait}s before retrying.", RED))
+                return pkg
+            if not _server_wait(pkg, wait):
+                return pkg
+            attempt["retry"] += 1
+            print(f"[{pkg}] Resuming • checking account and existing servers again.")
+    return None
+
+
 def _roblox_json_request(url, cookie="", method="GET", payload=None, timeout=20, xsrf_token=""):
     """Return (json_data, error_text, response_headers) for a Roblox web API call."""
     headers = {
@@ -40569,6 +40967,9 @@ def _roblox_json_request(url, cookie="", method="GET", payload=None, timeout=20,
             data = json.loads(raw) if raw.strip() else {}
             return data, "", dict(resp.headers.items())
     except urllib.error.HTTPError as e:
+        if e.code == 429 and _server_attempt.get() is not None:
+            e.close()
+            raise _ServerRateLimit(e.headers)
         detail = roblox_http_error_text(e)
         return None, f"HTTP {e.code}" + (f" {detail}" if detail else ""), dict(e.headers.items())
     except Exception as e:
@@ -40732,6 +41133,7 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
     seen = set()
     all_items = []
     errors = []
+    owner_checked = False
     for endpoint in endpoints:
         url = endpoint
         pages = 0
@@ -40740,6 +41142,11 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             data, err, _ = _roblox_json_request(url, cookie=cookie, timeout=20)
             if err:
                 errors.append(err)
+                break
+            valid_page = isinstance(data, list) or (isinstance(data, dict) and any(
+                isinstance(data.get(key), list) for key in ("data", "privateServers", "vipServers", "servers")))
+            if not valid_page:
+                errors.append("invalid server list")
                 break
             for item in _private_server_items_from_response(data):
                 # Preserve provenance only for the authenticated owner's list.
@@ -40758,6 +41165,8 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             if isinstance(data, dict):
                 cursor = str(data.get("nextPageCursor") or data.get("nextCursor") or "").strip()
             if not cursor:
+                if "/my-private-servers?" in endpoint:
+                    owner_checked = True
                 break
             sep = "&" if "?" in endpoint else "?"
             url = endpoint + sep + urllib.parse.urlencode({"cursor": cursor})
@@ -40772,6 +41181,9 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             item = _merge_private_server_item(item, fetch_private_server_metadata(cookie, item["id"]), prefer_extra=True)
         enriched.append(item)
     enriched.sort(key=lambda x: (not bool(x.get("active", True)), not bool(x.get("link_code") or x.get("access_code"))))
+    attempt = _server_attempt.get()
+    if attempt is not None:
+        attempt["owner_checked"] = owner_checked
     return enriched, "; ".join(dict.fromkeys(errors))
 
 
@@ -40864,7 +41276,7 @@ def create_private_server(cookie, universe_id, name="NOMO Hatcher", expected_pri
         timeout=25,
         xsrf_token=xsrf_token,
     )
-    if err:
+    if err and err.split()[:2] == ["HTTP", "403"]:
         # Roblox can rotate the token between the probe and purchase request.
         token2 = headers.get("x-csrf-token") or headers.get("X-CSRF-TOKEN")
         if token2 and token2 != xsrf_token:
@@ -40878,6 +41290,9 @@ def create_private_server(cookie, universe_id, name="NOMO Hatcher", expected_pri
             )
     if err or not data:
         return None, err or "empty create response"
+    attempt = _server_attempt.get()
+    if attempt is not None:
+        attempt["created"] = True
     item = _normalize_private_server_item(data)
     if item and item.get("id") and not (item.get("link_code") or item.get("access_code")):
         item = _merge_private_server_item(item, fetch_private_server_metadata(cookie, item["id"]), prefer_extra=True)
@@ -42057,7 +42472,8 @@ def auto_fetch_private_servers(
     changed = False
     results = []
 
-    for pkg in selected:
+    def process(pkg, attempt):
+        nonlocal changed
         print(col(f"\n[{pkg}]", CYAN))
         cookie, username, user_id, preflight_status, preflight_note = (
             private_server_cookie_preflight(pkg, cfg, cache)
@@ -42065,10 +42481,14 @@ def auto_fetch_private_servers(
         if not cookie:
             print(col(f"{preflight_note}; skipped.", RED))
             results.append((pkg, preflight_status))
-            continue
+            return
         print(col(f"Identity preflight: {preflight_note}", DIM))
         print(f"Account: {username} ({user_id})")
 
+        if attempt.setdefault("account", str(user_id)) != str(user_id):
+            print(col("Account changed during pause. Skipping this package.", RED))
+            results.append((pkg, "ACCOUNT CHANGED"))
+            return
         profile = _hatcher_profile_for_package(hcfg, cfg, pkg, username=username)
         previous_name = str(profile.get("hatcher_name") or "").strip()
         saved_owner_id = str(profile.get("private_server_owner_id") or "").strip()
@@ -42169,6 +42589,7 @@ def auto_fetch_private_servers(
                 YELLOW,
             ))
 
+        attempt["owner_checked"] = False
         servers, fetch_err = fetch_owned_private_servers(cookie, place_id, universe_id, user_id=user_id)
         wrong_place_servers = []
         correct_or_unknown_servers = []
@@ -42216,6 +42637,10 @@ def auto_fetch_private_servers(
         # create and hit the one-server limit. A local-only saved link is not
         # trusted here because packages can change accounts and then keep a
         # stale private link that returns Roblox 524 "no permission".
+        if not existing and attempt["retry"] and not attempt["owner_checked"]:
+            print(col("Ownership lookup incomplete after pause. Skipping creation.", RED))
+            results.append((pkg, "OWNERSHIP UNVERIFIED"))
+            return
         if not existing and saved_item:
             verified = None
             if saved_item.get("id"):
@@ -42282,6 +42707,10 @@ def auto_fetch_private_servers(
                 ))
 
         if not existing and create_missing:
+            if attempt.get("created"):
+                print(col("Creation already succeeded. Recheck the join link later.", YELLOW))
+                results.append((pkg, "CREATED • LINK PENDING"))
+                return
             server_name = f"NOMO {username}"[:50]
 
             # First try expectedPrice=0. This is safe: a paid purchase cannot go
@@ -42312,7 +42741,7 @@ def auto_fetch_private_servers(
                     if confirm != f"BUY {paid_price}":
                         print(col("Paid creation skipped.", YELLOW))
                         results.append((pkg, "PAID SKIPPED"))
-                        continue
+                        return
                     usable, create_err = create_private_server(
                         cookie,
                         universe_id,
@@ -42323,7 +42752,7 @@ def auto_fetch_private_servers(
             if not usable:
                 print(col(f"Create API rejected this account: {create_err}", RED))
                 results.append((pkg, "CREATE FAILED"))
-                continue
+                return
 
             usable = _refresh_created_private_server(
                 cookie,
@@ -42339,7 +42768,7 @@ def auto_fetch_private_servers(
             detail = fetch_err or "no owned or saved private server"
             print(col(f"No server found: {detail}", YELLOW))
             results.append((pkg, "NOT FOUND"))
-            continue
+            return
 
         usable = usable or existing
         actual_place_id = str(
@@ -42375,7 +42804,7 @@ def auto_fetch_private_servers(
                 RED,
             ))
             results.append((pkg, f"WRONG PLACE {actual_place_id}"))
-            continue
+            return
         usable, invite_note = _setup_owned_invite(cookie, usable, saved_item, user_id, place_id, created)
         profile["invite_setup_note"] = invite_note
         print(col(invite_note, CYAN))
@@ -42493,17 +42922,26 @@ def auto_fetch_private_servers(
             print(col("Existing server kept; Roblox returned no join code. No duplicate create was attempted.", YELLOW))
         results.append((pkg, f"{action} | {invite_note}"))
 
-    if changed:
-        save_hatcher_config(hcfg)
+    def checkpoint():
+        if changed:
+            save_hatcher_config(hcfg)
+
+    stopped = _server_batch(selected, process, checkpoint)
+    if stopped:
+        results.append((stopped, "RATE LIMITED • STOPPED"))
+        print(col(f"Server batch stopped at {stopped}. Later packages were left untouched.", YELLOW))
+    else:
+        checkpoint()
 
     print("\nResult:")
     for pkg, result in results:
         color = YELLOW if "FRIENDS FAILED" in result or "SKIPPED" in result or result == "NOT FOUND" else (GREEN if "SAVED" in result else RED)
         print(f"  {short_pkg(pkg):<10} {col(result, color)}")
-    print(col("\nDone. These links will be used on the next private-server rejoin; nothing was added to a loop.", GREEN if changed else YELLOW))
+    if not stopped:
+        print(col("\nDone. These links will be used on the next private-server rejoin; nothing was added to a loop.", GREEN if changed else YELLOW))
     if pause_at_end:
         pause()
-    return {"changed": changed, "results": results}
+    return {"changed": changed, "results": results, "stopped": stopped}
 
 
 # ============================================================
@@ -45284,6 +45722,13 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                 pause()
                 continue
 
+            conflicts = _account_conflicts(mode_entries)
+            if conflicts:
+                _show_conflicts(conflicts)
+                print("Bulk import paused. Resolve duplicate names or select one package.")
+                pause()
+                continue
+
             path = choose_local_cookie_file()
             if not path:
                 continue
@@ -45885,12 +46330,24 @@ def _setup_validate_cloudflare_credentials(cfg):
     return True, f"{health_msg}; authenticated accounts={len(accounts)}", False
 
 
-def _setup_configure_cloudflare(cfg, automatic=False):
+def _setup_validate_local_cloud(cfg):
+    # Read only. Avoid importing registry or cleanup data into local mode.
+    data, err = cloudflare_request(cfg, "GET", "/accounts?role=market&limit=1")
+    if err:
+        rejected = _setup_cloudflare_auth_error(err) or err.startswith("http 403:")
+        return False, "access denied" if rejected else "Worker unavailable", rejected
+    if not isinstance(data, dict) or data.get("ok") is False or not isinstance(data.get("accounts"), list):
+        return False, "unexpected Worker response", False
+    return True, "Cloud access verified", False
+
+
+def _setup_configure_cloudflare(cfg, automatic=False, *, reporting=True):
     """Configure Cloudflare/D1; fresh devices only need NOMO_SECRET.
 
     Option 13 passes automatic=True so saved credentials are reused without an
     extra Y/n prompt. The normal settings flow can still ask before replacement.
     """
+    validate = _setup_validate_cloudflare_credentials if reporting else _setup_validate_local_cloud
     cfg = load_config()
     hcfg = load_hatcher_config()
     saved_url = cloudflare_base_url(cfg) or cloudflare_base_url(hcfg)
@@ -45906,6 +46363,8 @@ def _setup_configure_cloudflare(cfg, automatic=False):
     clear()
     banner("SETUP: CLOUDFLARE / D1", cfg)
 
+    if not reporting:
+        print("Save the NOMO secret for cloud downloads. Reporting stays off.")
     if saved_complete:
         print(f"Worker: {saved_url}")
         print(f"Secret: {mask_secret(saved_secret)}")
@@ -45918,12 +46377,12 @@ def _setup_configure_cloudflare(cfg, automatic=False):
             # first so an explicit 401 immediately leads to a replacement prompt.
             probe_cfg = dict(cfg)
             probe_cfg["backend_provider"] = "cloudflare"
-            probe_cfg["jsonbin_hatchers_enabled"] = True
+            probe_cfg["jsonbin_hatchers_enabled"] = reporting
             probe_cfg["cloudflare_worker_url"] = saved_url
             probe_cfg["cloudflare_secret"] = saved_secret
 
             probe_ok, probe_msg, probe_auth_rejected = (
-                _setup_validate_cloudflare_credentials(probe_cfg)
+                validate(probe_cfg)
             )
             if probe_ok:
                 reuse_saved = True
@@ -45991,14 +46450,14 @@ def _setup_configure_cloudflare(cfg, automatic=False):
 
     for target in (cfg, hcfg):
         target["backend_provider"] = "cloudflare"
-        target["jsonbin_hatchers_enabled"] = True
+        target["jsonbin_hatchers_enabled"] = reporting
         target["cloudflare_worker_url"] = worker_url
         target["cloudflare_secret"] = secret
-    hcfg["enabled"] = True
+    hcfg["enabled"] = reporting
     save_config(cfg)
     save_hatcher_config(hcfg)
 
-    ok, msg, auth_rejected = _setup_validate_cloudflare_credentials(cfg)
+    ok, msg, auth_rejected = validate(cfg)
     if ok:
         print(col("D1 backend authentication: OK", GREEN))
     elif auth_rejected or _setup_cloudflare_auth_error(msg):
@@ -46632,7 +47091,7 @@ def run_private_server_fetch_shared(
     changed = bool(
         result.get("changed")
     )
-    ok = bool(ready) and not missing
+    ok = bool(ready) and not missing and not result.get("stopped")
 
     result.update({
         "ok": ok,
@@ -47015,7 +47474,7 @@ def setup_hatcher_private_servers_shared(
         or []
     )
 
-    ok = bool(ready) and not missing
+    ok = bool(ready) and not missing and not shared.get("stopped")
     if ok:
         message = (
             "Hatcher private-server setup ready for "
@@ -47250,8 +47709,7 @@ def _ascension_finish(cfg, selected, counters, local_ok):
 def new_redfinger_setup_wizard(cfg=None):
     """Full-auto one-time setup with Delta-global or Arceus per-clone storage.
 
-    The user still selects the role/packages and enters NOMO_SECRET for backend
-    roles. All safe recommended actions then run automatically. Paid private
+    The user still selects the role/packages and enters NOMO_SECRET for cloud access. All safe recommended actions then run automatically. Paid private
     server creation remains protected by the explicit BUY confirmation.
     """
     cfg = load_config() if cfg is None else cfg
@@ -47262,7 +47720,7 @@ def new_redfinger_setup_wizard(cfg=None):
     print("1. MARKET Redfinger")
     print("2. HATCHER Redfinger")
     print("3. BOOSTER Redfinger")
-    print("4. LOCAL REJOIN ONLY (no backend / no allowlist)")
+    print("4. LOCAL REJOIN ONLY (cloud downloads, no reporting or allowlist)")
     print("5. ASCENSION (Local + Garden + Hatching EXO config)")
     print("0. Cancel")
     mode_choice = read_menu_choice("Select role: ", {"0", "1", "2", "3", "4", "5"})
@@ -47356,6 +47814,8 @@ def new_redfinger_setup_wizard(cfg=None):
     cfg = load_config()
 
     clear()
+    if not _check_accounts(_role_accounts(cfg, runtime_mode, selected)):
+        return
     banner("SETUP: PACKAGE / WORKSPACE MAPPING", cfg)
     if executor_mode == "delta_global":
         print(col("Using Delta GLOBAL storage for every selected package.", GREEN))
@@ -47416,8 +47876,7 @@ def new_redfinger_setup_wizard(cfg=None):
         show_screen=True,
     )
 
-    # Backend roles ask only for NOMO_SECRET. LOCAL intentionally disables all
-    # registration/reporting while preserving any previously saved credentials.
+    # All roles can download config. Local and Ascension never enable reporting.
     if role == "local":
         cfg["local_rejoin_only"] = True
         cfg["jsonbin_hatchers_enabled"] = False
@@ -47426,8 +47885,9 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["enabled"] = False
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
+        cfg, hcfg, downloads_ok = _setup_configure_cloudflare(cfg, automatic=True, reporting=False)
         backend_ok = False
-        print(col("Backend/reporting: DISABLED (local-only role)", CYAN))
+        print(col("Local mode • registration and reporting disabled", CYAN))
     else:
         cfg["local_rejoin_only"] = False
         save_config(cfg)
@@ -47535,7 +47995,7 @@ def new_redfinger_setup_wizard(cfg=None):
             or ""
         )
 
-        if backend_ok:
+        if backend_ok and not (server_result or {}).get("stopped"):
             print(
                 col(
                     "Force first Hatcher D1 report: YES (automatic)",
@@ -47597,7 +48057,7 @@ def new_redfinger_setup_wizard(cfg=None):
         bcfg["enabled"] = True
         save_booster_config(bcfg)
 
-        if backend_ok:
+        if backend_ok and not (server_result or {}).get("stopped"):
             print(
                 col(
                     "Force first Booster D1 report: YES (automatic)",
@@ -47656,6 +48116,11 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["enabled"] = False
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
+
+    if isinstance(server_result, dict) and server_result.get("stopped"):
+        print(col("Setup paused at private servers. Run setup again for unfinished packages.", YELLOW))
+        pause()
+        return
 
     if not ascension:
         clear()
@@ -47727,7 +48192,8 @@ def new_redfinger_setup_wizard(cfg=None):
     if setup_place_id:
         print(f"Place ID   : {setup_place_id}")
     if role == "local":
-        print(f"Backend    : {col('DISABLED (LOCAL ONLY)', CYAN)}")
+        print("Downloads  :", "Verified" if downloads_ok else "Check NOMO secret or Worker")
+        print("Reporting  : Disabled")
         print(f"Allowlist  : {col('DISABLED', CYAN)}")
     else:
         print(f"Backend    : {col('READY' if backend_ok else 'SAVED / CHECK NEEDED', GREEN if backend_ok else YELLOW)}")
@@ -49476,6 +49942,9 @@ def handle_nomo_cli_command():
     if len(sys.argv) < 2:
         return False
     command = clean_terminal_input(sys.argv[1]).lower()
+    if command == "resume":
+        _resume_command(sys.argv[2].lower() if len(sys.argv) > 2 else "status")
+        return True
     if command in {"menu", "open", "ui", "main"}:
         return False
     if command not in {"update", "install", "version", "rollback", "source", "repo", "repair", "doctor", "diag", "status", "why", "route", "routes", "list", "ls"}:
@@ -49737,7 +50206,7 @@ def select_package_menu(cfg):
                 ],
                 rows,
                 [3, 4, 4, 14, 18],
-                cfg,
+                cfg, identities=[e.get("tab") or e for e in entries],
             )
         else:
             print(
@@ -50625,25 +51094,40 @@ def _rejoin_only_link(tab, cfg):
 
 
 def _rejoin_only_state(tab):
-    path_text = str(tab.get("stat_file") or tab.get("state_file") or "").strip()
-    if not path_text:
-        return None
-    path = Path(path_text)
-    if not path.exists() or not path.is_file():
+    """Use the same workspace resolution as the other modes, including shared folders."""
+    if not (tab.get("stat_file") or tab.get("state_file")):
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        ts = int(data.get("ts", 0) or 0)
-        if ts <= 0:
+        state, error = read_state(dict(tab, stat_file=tab.get("stat_file") or tab.get("state_file")))
+        if error or not state_timestamp_valid(state) or int(state["ts"]) > now():
             return None
-        return {
-            "ts": ts,
-            "age": max(0, now() - ts),
-            "username": str(data.get("username") or tab.get("user_name") or ""),
-        }
-    except Exception:
+        expected = str(tab.get("user_name") or tab.get("username") or "").strip()
+        uid = str(tab.get("user_id") or tab.get("roblox_user_id") or "")
+        if expected and expected.casefold() != str(state.get("username") or "").strip().casefold():
+            return None
+        if uid and uid != str(state.get("user_id") or ""):
+            return None
+        return dict(state, age=now() - int(state["ts"]))
+    except (OSError, ValueError, TypeError):
         return None
 
+
+def _local_restore_one(candidates, cfg):
+    """Focus at most one hidden task per pass. Never launch or stop a live package."""
+    if not candidates or not cfg.get("minimized_window_detection_enabled", True):
+        return
+    dump = _window_dump(cfg)
+    for tab, item in sorted(candidates, key=lambda pair: pair[1].get("window_wake_at", 0)):
+        pkg = tab["package"]
+        if (not _window_hidden(dump, pkg) or item.get("manual_login_needed")
+                or item.get("face_lock_detected") or item.get("captcha_ui_visible") or is_on_hold(pkg)):
+            continue
+        place = extract_place_id_from_link(_rejoin_only_link(tab, cfg)) or tab.get("expected_place_id")
+        if not place or package_alive_status(pkg, cfg, fresh=True)[0] != "ALIVE":
+            continue
+        resumed = _wake_session(dict(tab, expected_place_id=str(place)), cfg, "local", item)
+        item["status"] = "restored: fresh report" if resumed else "hidden: unconfirmed"
+        return
 
 
 def _rejoin_only_open(tab, cfg, reason, hard=True):
@@ -50677,7 +51161,7 @@ def _rejoin_only_open(tab, cfg, reason, hard=True):
 
 def _rejoin_only_poll_stop():
     try:
-        if globals().get("_STOP_REQUESTED", False):
+        if globals().get("_STOP_REQUESTED", False) or _resume_stopped():
             return True
         ready, _, _ = select.select([sys.stdin], [], [], 0)
         if ready:
@@ -50704,6 +51188,7 @@ def _rejoin_only_print_dashboard(rows, cfg):
     print(col("Generic mode: no pet routing, no hatcher backend, no automatic server switching.", DIM))
     print(col("Q + Enter = return to menu", YELLOW))
     print("")
+    _show_conflicts(_account_conflicts(_role_accounts(cfg, "rejoin_only")))
     print(f"{'Package':<20} {'Alive':<6} {'State':<9} {'Status':<22} Link")
     print("-" * min(term_width(cfg), 110))
     for row in rows:
@@ -50758,11 +51243,12 @@ def start_rejoin_only(cfg):
         current_time = now()
         rows = []
         actions = []
+        wake_candidates = []
         use_state = bool(cfg.get("rejoin_only_use_state_heartbeat", False))
         stale_seconds = max(60, int(cfg.get("rejoin_only_stale_seconds", 300) or 300))
         max_state_age = max(stale_seconds, int(cfg.get("rejoin_only_state_max_valid_age_seconds", 86400) or 86400))
         grace = max(30, int(cfg.get("rejoin_only_post_open_grace_seconds", 300) or 300))
-        dead_confirm = max(0, int(cfg.get("rejoin_only_dead_confirm_seconds", 20) or 20))
+        dead_confirm = max(0, int(cfg.get("rejoin_only_dead_confirm_seconds", 20) or 0))
         reopen_cooldown = max(15, int(cfg.get("rejoin_only_min_reopen_seconds", 60) or 60))
         stagger = max(0, int(cfg.get("rejoin_only_delay_between_open_seconds", 20) or 20))
 
@@ -50775,6 +51261,9 @@ def start_rejoin_only(cfg):
             state = _rejoin_only_state(tab) if use_state else None
             state_age = state.get("age") if state else None
             state_fresh = state is not None and state_age <= stale_seconds
+
+            interrupted = bool(state_fresh and (state.get("disconnected") or not state_is_clean(state)
+                                                 or state.get("session_signal") == "no_game"))
 
             # A fresh heartbeat overrides a false-negative/inconclusive PID check.
             if state_fresh:
@@ -50798,7 +51287,7 @@ def start_rejoin_only(cfg):
             status = "healthy" if alive else "dead confirm"
 
             _observe_recovery_stability(
-                item, process_status == "ALIVE" and (state_fresh or not use_state),
+                item, process_status == "ALIVE" and ((state_fresh and not interrupted) or not use_state),
                 state.get("ts", 0) if use_state and state else current_time,
             )
             if hold_reason:
@@ -50815,12 +51304,16 @@ def start_rejoin_only(cfg):
                     status = "queued: closed"
                 else:
                     status = f"dead {dead_for}s"
-            else:
-                if use_state and state is not None and state_age <= max_state_age:
-                    if state_age > stale_seconds:
-                        status = f"stale {state_age}s"
-                elif in_grace:
-                    status = "loading"
+            elif interrupted:
+                status = "session interrupted"
+            elif in_grace:
+                status = "loading"
+            elif use_state and not state_fresh:
+                status = f"stale {state_age}s" if state and state_age <= max_state_age else "no valid report"
+                if (state and process_status == "ALIVE" and _is_noka_clone_package(pkg)
+                        and current_time - item.get("window_wake_at", 0) >= 60
+                        and not _automatic_open_blocked(item)):
+                    wake_candidates.append((tab, item))
 
             item["alive"] = alive
             item["status"] = status
@@ -50863,7 +51356,8 @@ def start_rejoin_only(cfg):
 
         # One package at a time. Recheck health immediately before acting.
         if actions:
-            tab, item, reason, hard = actions[0]
+            tab, item, reason, hard = min(actions, key=lambda a: a[1].get("last_check_attempt", 0))
+            item["last_check_attempt"] = now()
             pkg = str(tab.get("package") or "")
             wait_for_stagger = stagger - max(0, current_time - last_open_any)
             if wait_for_stagger > 0 and not _rejoin_only_sleep(wait_for_stagger):
@@ -50885,6 +51379,10 @@ def start_rejoin_only(cfg):
                 item["status"] = "opened" if ok else f"open failed: {note}"
                 last_open_any = now()
                 _rejoin_only_save_runtime(runtime)
+
+        elif wake_candidates:
+            _local_restore_one(wake_candidates, cfg)
+            _rejoin_only_save_runtime(runtime)
 
         first_cycle = False
         interval = max(2, int(cfg.get("rejoin_only_check_interval_seconds", 10) or 10))
@@ -50909,6 +51407,8 @@ def rejoin_only_force_restart_all(cfg):
         pause()
         return
 
+    if not _check_accounts(tabs):
+        return
     run_startup_cache_cleanup(
         cfg,
         selected_packages=[
@@ -51105,7 +51605,11 @@ def rejoin_only_menu(cfg):
             rejoin_only_settings_menu(cfg)
             cfg = load_config()
         elif ch == "5":
-            rejoin_only_force_restart_all(cfg)
+            with _rejoin_controller("Local restart") as owned:
+                if owned:
+                    rejoin_only_force_restart_all(cfg)
+                else:
+                    pause()
         else:
             print("Invalid choice.")
             time.sleep(1)
@@ -54030,34 +54534,41 @@ def main():
             cfg = load_config()
             mode = active_rejoin_mode(cfg)
 
-            # Same pre-start stage for every mode, just like other startup
-            # preparation such as Market workspace/config export.
-            run_startup_cache_cleanup(
-                cfg,
-                selected_packages=None,
-                reason=(
-                    "Option 1 pre-start "
-                    + mode
-                ),
-                setup=False,
-                show_screen=True,
-            )
+            with _rejoin_controller(mode) as owned:
+                if not owned:
+                    pause()
+                    continue
+                if not _check_accounts(_role_accounts(cfg, mode)):
+                    continue
+                # Same pre-start stage for every mode, just like other startup
+                # preparation such as Market workspace/config export.
+                run_startup_cache_cleanup(
+                    cfg,
+                    selected_packages=None,
+                    reason=(
+                        "Option 1 pre-start "
+                        + mode
+                    ),
+                    setup=False,
+                    show_screen=True,
+                )
 
-            print("")
-            print(col(
-                "Cache cleanup complete -> starting " + str(mode).upper() + " watchdog...",
-                CYAN,
-            ))
-            try:
-                sys.stdout.flush()
-            except Exception:
-                pass
+                print("")
+                print(col(
+                    "Cache cleanup complete -> starting " + str(mode).upper() + " watchdog...",
+                    CYAN,
+                ))
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
 
-            try:
-                start_active_rejoin_mode(cfg)
-            finally:
-                reset_terminal()
-                drain_stdin()
+                try:
+                    with _resume_session(cfg, mode):
+                        start_active_rejoin_mode(cfg)
+                finally:
+                    reset_terminal()
+                    drain_stdin()
             cfg = load_config()
             normalize_active_mode_flags(cfg)
 
@@ -54083,7 +54594,11 @@ def main():
 
         elif choice == "6":
             try:
-                force_restart_active_tabs_once(cfg)
+                with _rejoin_controller("Manual restart") as owned:
+                    if owned:
+                        force_restart_active_tabs_once(cfg)
+                    else:
+                        pause()
             finally:
                 reset_terminal()
                 drain_stdin()
@@ -54178,7 +54693,8 @@ def main():
 if __name__ == "__main__":
     try:
         if not handle_nomo_cli_command():
-            main()
+            if not _resume_run():
+                main()
     except KeyboardInterrupt:
         request_stop()
         reset_terminal()
