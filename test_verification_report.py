@@ -27,3 +27,23 @@ class VerificationReport(TestCase):
             self.assertNotIn("PRIVATE", path.read_text())
             self.assertIn("A\tAlice\tCAPTCHA", path.read_text())
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_groups_partition_saved_records(self):
+        labels = ["Account locked", "Face verification", "CAPTCHA", "Challenge",
+                  "Login required", "Unverified timeout", "Moderation", "Other hold"]
+        rows = [(str(i), "User", label, "-") for i, label in enumerate(labels)]
+        groups = app._verification_groups(rows)
+        self.assertEqual([len(g) for _, g in groups], [8, 2, 2, 1, 1, 2])
+        self.assertEqual([r for _, group in groups[1:] for r in group], rows)
+
+    def test_recovery_filtered_report(self):
+        holds = {"A":dict(reason="captcha"), "B":dict(reason="manual login")}
+        with TemporaryDirectory() as d, patch.object(Path, "home", return_value=Path(d)), patch.object(
+                app, "_load_captcha_holds", return_value=(holds, {})), patch.object(
+                app, "pause"), patch.object(app, "clear"), patch.object(app, "banner"), patch.object(
+                app, "draw_table"), patch.object(app, "drain_stdin"), patch.object(app, "reset_terminal"), patch(
+                "builtins.input", side_effect=["10","2","3","1","0"]):
+            app.recovery_menu({})
+            path, = (Path(d)/".nomo").glob("verification-*.txt")
+            self.assertIn("CAPTCHA", path.read_text())
+            self.assertNotIn("Login required", path.read_text())

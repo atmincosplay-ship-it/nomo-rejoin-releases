@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.248"
+__version__ = "V4.81.249"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -46271,6 +46271,7 @@ def recovery_menu(cfg):
         print("7. Test face-lock visual detection for one package")
         print("8. Clear/resume one face-locked package")
         print("9. Mark one package as CONFIRMED Face Lock")
+        print("10. Problem account groups (read only)")
         print("0. Back")
         drain_stdin()
         ch = input("\nChoose: ").strip()
@@ -46278,6 +46279,8 @@ def recovery_menu(cfg):
             reset_terminal()
             drain_stdin()
             return
+        elif ch == "10":
+            verification_report_menu(cfg)
         elif ch == "1":
             clear_all_holds()
             print(col("All holds cleared from captcha_hold.json.", GREEN))
@@ -54802,6 +54805,22 @@ def _verification_report_rows(cfg, holds, mappings, schedule, stamp):
     return sorted(rows)
 
 
+def _verification_groups(rows):
+    groups = [
+        ("All flagged records", rows),
+        ("Locked / face verification", []),
+        ("CAPTCHA / challenges", []),
+        ("Login required", []),
+        ("Unverified timeouts", []),
+        ("Moderation / other holds", []),
+    ]
+    categories = {"Account locked": 1, "Face verification": 1, "CAPTCHA": 2,
+                  "Challenge": 2, "Login required": 3, "Unverified timeout": 4}
+    for row in rows:
+        groups[categories.get(row[2], 5)][1].append(row)
+    return groups
+
+
 def verification_report_menu(cfg):
     root = Path.home() / ".nomo"
     clear()
@@ -54830,6 +54849,22 @@ def verification_report_menu(cfg):
         print("No saved active holds or rotation timeouts found.")
         pause()
         return
+    groups = _verification_groups(rows)
+    menu = [(str(i), f"{label} ({len(items)})", CYAN, WHITE)
+            for i, (label, items) in enumerate(groups, 1)]
+    draw_boxed_menu(menu + [("0", "Back", RED, WHITE)], cfg)
+    while True:
+        choice = input("Choose group [1]: ").strip().lower() or "1"
+        if choice in ("0", "q", "back"):
+            return
+        if choice not in {item[0] for item in menu}:
+            print("Choose a listed group.")
+            continue
+        label, rows = groups[int(choice) - 1]
+        if rows:
+            break
+        print("No records in this group.")
+    print(label)
     headers = ["Package", "Mapped account", "Saved status", "Hold time (local)"]
     draw_table(headers, [[(v, WHITE) for v in row] for row in rows], [14, 20, 18, 17], cfg)
     if input("1. Save local report (TXT)   Enter to return: ").strip() == "1":
