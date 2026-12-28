@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.243"
+__version__ = "V4.81.244"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9948,6 +9948,67 @@ def _resume_command(action):
         print("nomo-dev resume [on|boot|run|stop|off]")
 
 
+def _rotation_log(root, row, failures=0):
+    """Only store display fields. Never serialize a tab or exception message."""
+    pkg, name, coins, status, due = row
+    entry = dict(ts=now(), package=pkg, account=name, coins=coins,
+                 status=status, due=due, failures=failures)
+    path = root / "garden-activity.jsonl"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size >= 1024 * 1024:
+            path.replace(root / "garden-activity.previous.jsonl")
+        with os.fdopen(os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600), "a",
+                       encoding="utf-8") as stream:
+            stream.write(json.dumps(entry) + "\n")
+    except (OSError, ValueError, TypeError):
+        print("Activity history unavailable. Rotation will continue.")
+
+
+def _rotation_history(root, selected):
+    packages = {tab["package"] for tab in selected}
+    lines = []
+    for filename in ("garden-activity.previous.jsonl", "garden-activity.jsonl"):
+        try:
+            data = (root / filename).read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            print("Could not read activity history.")
+            pause()
+            return
+        for raw in data.splitlines():
+            try:
+                item = json.loads(raw)
+                if item["package"] not in packages:
+                    continue
+                stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(item["ts"]))
+                due = time.strftime("%m-%d %H:%M", time.localtime(item["due"])) if item["due"] else "-"
+                status = item["status"]
+                if item["failures"]:
+                    status += f" ×{item['failures']}"
+                coins = item["coins"] if type(item["coins"]) is int else "-"
+                line = f"{stamp}  {item['package']:<14} {item['account']:<20} {coins:>4}  {status:<28} {due}"
+                if line.isprintable():
+                    lines.append(line)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                continue
+    lines.reverse()
+    pos = 0
+    while True:
+        clear()
+        print("ASCENSION HISTORY • local time • newest first")
+        print("Time            Package        Account              Coins  Result                       Next check")
+        print("\n".join(lines[pos:pos+15]) or "No activity recorded for these packages yet.")
+        cmd = input(f"{len(lines)} events | N older | P newer | Enter back: ").strip().lower()
+        if cmd == "n" and pos + 15 < len(lines):
+            pos += 15
+        elif cmd == "p":
+            pos = max(0, pos - 15)
+        elif cmd != "n":
+            return
+
+
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -9962,7 +10023,9 @@ def garden_rotation_menu(cfg):
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=[t["package"] for t in selected])
-    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | M change Garden account | N Discord | 0 back: ").strip().lower()
+    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | M change Garden account | N Discord | H history | 0 back: ").strip().lower()
+    if mode == "h":
+        return _rotation_history(Path.home() / ".nomo", selected)
     if mode == "d":
         return _rotation_diagnostics(cfg, tabs)
     if mode not in ("", "t", "w", "n", "m"):
@@ -10016,6 +10079,7 @@ def _test_garden_rotation(cfg, tabs):
             break
         previous, _ = read_state(tab)
         status, _ = _rotation_visit(tab, cfg, {}, previous, testing=True)
+        _rotation_log(Path.home() / ".nomo", (tab["package"], tab["user_name"], None, "Test • " + status, 0))
         print(tab["user_name"], status, flush=True)
         results.append(status)
         if status == "Stopped":
@@ -10264,6 +10328,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             _rotation_prepare(cfg, tabs)
         _protected_json_atomic_write(history, completed)
         for key in reached:
+            _rotation_log(root, accounts[key])
             alerts.result(accounts[key])
         if not queue:
             return
@@ -10314,8 +10379,13 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
 
             if live:
                 show_active(f"Checking {row[1]} • private request")
-            status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
+            try:
+                status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress)
+            except Exception as exc:
+                _rotation_log(root, [*row[:3], "Halted • " + type(exc).__name__, 0])
+                raise
             if status == "Stopped":
+                _rotation_log(root, [*row[:3], status, 0])
                 break
             record = _rotation_retry_record(saved.get(key, {}), status, due)
             due = record["due"]
@@ -10327,6 +10397,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             saved[key] = record
             _protected_json_atomic_write(schedule, saved)
             row[3:] = [status, due]
+            _rotation_log(root, row, record.get("failures", 0))
             alerts.result(row)
             recent = recent[-2:] + [message]
             if live and len(queue) == 1 and not due:

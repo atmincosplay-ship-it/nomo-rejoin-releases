@@ -93,6 +93,12 @@ class Endurance(TestCase):
             app._run_garden_rotation({}, tabs, root)
             self.assertEqual(len(launches), count * 40 + 3)
             self.assertIsNone(active)
+            log = (root / "garden-activity.jsonl").read_text()
+            self.assertNotIn(link, log)
+            events = [json.loads(line) for line in log.splitlines()]
+            self.assertEqual({e["package"] for e in events if e["status"] == "Done"}, set(reports))
+            self.assertEqual([e["failures"] for e in events if e["status"] == "Launch failed"], [1, 2])
+            self.assertTrue(any(e["status"] == "Verified +10" and e["coins"] == 10 for e in events))
             self.assertEqual(json.loads((root / "garden-400.json").read_text()),
                              {t["user_id"]: True for t in tabs})
             for r in reports.values():
