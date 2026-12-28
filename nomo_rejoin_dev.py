@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.224"
+__version__ = "V4.81.225"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -32924,9 +32924,10 @@ def _exotic_master_variant_for_uid(manifest, uid, local_groups=None):
 
 
 
-def _exotic_master_install_plan(cfg, selected, manifest):
+def _exotic_master_install_plan(cfg, selected, manifest, *, hatching_only=False):
     rows, unresolved = _resolve_exo_group_identities(cfg, selected)
-    local_groups = _load_exo_uid_groups()
+    local_groups = ({"hatching": {str(r["uid"]) for r in rows}, "market": set()}
+                    if hatching_only else _load_exo_uid_groups())
     parsed = manifest["parsed"]
     plan = []
 
@@ -46337,7 +46338,7 @@ def _setup_register_market_accounts(cfg, packages):
     return False, msg, results
 
 
-def _setup_prompt_private_server_place_id(cfg, role):
+def _setup_prompt_private_server_place_id(cfg, role, *, garden_only=False):
     """Prompt once for the private-server Place ID used by setup.
 
     Blank input always selects Grow a Garden. The choice is saved so solver
@@ -46347,14 +46348,14 @@ def _setup_prompt_private_server_place_id(cfg, role):
     clear()
     title = "SETUP: PRIVATE SERVER PLACE" if role in {"hatcher", "booster", "local"} else "SETUP: DEFAULT PLACE"
     banner(title, cfg)
-    print(col("Press Enter to use Grow a Garden.", DIM))
+    print(col("Using Grow a Garden." if garden_only else "Press Enter to use Grow a Garden.", DIM))
     if role in {"hatcher", "booster", "local"}:
         print(col("Only the Place ID is requested; create/reuse stays automatic.", DIM))
     else:
         print(col("Market registration stays automatic; this saves the default solver Place ID.", DIM))
     print("")
     while True:
-        entered = clean_terminal_input(input(f"Place ID [{default_place}]: "))
+        entered = "" if garden_only else clean_terminal_input(input(f"Place ID [{default_place}]: "))
         place_id = entered or default_place
         if place_id.isdigit():
             break
@@ -47072,6 +47073,147 @@ def _preserve_option13_solver_settings(func):
     return wrapped
 
 
+def _ascension_install(cfg, selected, tabs):
+    registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
+    url = cloudflare_base_url(registry)
+    if not url or is_placeholder_value(url):
+        url = DEFAULT_CLOUDFLARE_WORKER_URL
+    print(f"EXO config Worker • {url}")
+    secret = registry.get("cloudflare_secret")
+    if not secret or is_placeholder_value(secret):
+        secret = _setup_secret("NOMO secret for this download (blank skips)")
+        if not secret:
+            return False
+    registry.update(cloudflare_worker_url=url, cloudflare_secret=secret, backend_provider="cloudflare")
+    rev, manifest = _pull_exo_config(registry, "")
+    plan, skipped = _exotic_master_install_plan(cfg, selected, manifest, hatching_only=True)
+    for pkg, why in skipped:
+        print(f"{pkg} • {why}")
+    if skipped or not plan or {p["pkg"] for p in plan} != set(selected) or len(plan) != len(selected):
+        print("Incomplete package list. Check account and Workspace mappings.")
+        return False
+    ids = set()
+    groups = _load_exo_uid_groups()
+    print(f"Cloud v{rev} • Hatching config including gift settings")
+    for item in plan:
+        pkg, uid = item["pkg"], str(item["uid"])
+        tab = tabs.get(pkg, {})
+        move = " • moves from Market" if uid in groups["market"] else ""
+        print(f"{pkg} • {item['username']} • UID {uid}{move}")
+        if (item["variant"] != "hatching" or item["identity_source"] != "live_cookie_api"
+                or not re.fullmatch(r"[1-9][0-9]*", uid) or uid in ids
+                or not _rotation_identity(tab, {"username": item["username"], "user_id": uid})):
+            print(f"{pkg} • duplicate, mismatched or unverified account. Refresh usernames.")
+            return False
+        ids.add(uid)
+    ok, failures, _ = _exo_preflight_existing_file1(plan)
+    if not ok:
+        for failure in failures:
+            print(failure)
+        print("Open EXO on each affected account once to create its own File1, then retry.")
+        return False
+    if not _setup_yes_no("Stop selected clones, install Hatching settings and assign these UIDs locally?", default=False):
+        return False
+    ok, note, _ = _exo_stop_selected_for_offline_install(cfg, plan)
+    print(note)
+    if not ok:
+        return False
+    ok, note, backups = install_exotic_master_plan(manifest, plan)
+    print(note)
+    for backup in backups or []:
+        print(f"Backup • {backup}")
+    if not ok:
+        return False
+    stable, note, _ = _exo_hold_stopped_with_respawn_guard(
+        cfg, plan, stable_seconds=4.0, max_total_seconds=18.0,
+        max_respawns_per_package=3, reapply_payload=True)
+    print(note)
+    verified = _verify_exotic_install_plan(manifest, plan)
+    for item, passed, reason in verified:
+        if not passed:
+            print(f"{item['pkg']} • {reason}")
+    if not stable or len(verified) != len(plan) or not all(row[1] for row in verified):
+        print("Files may have changed. Offline verification failed. UID groups unchanged.")
+        return False
+    groups["hatching"].update(ids)
+    groups["market"].difference_update(ids)
+    _save_exo_uid_groups(groups)
+    _dashboard_metadata(verified, rev)
+    return True
+
+
+def _ascension_sync_key(cfg, tabs):
+    if not cfg.get("exotic_key_manager_enabled", True) or not (
+            cfg.get("exotic_key_reader_enabled", True) or cfg.get("exotic_key_writer_enabled", False)):
+        print("EXO sync disabled. Configure 11 → 9.")
+        return False
+    started = now()
+    result = exotic_key_manager_tick(cfg, force_read=True)
+    print(f"EXO key check • {result}")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with _EXOTIC_KEY_JOB_LOCK:
+            if not _EXOTIC_KEY_JOB.get("running"):
+                break
+        time.sleep(0.25)
+    else:
+        return False
+    state = load_exotic_key_state()
+    key = _exotic_clean_key(state.get("key"))
+    writer = cfg.get("exotic_key_writer_enabled", False)
+    if not key or int(state.get("last_cloud_ok_at") or 0) < started:
+        return False
+    if writer:
+        if state.get("writer_cloud_verify_status") != "verified":
+            return False
+        if state.get("expires_at") and int(state["expires_at"]) <= now():
+            return False
+    elif state.get("last_cloud_error"):
+        return False
+    missing = []
+    for pkg, tab in tabs.items():
+        root = _executor_workspace_root_for_tab(tab)
+        shared = load_json(Path(root) / EXOTIC_KEY_SHARED_RELATIVE, {}) if root else {}
+        if not isinstance(shared, dict) or _exotic_clean_key(shared.get("token")) != key:
+            missing.append(pkg)
+    if missing:
+        print("Missing or outdated EXO workspace key • " + ", ".join(missing))
+    return bool(tabs) and not missing
+
+
+def _ascension_finish(cfg, selected, counters, local_ok):
+    print("\nASCENSION • Local rotation with existing Hatching settings")
+    good = {p for p, ok, _ in counters if ok}
+    tabs = {t["package"]: t for t in garden_tracker_tabs(cfg) if t["package"] in selected}
+    profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
+    routes = {}
+    try:
+        routes = {t["package"]: t["_rotation_host"] for t in
+                  _rotation_private_plan(list(tabs.values()), list(tabs.values()), profiles, cfg)}
+    except ValueError as exc:
+        print(exc)
+    for pkg in selected:
+        print(f"{pkg} • {tabs.get(pkg, {}).get('user_name') or '?'} • counter "
+              f"{'installed' if pkg in good else 'missing'} • private via {routes.get(pkg, 'MISSING')}")
+    installed = synced = False
+    try:
+        if local_ok and set(tabs) == set(selected):
+            installed = _ascension_install(cfg, selected, tabs)
+    except Exception as exc:
+        print(f"EXO install incomplete ({type(exc).__name__}). Check Worker credentials and 17 → 10.")
+    try:
+        synced = _ascension_sync_key(cfg, tabs)
+    except Exception as exc:
+        print(f"EXO sync error ({type(exc).__name__}).")
+    print("Hatching config verified" if installed else "Hatching config unverified • check 17 → 2 and 17 → 10")
+    print("EXO key sync confirmed" if synced else "EXO key sync unconfirmed • check 11 → 9")
+    ready = local_ok and installed and synced and set(selected) <= good and set(routes) == set(selected)
+    print("Ready for a live test." if ready else "Setup incomplete. Resolve the checks above before rotation.")
+    print("Check EXO AutoExec and Auto Ascend separately. Option 24 → A → T can trigger real ascensions.")
+    print("After a successful test start normal rotation with 24 → A → Enter.")
+    return ready
+
+
 @_preserve_option13_solver_settings
 def new_redfinger_setup_wizard(cfg=None):
     """Full-auto one-time setup with Delta-global or Arceus per-clone storage.
@@ -47089,14 +47231,22 @@ def new_redfinger_setup_wizard(cfg=None):
     print("2. HATCHER Redfinger")
     print("3. BOOSTER Redfinger")
     print("4. LOCAL REJOIN ONLY (no backend / no allowlist)")
+    print("5. ASCENSION (Local + Garden + Hatching EXO config)")
     print("0. Cancel")
-    mode_choice = read_menu_choice("Select role: ", {"0", "1", "2", "3", "4"})
+    mode_choice = read_menu_choice("Select role: ", {"0", "1", "2", "3", "4", "5"})
     if mode_choice in {None, "0"}:
         return
 
-    role = {"1": "market", "2": "hatcher", "3": "booster", "4": "local"}[mode_choice]
+    ascension = mode_choice == "5"
+    role = {"1": "market", "2": "hatcher", "3": "booster", "4": "local", "5": "local"}[mode_choice]
     runtime_mode = setup_runtime_mode_for_role(role)
     role_label = "LOCAL REJOIN ONLY" if role == "local" else role.upper()
+    if ascension:
+        role_label = "ASCENSION"
+        print("Dedicated device setup disables reporting and enables only selected packages.")
+        print("Stop other rejoiners first. EXO must have created a personal File1 for each account.")
+        if not _setup_yes_no("Continue with dedicated Ascension setup?", default=False):
+            return
 
     clear()
     banner("SETUP: PACKAGES", cfg)
@@ -47310,7 +47460,7 @@ def new_redfinger_setup_wizard(cfg=None):
     # All routed roles ask once for a Place ID.
     setup_place_id = _setup_prompt_private_server_place_id(
         cfg,
-        role,
+        role, garden_only=ascension,
     )
     cfg = load_config()
 
@@ -47475,23 +47625,24 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
 
-    clear()
-    banner("SETUP: AUTO FLOATING LAYOUT", cfg)
-    print(col("Auto layout for selected packages: YES (automatic)", GREEN))
-    print(col("App Cloner windows are placed once; runtime rejoin never moves them.", DIM))
-    print(col("Termux Float is not stopped during setup; its reserved cell applies after reopen.", DIM))
-    print("")
-    auto_layout_result = _apply_auto_layout_from_setup(cfg, selected)
-    if auto_layout_result.get("results"):
-        for pkg, ok, note in auto_layout_result["results"]:
-            print(f"  {short_pkg(pkg):<12} {col('OK' if ok else 'FAILED', GREEN if ok else RED)}  {note}")
-    print(
-        f"  {'Termux Float':<12} "
-        f"{col('SAVED' if auto_layout_result.get('termux_ok') else 'SKIP', GREEN if auto_layout_result.get('termux_ok') else YELLOW)}  "
-        f"{auto_layout_result.get('termux_note') or '-'}"
-    )
-    if auto_layout_result.get("error"):
-        print(col(f"Auto layout warning: {auto_layout_result['error']}", YELLOW))
+    if not ascension:
+        clear()
+        banner("SETUP: AUTO FLOATING LAYOUT", cfg)
+        print(col("Auto layout for selected packages: YES (automatic)", GREEN))
+        print(col("App Cloner windows are placed once; runtime rejoin never moves them.", DIM))
+        print(col("Termux Float is not stopped during setup; its reserved cell applies after reopen.", DIM))
+        print("")
+        auto_layout_result = _apply_auto_layout_from_setup(cfg, selected)
+        if auto_layout_result.get("results"):
+            for pkg, ok, note in auto_layout_result["results"]:
+                print(f"  {short_pkg(pkg):<12} {col('OK' if ok else 'FAILED', GREEN if ok else RED)}  {note}")
+        print(
+            f"  {'Termux Float':<12} "
+            f"{col('SAVED' if auto_layout_result.get('termux_ok') else 'SKIP', GREEN if auto_layout_result.get('termux_ok') else YELLOW)}  "
+            f"{auto_layout_result.get('termux_note') or '-'}"
+        )
+        if auto_layout_result.get("error"):
+            print(col(f"Auto layout warning: {auto_layout_result['error']}", YELLOW))
     cfg = load_config()
 
     # V4.58: setup helpers may save stale mode flags. The user's selected role
@@ -47660,6 +47811,14 @@ def new_redfinger_setup_wizard(cfg=None):
         print(f"  {col('NOT RUN', YELLOW)}")
 
     print("")
+    if ascension:
+        try:
+            _ascension_finish(cfg, selected, counter_results,
+                              final_mode_ok and final_active_mode == runtime_mode and package_lock_ok)
+        except (OSError, ValueError) as exc:
+            print(f"Setup checks incomplete ({type(exc).__name__}). Verify accounts in option 23.")
+        pause()
+        return
     print(col("Next: restart/re-execute the executor if AutoExec files were newly installed, reopen Termux Float for its saved box, then use Option 1.", DIM))
     pause()
 
