@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.252 — Option 7: I selects every displayed package except Valid.
 # V4.81.251 — Option 7: saved export status, explicit cached-session API refresh, and game-state fallback.
 # V4.81.177 — Option 7: cached account status and read-only refresh.
 # V4.81.176 — Filter EXO installs to installed profiles and verify per-account team overlays.
@@ -2405,7 +2406,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.251"
+__version__ = "V4.81.252"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -35745,8 +35746,14 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
         ])
         if show_status:
             rows[-1].append(_rotation_status_cell(e, by_package, schedule))
+    nonvalid = None
     if account_status is not None:
         _draw_option7_account_table(cfg, entries, account_status, picker=True)
+        if multi:
+            nonvalid = [
+                e["package"] for e in entries
+                if account_status.get(e["package"], ("Not checked", 0))[0] != "Valid"
+            ]
     else:
         draw_table(headers, rows, widths, cfg, identities=[e.get("tab") or e for e in entries])
     if show_status:
@@ -35756,6 +35763,8 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
         print(col("Enter numbers/packages, comma lists, or ranges (example: 1,3-5).", DIM))
         if allow_all:
             print(col("A = all shown   E = enabled only   0 = back", DIM))
+        if nonvalid is not None:
+            print(col(f"I = all non-valid accounts ({len(nonvalid)})", YELLOW))
     else:
         print(col("Choose one number/package. 0 = back", DIM))
     drain_stdin()
@@ -35763,6 +35772,11 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
         raw = clean_terminal_input(input("\nChoose: "))
         if raw.lower() in {"0", "q", "quit", "b", "back", ""}:
             return []
+        if nonvalid is not None and raw.lower() in {"i", "issues"}:
+            if nonvalid:
+                return list(nonvalid)
+            print(col("No non-valid accounts in this list.", GREEN))
+            continue
         selected = _parse_package_selection(raw, entries)
         if not multi and selected:
             selected = selected[:1]
