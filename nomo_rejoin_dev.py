@@ -2402,7 +2402,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.227"
+__version__ = "V4.81.228"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -14725,11 +14725,21 @@ class RejoinCore:
             self.waiting_package = None
 
     def next_open_index(self):
-        # Keep retries for the loading clone eligible behind queued siblings.
-        if self.waiting_package:
-            return next((i for i, item in enumerate(self.open_queue)
-                         if item["tab"]["package"] == self.waiting_package), None)
-        return 0
+        current = time.monotonic()
+        for i, item in enumerate(self.open_queue):
+            if self.waiting_package and item["tab"]["package"] != self.waiting_package:
+                continue
+            if item.get("check_after", 0) <= current:
+                return i
+        return None
+
+    def defer_check(self, item, runtime, check):
+        # Delay this generation only. A retry still goes through full preflight.
+        delay = min(60, 2 * item.get("check_delay", 0)) or 5
+        item.update(check_delay=delay, check_after=time.monotonic() + delay,
+                    check_reason=f"{check} check unavailable")
+        runtime["note"] = f"{item['check_reason']} • retry in {delay}s"
+        self.requeue_front(item)
 
     def queue(self, tab, target, reason, **kwargs):
         return _queue_open(
@@ -15203,13 +15213,19 @@ class RejoinCore:
         if qpos <= 0:
             return status, note
         reason = ""
+        item = None
         try:
             item = self.latest(package)
             reason = str((item or {}).get("reason", "") or "")
         except Exception:
             reason = ""
         reason = cut(reason, 40) if reason else str(note or "queued")
-        if qpos == 1:
+        if item and item.get("check_after"):
+            left = item["check_after"] - time.monotonic()
+            if left > 0:
+                return "Waiting", f"{item['check_reason']} • retry in {int(left + 0.999)}s"
+        index = self.next_open_index()
+        if index is not None and qpos == index + 1:
             return "Next", f"next: {reason}"
         return "Waiting", f"queue #{qpos}: {reason}"
 
@@ -22409,8 +22425,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             core.save()
             return True
         if effective_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "queue deferred: process check unavailable"
+            core.defer_check(item, rt_tab, "Process")
             log_activity(
                 "queued recovery deferred; effective process state UNKNOWN (no open)",
                 pkg, YELLOW,
@@ -22429,8 +22444,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if is_hard:
         process_status, process_note = package_alive_status(pkg, cfg, fresh=True)
         if process_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "queued open deferred: process check unavailable"
+            core.defer_check(item, rt_tab, "Process")
             log_activity(
                 "hard open deferred; process check unavailable (no PID stop/open)",
                 pkg, YELLOW,
@@ -22461,8 +22475,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             return True
 
         if activity_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "task-lost recovery deferred; ActivityRecord query unavailable"
+            core.defer_check(item, rt_tab, "Activity")
             log_activity(
                 "Hatcher task-lost recovery deferred; ActivityRecord query unavailable",
                 pkg,
@@ -22594,8 +22607,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     ):
         has_peer, peer_note, peer_query_ok = noka_live_sibling_detail(pkg, cfg)
         if not peer_query_ok:
-            core.requeue_front(item)
-            rt_tab["note"] = "Market cache recovery deferred; sibling PID query unavailable"
+            core.defer_check(item, rt_tab, "Sibling PID")
             log_activity(
                 "Market cache recovery deferred; peer safety query unavailable",
                 pkg,
@@ -22709,8 +22721,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
             # not have permission to make a destructive decision this cycle.
             healed_status, healed_note = package_alive_status(pkg, cfg, fresh=True)
             if healed_status == "UNKNOWN":
-                core.requeue_front(item)
-                rt_tab["note"] = "open recheck deferred: process check unavailable"
+                core.defer_check(item, rt_tab, "Process")
                 log_activity(
                     "open recheck UNKNOWN; hard recovery deferred (no PID stop/open): "
                     + cut(healed_note, 70),
@@ -22758,8 +22769,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     if is_hard and cfg.get("preopen_auth_ui_guard_enabled", True):
         auth_status, auth_process_note = package_alive_status(pkg, cfg, fresh=True)
         if auth_status == "UNKNOWN":
-            core.requeue_front(item)
-            rt_tab["note"] = "auth pre-open check deferred: process UNKNOWN"
+            core.defer_check(item, rt_tab, "Process")
             log_activity("auth pre-open guard UNKNOWN; no PID stop/open", pkg, YELLOW)
             core.save()
             return True
