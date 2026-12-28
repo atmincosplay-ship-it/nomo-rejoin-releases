@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.253 — Option 7: refresh stale cached sessions on entry; persist HTTP 429 cooldown.
 # V4.81.252 — Option 7: I selects every displayed package except Valid.
 # V4.81.251 — Option 7: saved export status, explicit cached-session API refresh, and game-state fallback.
 # V4.81.177 — Option 7: cached account status and read-only refresh.
@@ -2406,7 +2407,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.252"
+__version__ = "V4.81.253"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -41174,32 +41175,84 @@ def _option7_record_auth(records, package, username, info, stamp):
                         "checked_at": stamp}
 
 
-def _option7_refresh_cached_auth(entries):
-    """Explicit refresh using only existing cache entries and the Option 2 GET helper."""
+_OPTION7_AUTH_REFRESH_SECONDS = 300
+_OPTION7_RATE_LIMIT_SECONDS = 300
+_OPTION7_RATE_LIMIT_UNTIL = 0
+
+
+def _option7_rate_limit_until(records):
+    meta = records.get("_meta")
+    try:
+        saved = max(0, int(meta.get("rate_limit_until", 0))) if isinstance(meta, dict) else 0
+    except (TypeError, ValueError, OverflowError):
+        saved = 0
+    return max(saved, _OPTION7_RATE_LIMIT_UNTIL)
+
+
+def _option7_refresh_cached_auth(entries, force=True, records=None):
+    """Only check matching cached sessions; auto refresh skips records younger than 5m."""
+    global _OPTION7_RATE_LIMIT_UNTIL
+    if records is None:
+        records = _option7_read_auth_status()
+    wait_until = _option7_rate_limit_until(records)
+    if wait_until > now():
+        print(col(f"Account status rate-limit hold: {wait_until - now()}s remaining.", YELLOW))
+        return records
+
     sessions, _ = _protected_json_parse_dict(COOKIE_CACHE)
     sessions = sessions or {}
-    records = _option7_read_auth_status()
     checked = 0
     skipped = 0
+    fresh = 0
+    dirty = False
+    rate_limited = False
     for entry in entries:
         pkg, username = entry["package"], str(entry.get("username") or "").strip()
         session = sessions.get(pkg)
         if (not isinstance(session, dict)
-                or not username
+                or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", username)
                 or str(session.get("username") or "").strip().casefold() != username.casefold()
                 or not session.get("cookie")):
             skipped += 1
             continue
+        record = records.get(pkg)
+        if not force and isinstance(record, dict) and (
+            str(record.get("username") or "").strip().casefold() == username.casefold()
+        ):
+            stamp = now()
+            previous = _option7_timestamp(record.get("checked_at"), stamp)
+            if previous and stamp - previous < _OPTION7_AUTH_REFRESH_SECONDS:
+                fresh += 1
+                continue
+
         print(col(f"Checking {short_pkg(pkg)} ({username})...", DIM))
         try:
             info = get_roblox_user_info(session["cookie"])
         except Exception:
             info = None
+        if isinstance(info, dict) and str(info.get("status") or "").strip().upper() == "HTTP 429":
+            # Stop the batch and leave the rate-limited and unvisited accounts unchanged.
+            retry = _OPTION7_RATE_LIMIT_SECONDS
+            try:
+                retry = max(retry, int(info.get("retry_after", 0)))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            _OPTION7_RATE_LIMIT_UNTIL = now() + retry
+            meta = records.get("_meta")
+            if not isinstance(meta, dict):
+                meta = {}
+            records["_meta"] = {**meta, "rate_limit_until": _OPTION7_RATE_LIMIT_UNTIL}
+            dirty = rate_limited = True
+            print(col(f"HTTP 429: refresh stopped; retry in {retry}s or later.", YELLOW))
+            break
+
         _option7_record_auth(records, pkg, username, info, now())
         checked += 1
-    if checked and not _protected_json_write_dict(_option7_auth_cache_path(), records):
+        dirty = True
+    if dirty and not _protected_json_write_dict(_option7_auth_cache_path(), records):
         print(col("Could not save account status cache.", YELLOW))
-    print(col(f"Checked: {checked}; no matching cached session: {skipped}.", DIM))
+    if checked or skipped or force or rate_limited:
+        print(col(f"Checked: {checked}; cached: {fresh}; no matching session: {skipped}.", DIM))
     return records
 
 
@@ -41382,13 +41435,23 @@ def _draw_option7_account_table(cfg, entries, snapshot, picker=False):
 
 def cookie_menu(cfg):
     entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
-    account_status = _option7_status_snapshot(entries, cfg)
+    records = _option7_read_auth_status()
+    clear()
+    banner("COOKIE EXPORT", cfg)
+    # Draw saved values first; only an explicit menu entry triggers the auto refresh.
+    _draw_option7_account_table(cfg, entries, _option7_status_snapshot(entries, cfg, records))
+    records = _option7_refresh_cached_auth(entries, force=False, records=records)
+    account_status = _option7_status_snapshot(entries, cfg, records)
     refreshed_at = now()
     while True:
         clear()
         banner("COOKIE EXPORT", cfg)
         _draw_option7_account_table(cfg, entries, account_status)
         print(col("Snapshot read: " + datetime.fromtimestamp(refreshed_at).strftime("%H:%M:%S"), DIM))
+        print(col("Auto refresh: on entry, checks older than 5m.", DIM))
+        hold_until = _option7_rate_limit_until(records)
+        if hold_until > now():
+            print(col(f"API rate-limit hold: {hold_until - now()}s remaining.", YELLOW))
         print("")
         print("1. Export to local files")
         print("2. Export to webhook (with package selection)")
@@ -41414,7 +41477,9 @@ def cookie_menu(cfg):
                 records = _option7_read_auth_status()
                 expected = {e["package"]: e["username"] for e in entries}
                 def remember_status(pkg, info):
-                    if pkg in expected:
+                    if pkg in expected and not (
+                        isinstance(info, dict) and info.get("status") == "HTTP 429"
+                    ):
                         _option7_record_auth(records, pkg, expected[pkg], info, now())
                         if not _protected_json_write_dict(_option7_auth_cache_path(), records):
                             print(col("Could not save account status cache.", YELLOW))
@@ -41432,7 +41497,7 @@ def cookie_menu(cfg):
             test_webhook(cfg)
         elif ch == "5":
             entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
-            records = _option7_refresh_cached_auth(entries)
+            records = _option7_refresh_cached_auth(entries, force=True)
             account_status = _option7_status_snapshot(entries, cfg, records)
             refreshed_at = now()
         else:
@@ -45544,6 +45609,9 @@ def get_roblox_user_info(cookie):
             return {"valid": False, "status": "Challenge/Invalid"}
         if e.code == 401:
             return {"valid": False, "status": "Invalid/Expired"}
+        if e.code == 429:
+            return {"valid": False, "status": "HTTP 429",
+                    "retry_after": e.headers.get("Retry-After", "") if e.headers else ""}
         return {"valid": False, "status": f"HTTP {e.code}"}
     except json.JSONDecodeError as e:
         return {"valid": False, "status": f"JSON Error: {str(e)}"}
