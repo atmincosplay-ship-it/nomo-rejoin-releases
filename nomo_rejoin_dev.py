@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.254 — Advanced 12: manual experimental experience playability diagnostic.
 # V4.81.253 — Option 7: refresh stale cached sessions on entry; persist HTTP 429 cooldown.
 # V4.81.252 — Option 7: I selects every displayed package except Valid.
 # V4.81.251 — Option 7: saved export status, explicit cached-session API refresh, and game-state fallback.
@@ -2407,7 +2408,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.253"
+__version__ = "V4.81.254"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -55383,6 +55384,142 @@ def verification_report_menu(cfg):
         pause()
 
 
+def _eligibility_result(payload, universe_id):
+    """Interpret the official response without treating playability as join success."""
+    result = {"http": 200, "playable": None, "status": "Unknown", "detail": ""}
+    rows = payload if isinstance(payload, list) else []
+    for item in rows:
+        if not isinstance(item, dict) or str(item.get("universeId")) != str(universe_id):
+            continue
+        value = item.get("isPlayable")
+        result["playable"] = value if type(value) is bool else None
+        status = item.get("playabilityStatus")
+        if isinstance(status, str) and re.fullmatch(r"[A-Za-z0-9_ -]{1,80}", status):
+            result["status"] = status
+        detail = item.get("unplayableDisplayText")
+        if isinstance(detail, str):
+            result["detail"] = cut(" ".join("".join(ch for ch in detail if ch.isprintable() or ch.isspace()).split()), 140)
+        return result
+    result["detail"] = "No matching universe in response"
+    return result
+
+
+def _game_eligibility_check(universe_id, cookie):
+    """One GET to Roblox's experimental playability endpoint; no redirects or changes."""
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", str(universe_id)) or not cookie:
+        return {"http": None, "playable": None, "status": "Not checked", "detail": ""}
+    url = "https://games.roblox.com/v1/games/multiget-playability-status?" + urllib.parse.urlencode(
+        {"universeIds": str(universe_id)}
+    )
+    try:
+        req = urllib.request.Request(url, headers={
+            "Accept": "application/json",
+            "User-Agent": "NOMO-Rejoin/1.0",
+            "Cookie": f".ROBLOSECURITY={cookie}",
+        }, method="GET")
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=10) as resp:
+            raw = resp.read(65537)
+            if len(raw) > 65536:
+                return {"http": resp.getcode(), "playable": None, "status": "Unknown",
+                        "detail": "Unexpected response size"}
+            result = _eligibility_result(json.loads(raw), universe_id)
+            result["http"] = resp.getcode()
+            return result
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        headers = exc.headers
+        challenge = bool(headers and headers.get("rblx-challenge-id"))
+        retry_after = headers.get("Retry-After", "") if headers else ""
+        exc.close()
+        label = "Challenge" if code == 403 and challenge else "HTTP " + str(code)
+        return {"http": code, "playable": None, "status": label,
+                "detail": "", "retry_after": retry_after}
+    except Exception:
+        return {"http": None, "playable": None, "status": "Unknown",
+                "detail": "Request or response unavailable"}
+
+
+def game_eligibility_test_menu(cfg):
+    """Manual test of selected installed accounts using only existing cached sessions."""
+    global _OPTION7_RATE_LIMIT_UNTIL
+    clear()
+    banner("GAME ELIGIBILITY TEST (EXPERIMENTAL)", cfg)
+    print(col("Read-only API diagnostic; no launch, screen scan, or verification action.", DIM))
+    print(col("Playable does NOT prove a game-join challenge will be absent.", YELLOW))
+    records = _option7_read_auth_status()
+    hold_until = _option7_rate_limit_until(records)
+    if hold_until > now():
+        print(col(f"API rate-limit hold: {hold_until - now()}s remaining.", YELLOW))
+        pause()
+        return
+
+    raw = clean_terminal_input(input("Place ID [126884695634066 = Grow a Garden; 0 = back]: "))
+    if raw == "0":
+        return
+    place_id = raw or "126884695634066"
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", place_id):
+        print(col("Enter a numeric place ID.", RED))
+        pause()
+        return
+    universe_id = get_universe_id_from_place(place_id)
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", str(universe_id)):
+        print(col("Could not resolve the universe ID. Test cancelled.", YELLOW))
+        pause()
+        return
+    entries = [e for e in package_registry_entries(cfg) if e.get("installed")]
+    selected = choose_packages_common(cfg, "SELECT ACCOUNTS FOR ELIGIBILITY TEST",
+                                       multi=True, installed_only=True, include_discovered=True)
+    if not selected:
+        return
+    by_package = {e["package"]: e for e in entries}
+    sessions, _ = _protected_json_parse_dict(COOKIE_CACHE)
+    sessions = sessions or {}
+    clear()
+    banner("GAME ELIGIBILITY RESULTS", cfg)
+    print(f"Place: {place_id}   Universe: {universe_id}")
+    print(col("Cached sessions only. Compare the same account before/after manual verification.", DIM))
+    print("")
+    for pkg in selected:
+        entry = by_package.get(pkg) or {}
+        username = str(entry.get("username") or "").strip()
+        session = sessions.get(pkg)
+        if (not isinstance(session, dict) or not username
+                or str(session.get("username") or "").strip().casefold() != username.casefold()
+                or not session.get("cookie")):
+            print(f"{short_pkg(pkg)} / {username or '-'}: " + col("No matching cached session", YELLOW))
+            continue
+        result = _game_eligibility_check(universe_id, session["cookie"])
+        value = result.get("playable")
+        display = "YES" if value is True else "NO" if value is False else "?"
+        color = GREEN if value is True else RED if value is False else YELLOW
+        print(f"{short_pkg(pkg)} / {username}: HTTP {result.get('http') or '-'} "
+              + col(f"Playability={display}; {result.get('status', 'Unknown')}", color))
+        if result.get("detail"):
+            print(col("  " + str(result["detail"]), DIM))
+        if result.get("http") == 429:
+            delay = _OPTION7_RATE_LIMIT_SECONDS
+            try:
+                delay = max(delay, int(result.get("retry_after", 0)))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            _OPTION7_RATE_LIMIT_UNTIL = now() + delay
+            meta = records.get("_meta")
+            records["_meta"] = {**(meta if isinstance(meta, dict) else {}),
+                                "rate_limit_until": _OPTION7_RATE_LIMIT_UNTIL}
+            if not _protected_json_write_dict(_option7_auth_cache_path(), records):
+                print(col("Could not persist rate-limit hold.", YELLOW))
+            print(col(f"HTTP 429: stopped test; cooldown {delay}s.", YELLOW))
+            break
+    print("")
+    print(col("This API is experimental; YES means the API reports playable, not CAPTCHA-free.", DIM))
+    pause()
+
+
 def advanced_tools_menu(cfg):
     """Less-used tools moved out of the daily main menu."""
     while True:
@@ -55403,12 +55540,13 @@ def advanced_tools_menu(cfg):
             ("9", "Verification detector (read only)", CYAN, WHITE),
             ("10", "Send Hatcher PS to webhook", CYAN, WHITE),
             ("11", "Verification report (local)", CYAN, WHITE),
+            ("12", "Game eligibility test (API)", CYAN, WHITE),
             ("0", "Back", RED, WHITE),
         ]
         draw_boxed_menu(rows, cfg)
 
         drain_stdin()
-        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "q", "b", "back"})
+        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "q", "b", "back"})
         if choice in {"0", "q", "b", "back", None}:
             return
 
@@ -55434,6 +55572,8 @@ def advanced_tools_menu(cfg):
             send_hatcher_private_servers_webhook(cfg)
         elif choice == "11":
             verification_report_menu(cfg)
+        elif choice == "12":
+            game_eligibility_test_menu(cfg)
 
 
 def main():
