@@ -39,12 +39,10 @@ class AscensionSetup(TestCase):
         self.assertEqual(groups["market"], {"99"})
         self.assertEqual(groups["hatching"], {"50"} | {r["uid"] for r in self.rows})
 
-    def test_missing_file_or_cancel(self):
+    def test_missing_file_blocks_without_prompt(self):
         self.preview.return_value = False, ["missing"], []
         self.assertFalse(self.run_install())
-        self.preview.return_value = True, [], []
-        self.confirm.return_value = False
-        self.assertFalse(self.run_install())
+        self.confirm.assert_not_called()
         self.stop.assert_not_called()
         self.save.assert_not_called()
 
@@ -90,10 +88,13 @@ class AscensionSetup(TestCase):
         self.stub("banner", None)
         self.confirm.return_value = False
         self.stub("read_menu_choice", "5")
-        detect = self.stub("sync_installed_packages_into_config", [])
+        self.stub("sync_installed_packages_into_config", [])
+        self.stub("choose_packages_common", list(self.tabs))
+        lock = self.stub("lock_setup_selected_packages", None)
         app.new_redfinger_setup_wizard({})
         self.confirm.assert_called_once()
-        detect.assert_not_called()
+        self.assertTrue(self.confirm.call_args.kwargs["default"])
+        lock.assert_not_called()
 
     def test_wizard_selection_through_local_setup(self):
         self.stub("_setup_secret", "test-secret")
@@ -127,6 +128,7 @@ class AscensionSetup(TestCase):
         self.stub("active_mode_label", "LOCAL")
         finish = self.stub("_ascension_finish", True)
         app.new_redfinger_setup_wizard(cfg)
+        self.confirm.assert_called_once()
         layout.assert_not_called()
         asc_layout.assert_called_once_with(cfg, selected)
         loader.assert_called_once_with(cfg, selected, "1")

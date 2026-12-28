@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.238"
+__version__ = "V4.81.239"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10177,7 +10177,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         print("All selected accounts reached 400.")
     else:
         print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
-        if not attempts and input("Close all selected Roblox packages now and rotate one at a time? [y/N] ").strip().lower() != "y":
+        if not attempts and not _setup_yes_no("Close selected packages and start rotation?", default=True):
             return
     with _resume_session(cfg, "ascension", tabs, attempts):
         if queue:
@@ -47657,8 +47657,6 @@ def _ascension_install(cfg, selected, tabs):
         if not plan:
             return False
     print(f"{len(plan)} selected for EXO install. Existing pet teams will be preserved.")
-    if not _setup_yes_no("Stop selected clones, install Hatching settings and assign these UIDs locally?", default=False):
-        return False
     ok, note, _ = _exo_stop_selected_for_offline_install(cfg, plan)
     print(note)
     if not ok:
@@ -47810,8 +47808,6 @@ def new_redfinger_setup_wizard(cfg=None):
         role_label = "ASCENSION"
         print("Dedicated device setup disables reporting and enables only selected packages.")
         print("Stop other rejoiners first. Cloud setup creates missing EXO File1 files with empty teams.")
-        if not _setup_yes_no("Continue with dedicated Ascension setup?", default=False):
-            return
 
     clear()
     banner("SETUP: PACKAGES", cfg)
@@ -47830,6 +47826,13 @@ def new_redfinger_setup_wizard(cfg=None):
         print(col("Setup cancelled: no packages selected.", RED))
         pause()
         return
+
+    if ascension:
+        print("Selected: " + ", ".join(selected))
+        print("Only these clones will be enabled. Reporting stays off.")
+        print("Setup stops selected clones, applies layout and installs Hatching settings including gifts.")
+        if not _setup_yes_no(f"Apply Ascension setup to {len(selected)} clones?", default=True):
+            return
 
     configured = {str(t.get("package") or "") for t in cfg.get("tabs", [])}
     for pkg in selected:
