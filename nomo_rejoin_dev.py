@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.233"
+__version__ = "V4.81.234"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -46350,12 +46350,24 @@ def _setup_validate_cloudflare_credentials(cfg):
     return True, f"{health_msg}; authenticated accounts={len(accounts)}", False
 
 
-def _setup_configure_cloudflare(cfg, automatic=False):
+def _setup_validate_local_cloud(cfg):
+    # Read only. Avoid importing registry or cleanup data into local mode.
+    data, err = cloudflare_request(cfg, "GET", "/accounts?role=market&limit=1")
+    if err:
+        rejected = _setup_cloudflare_auth_error(err) or err.startswith("http 403:")
+        return False, "access denied" if rejected else "Worker unavailable", rejected
+    if not isinstance(data, dict) or data.get("ok") is False or not isinstance(data.get("accounts"), list):
+        return False, "unexpected Worker response", False
+    return True, "Cloud access verified", False
+
+
+def _setup_configure_cloudflare(cfg, automatic=False, *, reporting=True):
     """Configure Cloudflare/D1; fresh devices only need NOMO_SECRET.
 
     Option 13 passes automatic=True so saved credentials are reused without an
     extra Y/n prompt. The normal settings flow can still ask before replacement.
     """
+    validate = _setup_validate_cloudflare_credentials if reporting else _setup_validate_local_cloud
     cfg = load_config()
     hcfg = load_hatcher_config()
     saved_url = cloudflare_base_url(cfg) or cloudflare_base_url(hcfg)
@@ -46371,6 +46383,8 @@ def _setup_configure_cloudflare(cfg, automatic=False):
     clear()
     banner("SETUP: CLOUDFLARE / D1", cfg)
 
+    if not reporting:
+        print("Save the NOMO secret for cloud downloads. Reporting stays off.")
     if saved_complete:
         print(f"Worker: {saved_url}")
         print(f"Secret: {mask_secret(saved_secret)}")
@@ -46383,12 +46397,12 @@ def _setup_configure_cloudflare(cfg, automatic=False):
             # first so an explicit 401 immediately leads to a replacement prompt.
             probe_cfg = dict(cfg)
             probe_cfg["backend_provider"] = "cloudflare"
-            probe_cfg["jsonbin_hatchers_enabled"] = True
+            probe_cfg["jsonbin_hatchers_enabled"] = reporting
             probe_cfg["cloudflare_worker_url"] = saved_url
             probe_cfg["cloudflare_secret"] = saved_secret
 
             probe_ok, probe_msg, probe_auth_rejected = (
-                _setup_validate_cloudflare_credentials(probe_cfg)
+                validate(probe_cfg)
             )
             if probe_ok:
                 reuse_saved = True
@@ -46456,14 +46470,14 @@ def _setup_configure_cloudflare(cfg, automatic=False):
 
     for target in (cfg, hcfg):
         target["backend_provider"] = "cloudflare"
-        target["jsonbin_hatchers_enabled"] = True
+        target["jsonbin_hatchers_enabled"] = reporting
         target["cloudflare_worker_url"] = worker_url
         target["cloudflare_secret"] = secret
-    hcfg["enabled"] = True
+    hcfg["enabled"] = reporting
     save_config(cfg)
     save_hatcher_config(hcfg)
 
-    ok, msg, auth_rejected = _setup_validate_cloudflare_credentials(cfg)
+    ok, msg, auth_rejected = validate(cfg)
     if ok:
         print(col("D1 backend authentication: OK", GREEN))
     elif auth_rejected or _setup_cloudflare_auth_error(msg):
@@ -47715,8 +47729,7 @@ def _ascension_finish(cfg, selected, counters, local_ok):
 def new_redfinger_setup_wizard(cfg=None):
     """Full-auto one-time setup with Delta-global or Arceus per-clone storage.
 
-    The user still selects the role/packages and enters NOMO_SECRET for backend
-    roles. All safe recommended actions then run automatically. Paid private
+    The user still selects the role/packages and enters NOMO_SECRET for cloud access. All safe recommended actions then run automatically. Paid private
     server creation remains protected by the explicit BUY confirmation.
     """
     cfg = load_config() if cfg is None else cfg
@@ -47727,7 +47740,7 @@ def new_redfinger_setup_wizard(cfg=None):
     print("1. MARKET Redfinger")
     print("2. HATCHER Redfinger")
     print("3. BOOSTER Redfinger")
-    print("4. LOCAL REJOIN ONLY (no backend / no allowlist)")
+    print("4. LOCAL REJOIN ONLY (cloud downloads, no reporting or allowlist)")
     print("5. ASCENSION (Local + Garden + Hatching EXO config)")
     print("0. Cancel")
     mode_choice = read_menu_choice("Select role: ", {"0", "1", "2", "3", "4", "5"})
@@ -47883,8 +47896,7 @@ def new_redfinger_setup_wizard(cfg=None):
         show_screen=True,
     )
 
-    # Backend roles ask only for NOMO_SECRET. LOCAL intentionally disables all
-    # registration/reporting while preserving any previously saved credentials.
+    # All roles can download config. Local and Ascension never enable reporting.
     if role == "local":
         cfg["local_rejoin_only"] = True
         cfg["jsonbin_hatchers_enabled"] = False
@@ -47893,8 +47905,9 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["enabled"] = False
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
+        cfg, hcfg, downloads_ok = _setup_configure_cloudflare(cfg, automatic=True, reporting=False)
         backend_ok = False
-        print(col("Backend/reporting: DISABLED (local-only role)", CYAN))
+        print(col("Local mode • registration and reporting disabled", CYAN))
     else:
         cfg["local_rejoin_only"] = False
         save_config(cfg)
@@ -48199,7 +48212,8 @@ def new_redfinger_setup_wizard(cfg=None):
     if setup_place_id:
         print(f"Place ID   : {setup_place_id}")
     if role == "local":
-        print(f"Backend    : {col('DISABLED (LOCAL ONLY)', CYAN)}")
+        print("Downloads  :", "Verified" if downloads_ok else "Check NOMO secret or Worker")
+        print("Reporting  : Disabled")
         print(f"Allowlist  : {col('DISABLED', CYAN)}")
     else:
         print(f"Backend    : {col('READY' if backend_ok else 'SAVED / CHECK NEEDED', GREEN if backend_ok else YELLOW)}")
