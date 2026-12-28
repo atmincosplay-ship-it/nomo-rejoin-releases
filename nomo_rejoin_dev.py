@@ -2402,7 +2402,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.230"
+__version__ = "V4.81.231"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3907,7 +3907,70 @@ def draw_boxed_menu(rows, cfg, num_w=3, cmd_w=None, border=CYAN):
     print(col("└" + seg1 + "┴" + seg2 + "┘", border))
 
 
-def draw_table(headers, rows, widths, cfg, border=CYAN):
+def _account_conflicts(accounts):
+    """Group independent identity signals by exact package. Ignore placeholder labels."""
+    groups = {}
+    for account in accounts:
+        pkg = str(account.get("package") or "").strip()
+        if not pkg:
+            continue
+        uid = str(account.get("user_id") or account.get("roblox_user_id") or "").strip()
+        if re.fullmatch(r"[1-9][0-9]*", uid):
+            groups.setdefault(("ID", uid), set()).add(pkg)
+        for key in ("user_name", "username", "hatcher_name", "booster_name", "saved_name"):
+            name = str(account.get(key) or "").strip()
+            if name.casefold() in {"unknown", "none", "null", "imported", "unassigned",
+                                    pkg.casefold(), short_pkg(pkg).casefold()}:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
+                groups.setdefault(("name", name.casefold()), set()).add(pkg)
+    return {key: sorted(pkgs) for key, pkgs in groups.items() if len(pkgs) > 1}
+
+
+def _show_conflicts(conflicts):
+    for (kind, value), packages in conflicts.items():
+        print(col(f"Duplicate {kind} {value} • " + ", ".join(packages), RED))
+
+
+def _role_accounts(cfg, mode, selected=None):
+    tabs = list(cfg.get("tabs") or [])
+    if mode in ("hatcher", "booster"):
+        tabs.extend(hatcher_profiles(load_hatcher_config(), enabled_only=True))
+    if mode == "booster":
+        tabs.extend(booster_profiles(load_booster_config(), enabled_only=True))
+    return [tab for tab in tabs if (tab.get("enabled", True) if selected is None
+                                   else tab.get("package") in selected)]
+
+
+def _check_accounts(accounts, automatic=False):
+    conflicts = _account_conflicts(accounts)
+    if not conflicts:
+        return True
+    _show_conflicts(conflicts)
+    if automatic:
+        print("Resume paused. Review duplicate account mappings.")
+        return False
+    return input("Continue with duplicate account mappings? [y/N] ").strip().lower() == "y"
+
+
+def _table_conflicts(headers, rows, identities):
+    fields = {"username", "user", "account", "configured", "configuser", "name", "hatcher", "booster", "market username"}
+    names = [i for i, h in enumerate(headers) if h.lower() in fields]
+    package = next((i for i, h in enumerate(headers) if h.lower() in ("package", "pkg", "local package")), None)
+    if not names or (package is None and identities is None):
+        return [], {}
+    accounts = []
+    for index, row in enumerate(rows):
+        base = dict(identities[index]) if identities is not None else {"package": row[package][0]}
+        for field, i in zip(("username", "saved_name"), names):
+            base[field] = row[i][0]
+        if "User ID" in headers:
+            base["user_id"] = row[headers.index("User ID")][0]
+        accounts.append(base)
+    return [a.get("package") for a in accounts], _account_conflicts(accounts)
+
+
+def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
     """headers: list[str]; rows: list of list[(text, color, right?)]; widths: list[int]."""
     def hline(l, m, r):
         segs = ["─" * (wd + 2) for wd in widths]
@@ -3920,15 +3983,20 @@ def draw_table(headers, rows, widths, cfg, border=CYAN):
     print(bar + bar.join(hcells) + bar)
     print(hline("├", "┼", "┤"))
 
-    for row in rows:
+    rows = list(rows)
+    packages, conflicts = _table_conflicts(headers, rows, identities)
+    flagged = {pkg for group in conflicts.values() for pkg in group}
+    for index, row in enumerate(rows):
+        duplicate = bool(flagged and packages[index] in flagged)
         cells = []
         for cell, wd in zip(row, widths):
             txt, cl = cell[0], cell[1]
             right = cell[2] if len(cell) > 2 else False
-            cells.append(" " + pad(txt, wd, cl, right=right) + " ")
+            cells.append(" " + pad(txt, wd, RED if duplicate else cl, right=right) + " ")
         print(bar + bar.join(cells) + bar)
 
     print(hline("└", "┴", "┘"))
+    _show_conflicts(conflicts)
 
 
 # ============================================================
@@ -9725,6 +9793,8 @@ def _resume_run():
             return False
         if not checkpoint.exists():
             return False
+        if not _check_accounts(selected if mode == "ascension" else _role_accounts(cfg, mode), automatic=True):
+            return False
         print(f"Resuming {mode}. Use nomo-dev resume stop to end this session.")
         if mode != "ascension":
             with _resume_session(cfg, mode, attempts=attempts + 1):
@@ -9820,6 +9890,8 @@ def garden_rotation_menu(cfg):
                 for tab in selected:
                     print(_rotation_restore_window(cfg, tab["package"]))
                 pause()
+                return
+            if not _check_accounts(selected):
                 return
             profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
             selected = _rotation_private_plan(tabs, selected, profiles, cfg)
@@ -9932,7 +10004,7 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         headers = headers[1:]
         widths = [18, 5, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
-    draw_table(headers, rows, widths, cfg)
+    draw_table(headers, rows, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
     print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
     print(headline)
     for entry in recent[-3:]:
@@ -10069,7 +10141,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
-    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg)
+    draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
     if not queue:
         print("All selected accounts reached 400.")
     else:
@@ -10185,7 +10257,7 @@ def garden_coin_tracker(cfg):
             print(f"{name} • {info}" if error else f"{name} • {version} • {info} • Sheckles: {funding}")
         if before != completed:
             _protected_json_atomic_write(path, completed)
-        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg)
+        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg, identities=tabs)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
         print("~ = estimated from the last report. ~Clear needs a fresh check.")
@@ -10216,6 +10288,7 @@ def main_menu(cfg):
     print("")
     active = active_mode_label(cfg)
     print(col("Active mode:", BOLD), col(active, GREEN))
+    _show_conflicts(_account_conflicts(_role_accounts(cfg, active_rejoin_mode(cfg))))
     print("")
 
 
@@ -10482,7 +10555,7 @@ def status_screen(rows, cfg, session_start, loops):
         ["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
         table_rows,
         widths,
-        cfg,
+        cfg, identities=[{"package": r["pkg"]} for r in rows],
     )
     render_verification_coordinate_summary(rows, cfg)
 
@@ -11808,6 +11881,8 @@ def _nomo_force_restart_active_tabs_once_original(
     if not selected:
         return
 
+    if not _check_accounts(_role_accounts(cfg, mode, selected)):
+        return
     if mode in ("hatcher", "booster"):
         return open_all_hatcher_tabs_once(
             cfg,
@@ -25921,7 +25996,8 @@ def booster_status_screen(rows, bcfg, cfg, session_start, loops, last_msg=""):
             (row.get("note", ""), note_color(row.get("note", ""))),
         ])
     draw_table(["User", "Pkg", "Pets", "Boost", "Status", "Age", "Session", "Note"],
-               table_rows, [14, 8, 5, 5, 10, 6, 9, 28], cfg)
+               table_rows, [14, 8, 5, 5, 10, 6, 9, 28], cfg,
+               identities=[{"package": r.get("pkg")} for r in rows])
     print(col(f"Uptime {format_uptime(now()-session_start)} | checks {loops} | Q+ENTER stops", DIM))
     render_activity_log(cfg, int(cfg.get("activity_log_lines", 6) or 6))
 
@@ -28283,7 +28359,7 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
         ])
 
     draw_table(["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
-               table_rows, widths, cfg)
+               table_rows, widths, cfg, identities=[{"package": r.get("pkg")} for r in rows])
     render_verification_coordinate_summary(rows, cfg)
 
     render_activity_log(cfg, lines=int(cfg.get("activity_log_lines", 6) or 6))
@@ -35342,7 +35418,7 @@ def choose_packages_common(cfg, title="SELECT PACKAGES", multi=True, enabled_onl
             (e.get("username", ""), WHITE),
         ])
     draw_table(["No", "Use", "Inst", "Package", "Username"], rows,
-               [3, 4, 4, 12, 18], cfg)
+               [3, 4, 4, 12, 18], cfg, identities=[e.get("tab") or e for e in entries])
     print("")
     if multi:
         print(col("Enter numbers/packages, comma lists, or ranges (example: 1,3-5).", DIM))
@@ -35479,6 +35555,10 @@ def refresh_usernames_for_packages(cfg, packages):
     if non_delta_changed:
         save_hatcher_config(non_delta_hcfg)
     if resolved:
+        _show_conflicts(_account_conflicts(
+            {"package": pkg, "username": name, "user_id": uid}
+            for pkg, (name, uid) in resolved.items()
+        ))
         try:
             _garden_sync_accounts(original_tabs, resolved)
         except (OSError, ValueError):
@@ -45231,7 +45311,7 @@ def choose_cookie_package_for_mode(cfg, mode):
         ["No", "Package", "Configured", "Username"],
         rows,
         [3, 13, 20, 20],
-        cfg,
+        cfg, identities=entries,
     )
     print("")
     print(col(
@@ -45455,6 +45535,8 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                     break
 
                 print(col(f"[+] Selected: {pkg}", GREEN))
+                if _package_username_cell(pkg, load_cache().get(pkg))[0] != "-":
+                    print(col("This package has a saved account. Continuing may replace it. Blank to cancel.", YELLOW))
                 cookie_input = input("Enter cookie: ").strip()
                 if not cookie_input:
                     print("No cookie provided.")
@@ -45492,6 +45574,13 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                     f"No enabled packages found for {locked_mode.upper()} mode.",
                     RED,
                 ))
+                pause()
+                continue
+
+            conflicts = _account_conflicts(mode_entries)
+            if conflicts:
+                _show_conflicts(conflicts)
+                print("Bulk import paused. Resolve duplicate names or select one package.")
                 pause()
                 continue
 
@@ -47567,6 +47656,8 @@ def new_redfinger_setup_wizard(cfg=None):
     cfg = load_config()
 
     clear()
+    if not _check_accounts(_role_accounts(cfg, runtime_mode, selected)):
+        return
     banner("SETUP: PACKAGE / WORKSPACE MAPPING", cfg)
     if executor_mode == "delta_global":
         print(col("Using Delta GLOBAL storage for every selected package.", GREEN))
@@ -49951,7 +50042,7 @@ def select_package_menu(cfg):
                 ],
                 rows,
                 [3, 4, 4, 14, 18],
-                cfg,
+                cfg, identities=[e.get("tab") or e for e in entries],
             )
         else:
             print(
@@ -50933,6 +51024,7 @@ def _rejoin_only_print_dashboard(rows, cfg):
     print(col("Generic mode: no pet routing, no hatcher backend, no automatic server switching.", DIM))
     print(col("Q + Enter = return to menu", YELLOW))
     print("")
+    _show_conflicts(_account_conflicts(_role_accounts(cfg, "rejoin_only")))
     print(f"{'Package':<20} {'Alive':<6} {'State':<9} {'Status':<22} Link")
     print("-" * min(term_width(cfg), 110))
     for row in rows:
@@ -51151,6 +51243,8 @@ def rejoin_only_force_restart_all(cfg):
         pause()
         return
 
+    if not _check_accounts(tabs):
+        return
     run_startup_cache_cleanup(
         cfg,
         selected_packages=[
@@ -54279,6 +54373,8 @@ def main():
             with _rejoin_controller(mode) as owned:
                 if not owned:
                     pause()
+                    continue
+                if not _check_accounts(_role_accounts(cfg, mode)):
                     continue
                 # Same pre-start stage for every mode, just like other startup
                 # preparation such as Market workspace/config export.
