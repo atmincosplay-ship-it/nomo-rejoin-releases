@@ -24,3 +24,31 @@ class RotationMenu(TestCase):
             app._rotation_dashboard({}, accounts, [], "Next")
             self.assertIn("1/8 reached 400 | Coins 450 (6/8 reported)", str(out.call_args_list))
             self.assertIn("Verified (+10) 1 | Cooldown 1 | Pending 2 | Failed 2 | Low funds 1", str(out.call_args_list))
+
+    def test_large_table_precedes_both_totals(self):
+        accounts = {i: [f"pkg{i}", f"user{i}", 10, "Check", 0] for i in range(15)}
+        with patch("builtins.print") as out, patch.object(app, "draw_table",
+                side_effect=lambda *a, **kw: print("last row")):
+            app._rotation_dashboard({}, accounts, [], "Next")
+        lines = [c.args[0] for c in out.call_args_list]
+        pos = lines.index("last row")
+        self.assertIn("0/15 reached 400", lines[pos+1])
+        self.assertIn("Pending 15", lines[pos+2])
+
+    def test_retirement_survives_missing_report_and_allows_replacement(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as folder, patch.object(app, "read_state", return_value=(None, "missing")), patch.object(
+                app, "_rotation_prepare") as prepare, patch.object(app, "_setup_yes_no", return_value=True), patch.object(
+                app, "_rejoin_only_poll_stop", return_value=True):
+            root = Path(folder)
+            (root / "garden-400.json").write_text('{"1":true}')
+            old = dict(package="A", user_name="Alice", user_id="1")
+            other = dict(package="B", user_name="Bob", user_id="2")
+            cfg = {}
+            app._run_garden_rotation(cfg, [old, other], root)
+            prepare.assert_called_once_with(cfg, [other])
+            self.assertEqual(cfg["_rotation_selected"], ["B"])
+            new = dict(package="A", user_name="Cora", user_id="3")
+            app._run_garden_rotation(cfg, [new], root)
+            self.assertEqual(prepare.call_args.args[1], [new])

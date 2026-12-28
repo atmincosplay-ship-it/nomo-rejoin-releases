@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.245"
+__version__ = "V4.81.246"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10193,8 +10193,6 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
     print("\033[H\033[2J", end="")
     count = len(rows)
     balance = f"{total:,}" if reported else "-"
-    print(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
-    print(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
     import shutil
     headers = ["Package", "Account", "Coins", "Left", "Status", "Wait", "Runs", "ETA 400"]
     widths = [12, 20, 5, 4, 20, 7, 4, 8]
@@ -10203,6 +10201,8 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         widths = [18, 5, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
     draw_table(headers, rows, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
+    print(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
+    print(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
     print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
     print(headline)
     for entry in recent[-3:]:
@@ -10343,7 +10343,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         record = saved.get(key, {})
         due = int(record.get("due", 0))
         status = record.get("status", "Check") if due > now() else "Check"
-        if uid and completed.get(uid):
+        # Only the matching report can supply balances. A saved account ID
+        # can still identify a retired account after its report disappears.
+        account_id = uid or str(tab.get("user_id") or tab.get("roblox_user_id") or "")
+        if account_id and completed.get(account_id) is True:
             status, due = "Done", 0
         elif uid and 0 < state["ts"] <= now() and str(state.get("place_id")) == "126884695634066":
             seconds = state.get("ascension_cooldown")
@@ -10359,21 +10362,22 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
     draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
+    active = [tab for _, tab in queue.values()]
     if not queue:
         print("All selected accounts reached 400.")
     else:
         print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
-        if not attempts and not _setup_yes_no("Close selected packages and start rotation?", default=True):
+        if not attempts and not _setup_yes_no("Close unfinished packages and start rotation?", default=True):
             return
-    with _resume_session(cfg, "ascension", tabs, attempts):
-        if queue:
-            _rotation_prepare(cfg, tabs)
+    with _resume_session(cfg, "ascension", active, attempts):
+        cfg["_rotation_selected"] = [t["package"] for t in active]
         _protected_json_atomic_write(history, completed)
         for key in reached:
             _rotation_log(root, accounts[key])
             alerts.result(accounts[key])
         if not queue:
             return
+        _rotation_prepare(cfg, active)
         print("Q + Enter to stop. Retries start at 5–30m and double up to 1h. Low funds retry in 24h.")
         while queue and not _rejoin_only_poll_stop():
             alerts.summary(accounts)
@@ -10442,8 +10446,16 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             _rotation_log(root, row, record.get("failures", 0))
             alerts.result(row)
             recent = recent[-2:] + [message]
-            if live and len(queue) == 1 and not due:
-                _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
+            if status == "Done":
+                cfg["_rotation_selected"].remove(tab["package"])
+            if len(queue) == 1 and not due:
+                finished = all(item[3] == "Done" for item in accounts.values())
+                headline = ("All selected accounts reached 400. Rotation complete." if finished
+                            else "No scheduled visits left. Check unresolved accounts.")
+                if live:
+                    _rotation_dashboard(cfg, accounts, recent, headline)
+                else:
+                    print(headline)
             if due:
                 queue[key] = due, tab
             else:
