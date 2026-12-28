@@ -1,5 +1,2374 @@
 #!/usr/bin/env python3
+# V4.81.176 — Filter EXO installs to installed profiles and verify per-account team overlays.
+# V4.81.175 — Option 17 → 10 cloud EXO pull and install preview.
+# V4.81.174 — Option 17 → 9 reversible UID cleanup.
+#
+# V4.81.173 — Option 17 → 8 registers verified Hatchers immediately.
+#
+# V4.81.172 — Option 17 Cloudflare UID groups and Hatcher registration.
+#
+# V4.81.171 — Reduce Hatcher process polling and repeated state and config reads.
+#
+# V4.81.170 — Guarded five-minute fallback after failed activity recovery.
+#
+# V4.81.169 — Reopen missing Hatcher activities without stopping live processes.
+#
+# V4.81.168 — Preserve the selected private invite through Hatcher launch.
+#
+# V4.81.167 — Show only installed profiles in the Hatcher / Booster private link picker.
+#
+# V4.81.166 — Removed local verification gestures and their retry/reopen logic.
+# Advanced 9 now only reports detections. Third-party CAPTCHA settings are unchanged.
+#
+# V4.81.165 — Preserve zero-age reports. Hatcher only opens confirmed closed apps.
+#
+# V4.81.164 — Watchdogs use process, activity and game state without
+# screenshots or UI hierarchy dumps. Option 16 retains manual diagnostics.
+#
+# V4.81.163 — Auto 2x2 for three clones. Three-tab Hatcher waits for game
+# state between queued launches, leaving the watchdog active for retries.
+#
+# V4.81.162 — AUTO LAYOUT GIVES 1-2 CLONES LARGER 2x2 CELLS
+# - Option 13 / Auto layout no longer puts 1-2 installed clones into the same 3x2 grid used
+#   by 3-5 clones. One or two clones now resolve to a 2x2 grid, giving each App-Cloner window
+#   a substantially larger half-screen cell while still leaving spare grid space for Termux Float.
+# - Auto mapping is now: 1-2 -> 2x2, 3-5 -> 3x2, 6-7 -> 4x2, 8-9 -> 5x2,
+#   10-11 -> 4x3, 12-15 -> 5x3. Manual Option 16 templates are unchanged.
+# - Saved detector rectangles continue to follow the exact applied clone cells.
+#
+# V4.81.161 — LIVE WINDOW-RECT PRESS/HOLD DETECTION FALLBACK
+# - Fixes the remaining Hatcher status regression where a visible Security -> Press and hold
+#   could still remain Loading when App-Cloner had moved/resized the floating window away from
+#   the saved Option-16 rectangle and WebView accessibility exposed no action text.
+# - Hatcher's late display/recovery arbitration can now read the CURRENT exact-package floating
+#   window frame from WindowManager and run the existing strict white-panel + wide-blue-bar
+#   detector inside that live frame. Saved Option-16 cells remain the primary detector boundary.
+# - The live-window fallback is exact-package and display/recovery arbitration only. It stores
+#   coordinate diagnostics and makes the row Verification, but does not add/retry/retime the
+#   live Roblox verification input worker.
+# - Logs the detection source as visual_blue_live_window so moved-window misses are diagnosable.
+#
+# V4.81.160 — NO-STATE CHALLENGE PRIORITY + MOVED-WINDOW ACTION DETECTION
+# - Fixes the remaining V4.81.159 ordering bug: in Hatcher's `state is None` branch,
+#   `background_fresh.active` was evaluated before `challenge_active`. A current Press-and-hold
+#   could be detected by health and then immediately overwritten as Loading / waiting fresh bg.
+# - Current verification now owns that no-state branch before background-fresh active/timeout
+#   handling, suppressing stale post-open cosmetics/recovery for the visible challenge cycle.
+# - App-Cloner floating windows can move away from the saved Option-16 rectangle after task-loss/
+#   restore. If uiautomator exposes an action node under the EXACT clone package, detection may now
+#   accept that exact-package Press-and-hold node outside the stale saved rect. Shared/com.roblox
+#   aliases are still rejected; screenshot-only detection remains rect-scoped.
+# - Hatcher's forced current-challenge arbitration checks that exact package action node first,
+#   then falls back to the existing strict white-panel + wide-blue visual detector. Detection only;
+#   the live verification input worker and timing are unchanged.
+#
+# V4.81.159 — CURRENT PRESS/HOLD UI OVERRIDES HATCHER BACKGROUND-LOADING COSMETICS
+# - Fixes a Hatcher display/recovery race where a package could visibly sit on the strong
+#   Security -> Press and hold screen while an old post-open background-fresh generation
+#   kept the row at Loading / waiting fresh bg.
+# - After the normal health pass, Hatcher performs one forced fresh STRICT visual check when
+#   an ALIVE package is otherwise classified as ordinary Online/Ingame/Loading. A confirmed
+#   white Security panel + strong wide blue Press-and-hold bar overrides background-fresh
+#   cosmetics as Verification and suppresses stale/background recovery for that cycle.
+# - This fallback is detection/status only: it does not add, retry, retime, or otherwise
+#   change the live verification input worker.
+# - Owned/test-app adaptive visual-release menu default hard timeout is reduced from 12s to 10s.
+#
+# V4.81.158 — POST-HOLD PLEASE-TRY-AGAIN DETECTION + IMMEDIATE STALE RECOVERY
+# - A Press-and-hold incident that already reached the real hold stage is no longer left
+#   stuck as "incident already attempted" when the Security sheet returns "Please try again".
+# - Exact package/Option-16 text is preferred. If WebView accessibility hides the caption,
+#   a narrow screenshot fallback looks only for red failure text immediately below the
+#   currently detected Press-and-hold button in that exact clone cell.
+# - The failure does NOT submit another verification attempt. It is classified as
+#   Verification Failed / stale_press_hold and immediately reuses the existing package-local
+#   recovery: exact target PID -> Clear Cache -> reopen EXISTING link, NO PS refresh.
+# - Start Puzzle/BlockSolve, Face Lock/ban detection, global one-by-one focus serialization,
+#   private-server sharing, sibling-task safety, and the existing hold gesture are unchanged.
+#
+# V4.81.157 — DISCORD PS GAME SLUG RESOLVED FROM PLACEID
+# - Manual Hatcher private-server sharing now resolves the experience name dynamically from
+#   the selected PlaceId: PlaceId -> UniverseId -> public Roblox game metadata -> experience name.
+# - The resolved API name is sanitized into the /games/<place>/<game-name> slug. Known Grow a Garden
+#   names are fallback-only if the public lookup fails; stale VIP server display names such as
+#   NOMO-username are never preferred over PlaceId metadata.
+# - One manual send caches the PlaceId lookup across selected packages, so four Hatcher links for
+#   the same place do not repeat the same public API requests. Private-server codes are unchanged.
+#
+# V4.81.155 — REAL GAME-NAME SLUG FOR PRIVATE-SERVER BROWSER LINKS
+# - Fixes the cosmetic /NOMO slug used in generated Roblox browser links. Known Grow a Garden
+#   places now use their real slugs: Grow-a-Garden and Grow-a-Garden-Trade-World.
+# - Manual Hatcher Discord sharing also prefers the saved private_server_game_name when present,
+#   sanitized into a Roblox-style URL slug, with the known PlaceId mapping as fallback.
+# - Actual Android private-server joining is unchanged: NOMO still converts private routes to
+#   roblox://placeId=<id>&linkCode=<code> (or accessCode) immediately before launch, so the old
+#   /NOMO text was never used as routing authority.
+#
+# V4.81.154 — MANUAL HATCHER PRIVATE-SERVER DISCORD SHARE
+# - Advanced Tools adds a manual-only "Send Hatcher PS to webhook" action beside
+#   full diagnostics. It uses the same hardcoded diagnostic Discord webhook.
+# - The user selects one or more configured packages; NOMO reads each saved Hatcher/
+#   Booster profile without refreshing/regenerating anything and sends a clickable
+#   browser equivalent of the exact saved linkCode/accessCode route Hatcher uses.
+# - No private-server link is sent automatically, no watchdog/recovery path calls this,
+#   and Activity logging records only counts/package names rather than secret join codes.
+#
+# V4.81.153 — OWNED-APP ADAPTIVE PRESS/HOLD VISUAL RELEASE HARNESS
+# - Advanced Tools -> Press/Hold test gains an owned/non-Roblox adaptive hold mode.
+#   It captures the idle button as a visual baseline, sends explicit DOWN, watches the
+#   same button bounds for the brighter progress fill, and releases immediately after
+#   a stable COMPLETE/full-progress visual instead of sleeping for a fixed duration.
+# - The report records IDLE -> HOLDING -> COMPLETE transition timings, progress ratios,
+#   release reason, and post-release success text/target visibility. A hard timeout always
+#   sends UP in finally so a failed detector cannot leave the owned test UI pressed.
+# - Configured Noka/Roblox packages remain refused for synthetic input in this test tool;
+#   their menu entry remains detector-only. Live NOMO verification behavior is unchanged.
+#
+# V4.81.152 — GLOBAL PRESS/HOLD FOCUS SLOT / ONE-BY-ONE DEVICE INPUT
+# - Press-and-hold detection remains concurrent across nokaA-D, but foreground-dependent
+#   verification interaction is now globally serialized per Redfinger device. Only one
+#   package may own the focus/recheck/hold slot at a time; additional detected packages
+#   wait without tapping or stealing focus from the active package.
+# - Waiting workers re-detect their own Press-and-hold only after they acquire the slot,
+#   so a challenge that disappears while queued cancels cleanly and remains retryable.
+# - Slot ownership is released on every exit path (success, cancellation, exception), and
+#   diagnostic state records waiting/acquired/released transitions for multi-challenge tests.
+# - No hold duration, detector geometry, solver, stale-session recovery, Face Lock/ban,
+#   PID/cache, sibling-task, or private-server behavior is changed.
+#
+# V4.81.151 — IMMEDIATE PACKAGE-LOCAL MODERATION RESULT CONSUMPTION
+# - Face Lock / banned API results are now polled for every ALIVE package, not only
+#   while telemetry says loading/no-fresh. A stale clean Lua heartbeat can no longer
+#   leave a completed moderation result stranded and the row stuck on Next/Waiting.
+# - Exact Account Locked / banned accessibility text is checked regardless of fresh
+#   telemetry and immediately outranks queue cosmetics.
+# - A confirmed package-rect visual Account Locked candidate may start one immediate
+#   package-local moderation API check (bounded to >=60s) instead of waiting behind
+#   the generic 5-minute loading moderation throttle. Siblings are never held/stopped.
+# - Numeric restriction source=5/status=2 remains advisory; Face Lock still requires
+#   explicit lock wording or exact Account Locked UI, preserving the V4.81.139 guard.
+#
+# V4.81.150 — TASK-LOST REPAIR MUST NOT STARVE FRONT RECOVERY
+# - Fixes a queue starvation case where stale Press-and-hold recovery was already
+#   `Next`/front-of-queue but never executed because TASK_LOST_RESTORE kept the
+#   pool-wide destructive hold alive for sibling tasks that were no longer actionable.
+# - Peer no-kill task restore still gets first priority and remains one-at-a-time.
+#   However, peers whose restore attempts are exhausted, whose PID is already DEAD,
+#   or which are intentionally under package-local auth/manual hold are parked out of
+#   the current pool hold instead of blocking every other queued recovery forever.
+# - UNKNOWN process/activity observations remain fail-closed and continue to hold the
+#   destructive queue. Parked peers retain diagnostic state and may be rediscovered by
+#   the normal watchdog later; no force-stop/killall/pkill fallback is added.
+# - V4.81.149 verification detection, stale Press-and-hold cache+existing-link recovery,
+#   solver routing, visual Lock? observation, and the user hold worker are unchanged.
+#
+# V4.81.149 — FRESH-HEARTBEAT PRESS/HOLD OVERRIDE + VISUAL LOCK HOLD
+# - Strong package-local visual Press-and-hold now outranks a clean/fresh Lua heartbeat.
+#   The generic Start Puzzle screenshot heuristic remains Loading-only; only the strict
+#   white Security panel + strong wide blue Press-and-hold bar gets this always-on pass.
+# - A confirmed visual Account Locked candidate is no longer ignored while exact WebView
+#   text is hidden. It becomes a non-destructive package-local `Lock?` observation state:
+#   queued recovery for that package is cancelled, siblings continue, and no PID/input is
+#   touched while NOMO waits for exact/API proof or for the modal to disappear.
+# - Visual Lock? does NOT create a persistent Face Lock/manual-login latch. Exact current
+#   Account Locked text or explicit API wording still promotes it to authoritative Face Lock.
+# - V4.81.148 stale Press-and-hold recovery, solver routing, hold worker, and PID policy unchanged.
+#
+# NOMO REJOIN
+# V4.81.156 — MANUAL HATCHER DISCORD LINK: REAL GAME SLUG + LINKCODE-ONLY WEB URL
+# - Fixes the manual Discord sender using a saved VIP server name (for example NOMO-username)
+#   as the Roblox /games/<id>/<slug> segment. Known Grow a Garden place IDs now always use
+#   the canonical game slug, regardless of stale profile metadata.
+# - Fixes a broken browser URL being synthesized as ?accessCode=... . Roblox documents accessCode
+#   and linkCode as distinct private-server deep-link parameters; the normal browser share form
+#   requested here uses privateServerLinkCode. The sender now never invents an accessCode web URL.
+# - If the profile has no saved linkCode, the manual sender makes read-only recovery attempts from
+#   saved browser/share metadata and the owned server metadata GET. It never rotates/regenerates the
+#   private server or join code. If no privateServerLinkCode can be recovered, that package is skipped
+#   with an explicit reason instead of posting a broken link.
+# - Private-server response normalization no longer mistakes the VIP server's display name for the
+#   experience/game name. Existing stale NOMO-username metadata is harmless because canonical place
+#   slugs take priority immediately.
+# V4.81.148 — UNRESOLVED POST-HOLD LINEAGE + VISUAL JOIN-ERROR FALLBACK
+# - Fixes V4.81.147 missing a visible post-hold 529 when App Cloner/WebView does not
+#   expose the Join Error text through package/Option-16 accessibility nodes.
+# - While a completed Press-and-hold has NOT yet been followed by a newer clean/fresh
+#   game heartbeat, the strict package-cell dark Join Error visual detector may stand
+#   in for missing 529 text and route the session to stale verification recovery.
+# - Post-hold lineage is now resolved by real healthy telemetry, not a short 30-minute
+#   timer. A 24-hour safety cap remains so ancient abandoned runtime cannot classify
+#   unrelated future Join Errors as the old verification incident.
+# - Recovery contract is unchanged: exact target PID -> Clear Cache -> reopen EXISTING
+#   saved link, NO private-server regeneration. Start Puzzle/BlockSolve and real
+#   Account Locked/ban evidence remain separate and authoritative.
+#
+# V4.81.147 — POST-HOLD 404/529 PREEMPTS GENERIC CHALLENGE CLASSIFICATION
+# - Fixes V4.81.146 case where a real post-hold Join Error 529 was caught by the older
+#   generic challenge/moderation path before stale Press-and-hold recovery could claim it.
+# - A recent completed/attempted Press-and-hold action plus exact package-scoped 404/529
+#   now becomes stale_press_hold BEFORE loading moderation / generic challenge routing.
+# - Correlation uses persisted hold-action incident/timestamp, so a NOMO restart between
+#   the hold and the 404/529 does not lose the recovery lineage.
+# - Recovery contract is unchanged: exact target PID + Clear Cache + EXISTING link; NO PS refresh.
+# - Start Puzzle, Face Lock/Account Locked, ban handling, sibling-task safety, and the hold worker are unchanged.
+#
+# V4.81.146 — STALE PRESS/HOLD SESSION RECOVERY (5M / POST-HOLD 404-529)
+# - A Press-and-hold verification incident that stays visible for >=5 minutes is
+#   treated as a stale Security session instead of starting another hold attempt.
+# - If a real Press-and-hold attempt for the same incident transitions into exact
+#   package-scoped 404 Page Not Found or Join Error 529, NOMO classifies that as
+#   stale verification/session failure rather than Face Lock or generic solver work.
+# - Stale Press-and-hold recovery is package-local and one-at-a-time: exact target
+#   PID stop -> forced Clear Cache -> reopen the EXISTING target link. It never
+#   refreshes/generates a new private server merely because verification went stale.
+# - One stale-session recovery is consumed per verification incident. A queued item
+#   dropped before opening may be re-queued after a short retry delay; a successful
+#   stale-session reopen closes the old incident and lets any genuinely new challenge
+#   receive a new incident id. Start Puzzle remains entirely under BlockSolve logic.
+# - Exact Account Locked / ban / moderation proof still wins at the final destructive
+#   boundary, and sibling task-collapse / exact-PID safeguards are unchanged.
+#
+# V4.81.145 — PRESS/HOLD INCIDENT LIFECYCLE / CANCELLED WORKER RETRY
+# - Fixes a one-shot lifecycle bug: merely QUEUING the Press-and-hold worker no
+#   longer marks the visible verification incident as permanently attempted.
+# - Runtime now distinguishes queued/running/completed/cancelled hold state. A worker
+#   that cancels before the actual hold stage clears only its pending marker so the
+#   same still-visible incident may be tried again on a later detector pass.
+# - The incident becomes attempted only when the worker reaches the actual long-hold
+#   command stage. This prevents an early coordinate/focus recheck miss from poisoning
+#   that incident forever while still preventing repeated holds after a real attempt.
+# - Removes a latent non-reentrant lock deadlock in duplicate/worker-running gate logs
+#   by never calling the diagnostic helper while _VERIFICATION_HOLD_LOCK is held.
+# - No hold duration, focus-tap timing, detector geometry, solver, PID, or recovery
+#   policy is changed.
+#
+# V4.81.144 — INTEGRATED OWNED-APP PRESS/HOLD TEST + NOKA DETECTOR TEST
+# - Adds Advanced Tools -> Press/Hold test. Owned/non-Roblox app packages can run
+#   the local uiautomator-based long-press test directly from NOMO, including one
+#   duration or a duration sweep with JSON reporting.
+# - Installed Noka/Roblox clones are available in the same tool as DETECTION-ONLY
+#   targets. Their current Press-and-hold / Start-Puzzle kind, source, bounds, and
+#   center are shown using NOMO's existing Option-16-aware verification detector.
+# - The test harness refuses to send synthetic input to configured Noka/Roblox
+#   packages; the existing user-added verification worker is not modified here.
+# - Fixes the runtime version label so the UI reports V4.81.144.
+#
+# V4.81.143 — PRESS/HOLD FOCUS TAP BEFORE LONG HOLD
+# - After the existing detection delay, the visible Press-and-hold button is tapped
+#   once first so the already-visible Noka/Redfinger clone gets the active touch target.
+# - The action is re-detected after that tap, then the 18s continuous hold is sent to
+#   the refreshed coordinate. No ActivityManager/launcher foregrounding is used, which
+#   preserves the existing sibling-task safety behavior.
+# - Adds post-focus-tap diagnostics so we can distinguish focus-tap success from a
+#   stale/moved verification coordinate.
 
+# V4.81.142 — PRESS/HOLD GATE DIAGNOSTICS (NO INPUT BEHAVIOR CHANGE)
+# - Adds package-local diagnostics for every Press-and-hold dispatch gate: detector
+#   kind/source/bounds/center, incident id, already-attempted id, worker-running
+#   state, enabled flag, and the forced fresh recheck result.
+# - A visible Security challenge that still has no action coordinate now logs the
+#   saved Option-16 rectangle and the current challenge evidence source instead of
+#   silently remaining generic Verification.
+# - Runtime/diagnostic JSON retains the latest hold-gate reason/timestamp plus the
+#   latest fresh-recheck summary. Repeated identical gate messages are deduplicated.
+# - This build does NOT change the user-added hold command, duration, timing, or
+#   interaction behavior; it only makes the existing path observable.
+#
+# V4.81.141 — VERIFICATION ROUTING SPLIT / NO FALSE MANUAL
+# - Press-and-hold is treated as its own current Security action and no longer
+#   falls through the generic external-solver/manual-login path. The existing
+#   user-added hold worker is left unchanged; this build only fixes routing/status.
+# - A visible Press-and-hold cancels obsolete non-terminal recovery for that exact
+#   package and displays Verification/Holding instead of captcha/login Manual.
+# - Start Puzzle/other provider-backed verification still uses the existing solver.
+#   If the solver is intentionally disabled, the row stays Captcha/solver disabled
+#   instead of writing a sticky manual-login flag.
+# - Current verification action location gets one forced fresh retry when the first
+#   cached action-coordinate lookup misses, improving coordinate detection without
+#   changing any input action.
+#
+# V4.81.140 — RECOVERY-EVENT PEER SETTLE + DARK PRESS/HOLD DETECTOR
+# - Sibling task collapse is tied to the recovery EVENT that triggered it, never to
+#   a fixed clone letter. After B/C/D-style lost tasks are restored, only the source
+#   package from that collapse gets a short ALIVE-only automatic-reopen settle guard.
+#   A genuinely DEAD source is still eligible for normal crash recovery immediately.
+# - This prevents the same failed-to-reach-game recovery cycle from immediately
+#   materializing/reopening the target again as soon as peer repair finishes.
+# - Press-and-hold screenshot detection now accepts both Roblox's bright royal-blue
+#   button and the much darker navy rendering seen on dimmed/unfocused Redfinger
+#   windows, while still requiring a large horizontal bar inside a mostly-white
+#   package-local Security panel. Strong press/hold geometry confirms in one frame;
+#   Start Puzzle keeps the existing multi-frame confirmation.
+# - Verification coordinate/status behavior is detection-only in this patch; the
+#   user-added V4.81.138 input worker is left unchanged.
+#
+# V4.81.139 — 529 MUST NOT BECOME FACE LOCK FROM NUMERIC RESTRICTION ALONE
+# - Fixes a false Face Lock seen after a delayed verification/Press-and-hold flow
+#   transitions into Roblox Join Error 529. 529 remains a transient verification/auth
+#   wrapper unless there is separate authoritative Account Locked evidence.
+# - Roblox moderation restriction source=5 + moderationStatus=2 is now advisory only.
+#   It may be present around verification/529 and is NOT enough by itself to create
+#   manual_login_reason=face_lock or a persistent FACE LOCK HOLD.
+# - Face Lock still requires exact package-scoped Account Locked UI, explicit API text
+#   (Account Locked / suspicious activity / unlock your account), or manual confirmation.
+# - Existing runtime latches whose only evidence is api_restriction_5_2 self-heal on
+#   the next health pass instead of staying Manual/Face Lock for an hour.
+# - No solver, verification-coordinate, PID, cache, or sibling-task behavior is changed.
+#
+# V4.81.138 — PRESS-AND-HOLD AUTOMATION FOR DETECTED VERIFICATION
+# - When a current package-local Press-and-hold verification action is detected,
+#   NOMO waits a few seconds, re-checks the action coordinate, then sends one
+#   Android long-press at that exact center for 18 seconds.
+# - One hold is allowed per visible verification incident, so watchdog cycles do
+#   not repeatedly press the same challenge. Start Puzzle is never auto-pressed.
+# - After the hold finishes, the UI is force-rechecked so a cleared challenge can
+#   close its incident normally. The hold duration is fixed because Android's
+#   `input swipe` command cannot safely release early based on UI state.
+#
+# V4.81.137 — CURRENT SECURITY UI WINS + ORPHAN TASK RECONCILER
+# - Current package-scoped Security verification is checked even when an old Lua
+#   disconnect/kick state is still present. Stale 267/529/history can no longer
+#   suppress Press-and-hold / Start-Puzzle coordinate detection.
+# - Screenshot verification fallback is likewise allowed under stale disconnect
+#   history; its strict per-cell white-panel + blue/green action geometry remains
+#   the false-positive gate. Detection remains coordinate-only and sends no input.
+# - Active verification coordinates are printed on a dedicated VERIFY line below
+#   the table so narrow Termux Note columns cannot truncate the @ X,Y location.
+# - Adds an always-on orphan-task reconciler: ALIVE clone PID + NO ActivityRecord
+#   for 15s arms the existing no-kill TASK_LOST_RESTORE path even when the loss
+#   occurred outside a guarded NOMO hard-open event. Current manual/Face-Lock/
+#   verification holds are excluded; destructive PID-stop work stays contained.
+#
+# V4.81.136 — PRESS/HOLD DETECTOR PRIORITY + BOUNDED HATCHER NO-FRESH RECOVERY
+# - Current visible verification is authoritative in Hatcher rows: it overrides
+#   Stale/Loading/Next/Queued cosmetics and is shown as `Verification` with the
+#   coordinate-only action note when available.
+# - Extends screenshot-only verification detection to the white Security panel +
+#   large royal-blue Press-and-hold bar. This fixes bottom-row clone layouts where
+#   the blue action sits lower in the saved Option-16 cell than the old scan band.
+# - Adds a bounded 5-minute ALIVE+ActivityRecord+stale-telemetry Hatcher fallback.
+#   If no current verification/Face-Lock/manual hold exists, one exact-package
+#   combined recovery may be queued even under the surgical stable policy, with a
+#   15-minute cooldown. Sibling/PID safety and pre-open health recheck remain intact.
+# - Detection only: no tap/click/swipe/hold action is performed.
+#
+# V4.81.135 — VERIFICATION COORDINATES VISIBLE IN STATUS/DIAGNOSTICS
+# - Builds on V4.81.134 detection-only support. Current verification action metadata
+#   now has one consistent display formatter for Press-and-hold / Start-Puzzle.
+# - Dashboard challenge rows show `Verification · Press and hold @ X,Y` or
+#   `Verification · Start Puzzle @ X,Y` whenever coordinates are available.
+# - Current visible verification outranks stale Market FIFO cosmetics, so a clone
+#   cannot be shown as Next/Waiting while an exact Security challenge is visible.
+# - Hatcher challenge rows use the same coordinate note. Runtime/diagnostics retain
+#   absolute/relative bounds, center, source, and a human-readable button note.
+# - Detection only: no tap, click, swipe, long-press, or hold input is performed.
+#
+# V4.81.134 — VERIFICATION ACTION COORDINATE DETECTION (NO INPUT ACTION)
+# - Detects the on-screen action location for current Roblox verification UIs without
+#   clicking, tapping, holding, swiping, or otherwise interacting with the challenge.
+# - UI hierarchy is preferred: exact `Press and hold` / `Start Puzzle` nodes use their
+#   Android bounds. If WebView accessibility hides the button, a screenshot-only
+#   package-cell fallback locates the large blue press/hold bar or green Start Puzzle
+#   button inside the exact Option-16 rectangle.
+# - Stores absolute device bounds/center plus clone-relative bounds/center in runtime
+#   and diagnostics (`verification_button_*`). Dashboard notes include the detected
+#   action kind and center when available.
+# - Adds exact text recognition for the newer `Hold the button to confirm you're human`
+#   / `Press and hold` Security variant so it outranks Loading/Next like Start Puzzle.
+# - Detection only: this build deliberately performs NO automated verification input.
+#
+# V4.81.133 — TASK-LOST RESTORE THROUGH POOL SAFETY HOLD
+# - Fixes the V4.81.130/132 containment gap where NOMO correctly detected that
+#   sibling App Cloner ActivityRecords vanished, armed the pool hard-open hold,
+#   then stranded those siblings as `PID alive / no ActivityRecord`.
+# - A confirmed lost sibling can now be restored through a dedicated NO-KILL
+#   exact-package VIEW start while the destructive pool hold remains active.
+#   The target PID is never stopped and cache is never cleared by this repair.
+# - Restores one sibling at a time after a settle delay, verifies the candidate
+#   ActivityRecord returned, and verifies every previously-live peer task/PID
+#   survived that restore before moving to the next sibling.
+# - If a restore launch makes another healthy sibling task disappear, NOMO
+#   extends the hold, merges the new loss into the repair set, and stops the
+#   restore sequence instead of cascading through the pool.
+# - The recovery source package is never auto-restored by this path; current
+#   verification/manual-auth packages remain held. Exact-PID destructive
+#   recovery policy is otherwise unchanged.
+#
+# V4.81.132 — MARKET RUNTIME HEARTBEAT WINS OVER STALE STATE WRITER
+# - Fixes a real-device false recovery loop where a clone was visibly healthy in
+#   Trade World and had a fresh same-JobId MARKET_RUNNING marker, but an old
+#   state.json timestamp (for example 277h) kept re-queuing the 5m cache recovery.
+# - A clean Trade World state may now be timestamp-stale when a CURRENT
+#   MARKET_RUNNING heartbeat matches the exact same JobId. That live heartbeat
+#   suppresses/cancels destructive Market recovery while it remains fresh.
+# - The stale-state classifier uses the same proof before queueing, so NOMO does
+#   not churn Queued/Next/solver preflight against a clone that is already running.
+# - Narrow speculative provider-error residue from an old-state Market preflight is
+#   cleared when that exact live runtime proof wins. Current verification/manual
+#   holds and sibling task-collapse safety are unchanged.
+#
+# V4.81.131 — JOIN-ERROR OVERRIDES STALE VERIFICATION / VISUAL 529 DECONFLICTION
+# - Fixes a real-device false hold where a dark Roblox Join Error modal was
+#   promoted to CAPTCHA/529-auth only because the same package had old verification
+#   runtime. The diagnostic literally recorded captcha_ui_detail="visual dark Join
+#   Error modal" while captcha_ui_visible=true.
+# - Screenshot-only Join Error is now treated as a generic package-local disconnect
+#   when there is no CURRENT exact verification text and no authoritative Face Lock.
+#   It must pass the normal disconnect confirmation path before recovery is queued.
+# - A confirmed non-auth disconnect clears only stale verification/manual-hold residue
+#   for that package, so an old Security incident cannot keep the dashboard on Waiting.
+# - Visual Join Error may be promoted to auth/529 only from authoritative Face-Lock
+#   evidence; old CAPTCHA/verification notes are no longer enough. Exact current
+#   verification/529 accessibility text still keeps its existing stronger behavior.
+# - Sibling task-collapse safety from V4.81.130 and exact-PID stop policy are unchanged.
+#
+# V4.81.130 — SIBLING TASK-COLLAPSE SAFETY / STAGE ISOLATION
+# - Real-device diagnostics proved a sibling can keep its exact package PID while
+#   losing its Android ActivityRecord during another clone's recovery cycle.
+#   PID-only verification alone therefore cannot prove the sibling UI task survived.
+# - Every destructive Noka stop now snapshots live sibling ActivityRecords and
+#   verifies them again after the target PID stop. If a sibling task disappears,
+#   the target reopen is aborted before any new VIEW launch.
+# - Hard launches also verify sibling ActivityRecords after target start, and the
+#   Market cache+protocol path records whether peer task loss happened at STOP or
+#   LAUNCH stage instead of reporting only a generic warning.
+# - Any confirmed sibling task loss starts a 5-minute pool safety hold that drops
+#   further automatic open intents. This prevents one task collapse from
+#   cascading through A/B/C/D while normal monitoring continues.
+# - No force-stop/killall/pkill fallback is added; target stopping remains exact-PID.
+#
+# V4.81.129 — STALE SOLVER WAIT RELEASE / NO-CHALLENGE SELF-HEAL
+# - A pending provider retry is now valid only while CURRENT package-local
+#   verification evidence still exists. If the challenge is gone, the retry gate
+#   is retired immediately and normal Market/Hatcher recovery resumes that pass.
+# - Fixes the V4.81.128 loop that changed an expired retry into another +60s wait
+#   forever when no challenge was visible (`solver retry due; waiting ...`).
+# - Retiring a stale wait also clears obsolete 503/400 retry cosmetics and stale
+#   CAPTCHA reopen flags; fresh clean state clears the same provider-error residue.
+# - No PID policy, sibling safety, private-server refresh policy, or cache-delete
+#   scope is widened by this build.
+#
+# V4.81.128 — STICKY VERIFICATION INCIDENT / STALE 503 CLEANUP / LOCAL AUTO DIAGS
+# - A continuously visible package-scoped verification screen keeps ONE incident id
+#   until NOMO genuinely observes that UI disappear. A watchdog observation gap no
+#   longer creates a fake "new CAPTCHA" incident.
+# - After the one existing post-terminal cache+reopen has already been used for that
+#   same incident, NOMO waits on the package instead of re-submitting the same
+#   verification incident to the provider.
+# - Successful/clear terminal provider results clear stale provider-temp-error/503
+#   cosmetics so the dashboard cannot show an obsolete SOLVER_UNAVAILABLE error.
+# - Automatic post-recovery diagnostics are saved locally only by default. Manual
+#   Advanced Tools -> Send full diagnostics still sends to the configured webhook.
+# - No PID policy, sibling safety, private-server refresh policy, or cache-delete
+#   scope is widened by this build.
+#
+# V4.81.127 — TASK/WINDOW DIAGNOSTICS + CLEAR-CACHE UI FIX
+# - Always-on, read-only diagnostics for post-solver recovery opens.
+# - Captures a full sanitized report before the target opens, live package snapshots
+#   at +1s/+3s/+5s/+10s, and a full sanitized report after recovery settles.
+# - Saves the same incident JSON locally under diagnostics/incidents and sends it
+#   as a Discord webhook attachment. No recovery behavior is changed.
+# - Credentials, cookies, API keys, webhook URLs, and private-server codes remain redacted.
+# V4.81.97 — HATCHER STARTUP HANDOFF / REMOVE SILENT DUPLICATE PRE-SCAN
+# - Fixes Option 1 appearing frozen on STARTUP: CACHE CLEANUP after the summary
+#   already said all caches were cleared.
+# - The Hatcher starter previously performed a second Android/process/state scan
+#   over every profile before entering the normal watchdog loop. The watchdog then
+#   repeated the same work before drawing its first table.
+# - That duplicate pre-scan is removed by default. Closed/stale/Home/shell recovery
+#   is now owned by the first normal watchdog cycle only.
+# - Immediately after cache cleanup NOMO prints a visible handoff message.
+# - Hatcher also draws a lightweight STARTING screen using only saved state files
+#   before any Android/UI probes, so the terminal never looks dead during first scan.
+# - No recovery rule, PID policy, Home routing, shell wake, solver, or Option 17
+#   behavior is changed.
+#
+# V4.81.122 — GENERIC VISIBLE CAPTCHA_FAILED TREATED LIKE NO_CAPTCHA
+# - BlockSolve may return CAPTCHA_FAILED with generic wording:
+#       "Captcha solve failed. Cookie may be invalid or flagged."
+# - For a solver job that originated from package-scoped VISIBLE CAPTCHA only,
+#   that narrow generic response is treated like NO_CAPTCHA for restart:
+#       exact target PID stop -> forced Clear Cache -> reopen EXISTING link
+#       NO new PS.
+# - HTTP 429/5xx/504, TRY_AGAIN, BUSY, rate-limit/unavailable, and explicit
+#   INVALID_COOKIE/AUTH_FAILED responses remain real failures.
+# - Background/probe jobs are never reclassified by this rule.
+#
+# V4.81.121 — TERMINAL SOLVER RESULT MUST PASS STALE SECURITY UI
+# - Final conflict found: after BlockSolve returned CAPTCHA_SUCCESS/NO_CAPTCHA
+#   and NOMO queued exact-PID + Clear Cache + reopen, process_open_queue() did a
+#   last-second auth UI guard. Because external BlockSolve does not refresh the
+#   already-open Roblox Security window, that same stale Verification UI could
+#   block the queued post-solver reopen and start/hold solver logic again.
+# - For a deliberate post-solver terminal-result recovery ONLY:
+#       visible Security / Verification / Start Puzzle is EXPECTED stale UI
+#       and may NOT block the reopen.
+# - Exact Account Locked / Face Lock / banned/terminated UI still blocks.
+# - Flow is now explicit:
+#       visible CAPTCHA -> direct BlockSolve -> WAIT
+#       provider terminal SUCCESS or NO_CAPTCHA
+#       -> queue at FRONT
+#       -> exact target PID stop
+#       -> forced Clear Cache
+#       -> reopen EXISTING link
+#       -> NO new PS.
+# - Detection alone still does not reopen before BlockSolve finishes.
+#
+# V4.81.120 — NEW VISIBLE CAPTCHA BYPASSES OLD LOCAL RETRY TOO
+# - V4.81.119 correctly bypassed an OLD provider retry for a new CAPTCHA incident,
+#   but start_solver_job() could still reject that same fresh incident with the
+#   separate local `solver retry in Xm` timer.
+# - A genuinely NEW visible CAPTCHA incident now gets one fresh package-local
+#   solve attempt that bypasses:
+#       old provider retry, stale captcha_ui_retry_at, old local solver cooldown.
+# - Same-incident provider BUSY/TEMP_ERROR/429 cooldown is still enforced.
+# - CAPTCHA detection marks MUST-REOPEN but does not kill/reopen before the solver
+#   has a terminal result.
+# - SUCCESS or NO_CAPTCHA from that visible job still performs:
+#       exact target PID stop -> forced Clear Cache -> reopen EXISTING link
+#       NO new PS.
+#
+# V4.81.119 — VISIBLE CAPTCHA INCIDENT MUST REOPEN AFTER TERMINAL SOLVER RESULT
+# - Root cause found: apply_visible_captcha_ui_action() unconditionally cancelled
+#   pending package reopens every watchdog cycle. After CAPTCHA_SUCCESS/NO_CAPTCHA
+#   queued the correct cache+reopen, the still-visible Security UI could cancel
+#   that queue item before it executed.
+# - Exact visible CAPTCHA now marks the current incident MUST-REOPEN.
+# - Visible CAPTCHA is NOT allowed to cancel a queued post-solver recovery.
+# - Flow:
+#       visible CAPTCHA -> mark must-reopen -> direct BlockSolve
+#       SUCCESS or NO_CAPTCHA -> exact target PID stop -> forced Clear Cache
+#       -> reopen EXISTING link -> NO new PS.
+# - The reopen waits for a terminal solver result. Detection alone does NOT kill
+#   the current task before BlockSolve has a chance to finish.
+# - If a terminal SUCCESS/NO_CAPTCHA from the SAME current incident is already
+#   recorded while the UI is still visible, the handler can queue the required
+#   cache+reopen immediately instead of sitting in solver cooldown.
+# - Same CAPTCHA incident can queue only one post-solver reopen.
+#
+# V4.81.118 — NO_CAPTCHA USES SOLVER-JOB ORIGIN, NOT FLAKY RESULT-TIME UI RECHECK
+# - V4.81.117 could log both:
+#       solver NO_CAPTCHA but verification UI remains
+#       solver NO_CAPTCHA; no exact visible verification UI; no package reopen
+#   because two different UI reads disagreed a moment apart.
+# - Solver jobs now remember whether they were STARTED by the visible CAPTCHA
+#   path and snapshot that CAPTCHA incident id at submit time.
+# - If a job originated from visible CAPTCHA:
+#       CAPTCHA_SUCCESS OR NO_CAPTCHA
+#       -> exact target PID stop
+#       -> forced Clear Cache
+#       -> reopen EXISTING link
+#       -> NO new PS.
+# - This decision no longer depends on re-detecting Start Puzzle after the
+#   provider response.
+# - Background/probe NO_CAPTCHA still does NOT reopen.
+# - One reopen per saved visible CAPTCHA incident prevents loops.
+#
+# V4.81.117 — VISIBLE NO_CAPTCHA ALSO CACHE+REOPENS ONCE
+# - NO_CAPTCHA can mean the challenge is already cleared server-side while the
+#   open Roblox Security wrapper remains visually stuck.
+# - NO_CAPTCHA now gets the same exact-PID + Clear Cache + reopen as success,
+#   but ONLY when exact package-scoped verification UI is still visible.
+# - No visible verification UI => NO_CAPTCHA stays no-reopen.
+# - One visible-NO_CAPTCHA reopen per CAPTCHA incident prevents loops.
+# - Existing target/private-server link is reused; NO new PS is generated.
+#
+# V4.81.116 — CAPTCHA_SUCCESS CLEAR CACHE + REOPEN / NO NEW PS
+# - After external BlockSolve success, Roblox's existing Security session can
+#   remain stale even after a plain reopen.
+# - CAPTCHA_SUCCESS now performs:
+#       exact target PID stop
+#       -> forced Clear Cache
+#       -> reopen using the EXISTING target/private-server link.
+# - It deliberately does NOT refresh/generate a new Hatcher private-server code.
+# - Solver-success recovery is exempt from the generic ALIVE->soft downgrade so
+#   its exact-PID + cache contract cannot silently turn into a soft deep-link hop.
+# - NO_CAPTCHA remains no-reopen to avoid false-negative reopen loops.
+#
+# V4.81.115 — CAPTCHA_SUCCESS ALWAYS REOPENS EXACT PACKAGE ONCE
+# - External BlockSolve success does not refresh the already-open Roblox
+#   Security/verification window. The UI can remain visually stuck on Start
+#   Puzzle even though the provider has solved the challenge.
+# - Therefore post-open CAPTCHA_SUCCESS no longer waits for the visible auth UI
+#   to disappear and no longer uses that stale UI as proof of failure.
+# - Every post-open solved result (CAPTCHA_SUCCESS/SUCCESS/SOLVED/COMPLETED/OK)
+#   queues exactly ONE package-local solver-result recovery:
+#       exact target PID stop -> normal target reopen
+#   with solver_preflight_done / skip_solver_once metadata so the reopen does
+#   not immediately send the same solved incident back to BlockSolve.
+# - NO_CAPTCHA is deliberately different: it does NOT force a reopen, because a
+#   provider false-negative plus automatic reopen could create a request/reopen
+#   loop. It stays under the incident-scoped provider cooldown logic.
+# - No Clear Cache and no new private-server generation are added merely because
+#   CAPTCHA_SUCCESS occurred; those remain reserved for the separate stuck flows.
+#
+# V4.81.114 — MULTIPLE VISIBLE CAPTCHAS / INCIDENT-SCOPED PROVIDER COOLDOWN
+# - Two clones can have visible CAPTCHA at the same time. Solver jobs are already
+#   package-local/concurrent, but an older provider retry/cooldown stored on one
+#   package could block a completely NEW CAPTCHA incident on that same package.
+# - Visible CAPTCHA now has a per-package incident id. A provider submission is
+#   tagged with the incident id that caused it.
+# - Same incident:
+#     BUSY / TEMP_ERROR / 429 / provider cooldown keeps the >=10m anti-spam gate.
+# - New exact visible CAPTCHA incident:
+#     may make ONE fresh BlockSolve submission even if the package still carries
+#     a cooldown from an older incident.
+# - This allows nokaC + nokaD (etc.) to solve concurrently and independently.
+# - Upgrading from older runtime.json is handled: if a visible CAPTCHA begins
+#   after a legacy provider error/submit timestamp, it is treated as a new incident.
+# - Direct-to-BlockSolve behavior remains; NOMO does NOT click Start Puzzle.
+# - No PID stop/reopen/cache action is added to visible CAPTCHA handling.
+#
+# V4.81.113 — DIRECT VISIBLE CAPTCHA -> BLOCKSOLVE / NO START-PUZZLE CLICK
+# - Intentional revert of the V4.81.112 Start Puzzle experiment.
+# - Base behavior is V4.81.111.
+# - Exact visible Security / Verifying you're not a bot / Start Puzzle UI is
+#   sent directly to BlockSolve.
+# - NOMO does NOT tap/click Start Puzzle.
+# - NOMO does NOT PID-stop, reopen, or clear cache for visible CAPTCHA handling.
+# - V4.81.111 successful-result cooldown override remains.
+# - V4.81.110 task-lost Hatcher recovery and modern Market/EXO fixes remain.
+#
+# V4.81.111 — EXACT VISIBLE CAPTCHA STARTS SOLVER / SUCCESS-COOLDOWN OVERRIDE
+# - V4.81.110 could correctly detect Security -> Verifying you're not a bot ->
+#   Start Puzzle, but display Captcha instead of starting BlockSolve.
+# - Root cause: solver_provider_next_submit_at applies the same >=10m provider
+#   gate after EVERY provider request, including a successful CAPTCHA_SUCCESS or
+#   NO_CAPTCHA result. A new exact visible challenge during that window was held.
+# - The >=10m anti-spam gate is now preserved for actual provider failures,
+#   BUSY/RATE_LIMITED/TEMP_ERROR/COOLDOWN/unknown submissions.
+# - A NEW exact package-scoped visible CAPTCHA may override a cooldown whose
+#   previous provider result was successful/clear:
+#       CAPTCHA_SUCCESS / SUCCESS / SOLVED / COMPLETED / OK
+#       NO_CAPTCHA / NO_CHALLENGE / NOT_REQUIRED / CLEAR / CLEAN
+# - Exact visible CAPTCHA also bypasses only the local solver_retry_cooldown;
+#   it does NOT bypass a real provider failure/busy cooldown.
+# - captcha_ui_retry_at no longer blocks a newly confirmed exact UI by itself;
+#   the actual provider failure gate remains authoritative.
+# - Temporary provider cooldown returns Captcha + countdown, NOT Manual login.
+# - No PID stop/reopen is added; solver remains in-place and package-local.
+#
+# V4.81.110 — STRONG CLOSED/TASK-LOST HATCHER RECOVERY
+# - V4.81.109 correctly displayed stale/no-visible clones but intentionally
+#   performed no recovery, so a clone whose floating Roblox task actually
+#   disappeared could remain stuck forever.
+# - Strong evidence is now Android ActivityRecord, NOT simple visibility:
+#     PID ALIVE + ActivityRecord exists
+#       -> leave clone alone, even with stale telemetry / minimized window.
+#     PID ALIVE + NO ActivityRecord continuously for >=60s
+#       -> treat as task-lost/closed and recover that exact package.
+# - Task-lost recovery uses the existing protected hard queue:
+#     auth/CAPTCHA/moderation preflight
+#     -> refresh/new owned Hatcher PS
+#     -> exact target PID stop
+#     -> forced Clear Cache
+#     -> one Hatcher reopen.
+# - Activity query UNKNOWN is fail-safe: no recovery.
+# - Home UI, stale telemetry alone, no-state alone, and visibility alone still
+#   do NOT auto-rejoin.
+# - Periodic hard refresh is disabled in surgical Hatcher mode so it cannot
+#   touch an otherwise healthy ALIVE clone.
+#
+# V4.81.109 — HATCHER STATUS TRUTH / NO-ACTION DISPLAY FIX
+# - V4.81.108 correctly stopped stale/no-visible telemetry from auto-rejoining,
+#   but the final Hatcher decision ladder could overwrite the health classifier
+#   and display those packages as Online.
+# - Display-only correction for the surgical Hatcher policy:
+#     valid state older than stale threshold -> Stale
+#     valid stale state + no visible window -> Stale with both facts in Note
+#     invalid/missing raw state timestamp -> Bad ts
+#     fresh clean heartbeat remains Ingame/Online even if dumpsys cannot see
+#       a floating/minimized window.
+# - This patch does NOT queue, stop, open, soft-hop, or otherwise touch Roblox.
+#
+# V4.81.108 — MODERN BASE + SURGICAL HATCHER ROLLBACK
+# - Base is V4.81.102, so modern unrelated fixes stay intact:
+#     BlockSolve /join + provider diagnostics,
+#     Market 5m cache/protocol recovery,
+#     Option 17 / EXO master + pet-team preservation,
+#     package-local CAPTCHA/Face-Lock/moderation safety,
+#     valid real state timestamps older than 24h.
+# - ONLY automatic Hatcher decision logic is simplified.
+# - Hatcher Home auto-routing is disabled.
+# - Hatcher bubble/Shell auto-recovery is disabled.
+# - Generic ALIVE old-state recovery is disabled.
+# - Generic ALIVE no-state soft-hop recovery is disabled.
+# - Generic ALIVE stale-state routing is disabled.
+# - Background stuck solver probing at 3m is disabled for Hatcher.
+# - The ONLY telemetry-based ALIVE Hatcher recovery is one NOMO-owned
+#   post-open generation that fails to produce a clean fresh state for 5m:
+#       normal auth/solver preflight
+#       -> refresh owned Hatcher private-server link/code
+#       -> exact target PID stop
+#       -> forced Clear Cache
+#       -> one Hatcher reopen.
+# - A fresh clean state newer than the NOMO open cancels that 5m deadline.
+#   If telemetry later becomes stale hours later, NOMO leaves that ALIVE clone alone.
+# - Real disconnect/kick, current CAPTCHA/auth/moderation, wrong-server routing,
+#   and genuinely DEAD package recovery remain available.
+# - Legacy queued Home/Shell/old-state experimental Hatcher actions are dropped
+#   at execution so runtime leftovers cannot reintroduce the removed behavior.
+#
+# V4.81.102 — SOLVER TEMP-ERROR DIAGNOSTICS + BLOCKSOLVE /JOIN NORMALIZATION
+# - Dashboard wording "SOLVER_UNAVAILABLE" was misleading: it represented the
+#   last package API request entering a retry gate, not a live BlockSolve status.
+# - Temporary provider failures now display PROVIDER_TEMP_ERROR with sanitized
+#   provider/http/status/error detail so screenshots show what actually happened.
+# - The existing >=10-minute provider anti-spam interval remains unchanged.
+# - BlockSolve's canonical contract is POST /join. A legacy BlockSolve endpoint
+#   saved as /api/captcha/solve is now normalized to /join at request time.
+# - Manual package/sample solver tests now treat NO_CAPTCHA/NO_CHALLENGE as a
+#   successful provider response instead of printing a false "Solver failed".
+# - A successful manual package test clears a stale SOLVER_UNAVAILABLE/
+#   PROVIDER_TEMP_ERROR pending label for that package, while still respecting
+#   the normal provider interval for subsequent automatic submissions.
+#
+# V4.81.101 — MARKET CACHE FAILURE MUST ABORT REOPEN
+# - V4.81.98-.100 attempted forced Clear Cache before the peer-safe Market VIEW
+#   restart, but the helper could continue reopening even when cache_ok=False.
+# - That meant a clone could be reported/rejoined and placed into recovery cooldown
+#   without actually receiving the cache repair that the 5-minute stuck flow requires.
+# - Market cache+protocol recovery now FAILS CLOSED if forced Clear Cache fails:
+#     * no VIEW reopen,
+#     * no successful recovery stamp,
+#     * no long cooldown.
+# - A separate failed-attempt timestamp enforces the existing 5-minute retry cadence
+#   so a cache failure cannot spam every watchdog cycle.
+# - Fresh healthy Market state clears both successful-attempt and failed-attempt
+#   cooldown state.
+#
+# V4.81.100 — MARKET STRONG-HEAL RECHECK + 5M FAILED-RETRY
+# - V4.81.99 prevented weak fresh timestamps from cancelling Market recovery,
+#   but that also allowed an old queued recovery to restart a clone that had
+#   genuinely become healthy before its queue turn.
+# - Market committed recovery now gets one STRONG health recheck immediately
+#   before destructive work. It cancels only when ALL are true:
+#     * target package is ALIVE,
+#     * state is clean + fresh,
+#     * place_id is Trade World (129954712878723),
+#     * current JobId is non-empty,
+#     * Market runtime marker is MARKET_RUNNING for that SAME JobId,
+#     * runtime marker age <= 120s (configurable).
+# - This is much stronger than V4.81.98's unsafe "fresh state timestamp only"
+#   heal test, so a loading-screen clone with a stale/ghost writer cannot cancel.
+# - A queued recovery for B/C that genuinely reached Market now self-cancels;
+#   A/D still stuck on the loader remain eligible.
+# - Failed Market stuck attempts no longer wait the historical 15m cooldown.
+#   Because a genuinely fresh healthy state already clears the incident, a still-
+#   unhealthy clone may retry after 5m by default.
+#
+# V4.81.99 — MARKET 5M RECOVERY IS COMMITTED / NO FALSE HEALED CANCEL
+# - V4.81.98 correctly selected the Market peer-safe cache+VIEW restart, but an
+#   older last-second generic health recheck could still cancel it with:
+#       "open cancelled: healed while queued"
+# - That generic check only uses a fresh state.json age and can be false while
+#   the clone is visibly still stuck on the Trade World loading screen.
+# - Market combined-stuck recovery is now COMMITTED once the 5-minute threshold
+#   has queued it. Its metadata sets bypass_recheck=True, so a fresh timestamp
+#   alone cannot cancel the cache repair while the item sits in the queue.
+# - This does NOT bypass auth/moderation/CAPTCHA/Account-Lock gates; those still
+#   run immediately before any PID stop.
+# - Ordinary Hatcher/other ALIVE hard recoveries keep the generic healed recheck.
+#
+# V4.81.98 — MARKET 5M CACHE RECOVERY MUST NOT BE SOFT-DOWNGRADED
+# - Fixes Market infinite Trade World loading regression introduced by the
+#   V4.81.93 global ALIVE-Noka sibling safety downgrade.
+# - Market combined-stuck items were queued with forced Clear Cache metadata,
+#   but execution converted them to soft task reuse whenever siblings were alive.
+# - Market combined-stuck recovery is now exempt from that generic downgrade.
+# - With live siblings it uses a dedicated peer-safe cache restart:
+#     exact target PID stop -> forced Clear Cache -> exact package VIEW component.
+# - The restart uses SINGLE_TOP only and never falls back to generic hard launch.
+#
+# V4.81.96 — ROBLOX HOME PROTOCOL-ACTIVITY NUDGE + VISUAL FRESH GUARD
+# - V4.81.95 correctly detected Roblox Home, but the peer-safe soft route could
+#   return "soft hop/open ok" while the same clone visibly remained on Home.
+# - CLEAR_TOP|SINGLE_TOP can simply foreground the current Home activity; some
+#   Noka/App Cloner builds do not deliver the deep link through that activity.
+# - Home recovery is now two-stage and remains non-destructive:
+#     1) first attempt: existing soft task-reuse VIEW intent;
+#     2) if Home remains visible: resolve that exact package's VIEW/deep-link
+#        activity and explicitly start that component with SINGLE_TOP only.
+# - The protocol-activity nudge performs NO PID stop and has NO hard fallback.
+# - Resolved activity must belong to the exact clone package or the nudge is refused.
+# - Home retries default to 10s so a clone does not sit on Home for minutes.
+# - Background fresh verification can no longer PASS while package/Option16-scoped
+#   Roblox Home is visibly present, even if an old Lua/state writer emits a fresh ts.
+# - Once Home disappears and a genuine fresh clean state appears, Home attempt
+#   counters reset.
+#
+# V4.81.95 — VISIBLE ROBLOX HOME OUTRANKS STALE STATE / ACTIVE SOFT ROUTE
+# - Screenshot proved nokaC/nokaD could visibly sit on Roblox Home while Hatcher
+#   still displayed Online + old-state hard cooldown.
+# - Home detection no longer requires a Search accessibility label; package/
+#   Option16-scoped Home + >=3 navigation labels is sufficient.
+# - ALIVE stale/no-fresh Hatcher candidates are Home-probed even outside the old
+#   post-open watch window.
+# - Visible Home now outranks old-state/cooldown/bubble/stale routing.
+# - Pending hard recovery for that package is cancelled and only a SOFT Hatcher
+#   route is sent, using no_hard_fallback=True.
+#
+# V4.81.94 — BUBBLE SHELL ACTIVE SOFT-WAKE (NO MORE PERMANENT HOLD)
+# - V4.81.90/.93 could leave stale bubble-only shells stuck forever:
+#     "bubble-only auto recovery HELD; live siblings ..."
+# - A stale (> normal old-state threshold) ALIVE Noka with NO ActivityRecord now
+#   actively receives a package-local SOFT deep-link wake when siblings are alive.
+# - Soft wake uses CLEAR_TOP|SINGLE_TOP task reuse flags and NEVER PID-stops the
+#   target or any sibling.
+# - Soft wake is marked no_hard_fallback, so failure cannot escalate into the
+#   hard target launch path that was proven able to disturb sibling floating tasks.
+# - If the shell stays stale/no-activity, NOMO may retry the soft wake every
+#   bubble_shell_soft_wake_retry_seconds (default 45s), one package at a time.
+# - If there are NO live siblings, the existing exact-PID hard shell recovery is
+#   still allowed because there is no sibling floating task to protect.
+# - Fresh/healthy minimized clones are not classified as stale shell recovery;
+#   the shell path still requires the existing old-state age threshold.
+#
+# V4.81.93 — ALIVE NOKA AUTO-HARD -> PEER-SAFE SOFT REUSE
+# - Live screenshot proved the ordinary Hatcher alive-old-state path could still:
+#     exact-PID stop target -> siblings verified intact -> hard am start target
+#   and then another App Cloner floating sibling could disappear.
+# - Therefore this is not limited to bubble-only recovery.
+# - NEW GLOBAL AUTOMATIC SAFETY RULE for Noka/App Cloner:
+#     If target package is ALIVE and a sibling Noka package is ALIVE,
+#     automatic HARD recovery is downgraded to SOFT task/deep-link reuse.
+# - The soft generation is marked no_hard_fallback so a timeout can never silently
+#   escalate back into the dangerous target PID-stop + hard launch while peers live.
+# - If sibling PID queries are unavailable, an ALIVE automatic target also takes
+#   the non-destructive soft path rather than guessing.
+# - Explicit/manual force operations are not silently rewritten.
+# - Genuine DEAD-package recovery remains hard because there is no live target task
+#   to reuse. All remaining hard Noka launches now snapshot/verify sibling PIDs
+#   after launch as a diagnostic, not only bubble-only launches.
+#
+# V4.81.92 — RESTORE OPTION 17 OFFLINE HELPERS / BUILD SYMBOL GUARD
+# - Fixes V4.81.91 Option 17 NameError:
+#     _exo_stop_selected_for_offline_install is not defined
+# - Restores the V4.81.90 offline helper block accidentally removed by V4.81.91.
+# - Keeps V4.81.91 exact File1 preflight + exact preserved-identity verification.
+# - Adds Option 17 runtime helper-symbol validation before showing the menu.
+# - Build now AST-validates critical Option 17 helpers are defined exactly once.
+#
+# V4.81.91 — EXO PET-TEAM PRESERVATION FAIL-CLOSED + IDENTITY VERIFICATION
+# - Fixes a dangerous Option 17 edge case: if the exact existing
+#   <UID>file1.json was missing/wrong Workspace, previous builds scrubbed the
+#   template's foreign pet UUIDs and could create a valid config with EMPTY teams.
+# - Option 17 now REQUIRES each selected UID's exact existing <UID>file1.json
+#   before stopping clones or modifying anything. Missing File1 = fail closed.
+# - The install plan shows the exact existing File1 path and a pet-team snapshot
+#   summary before confirmation.
+# - The installer stores the actual preserved identity snapshot in memory.
+# - Read-back verification now proves BOTH:
+#     1) all normal settings match the selected Hatching/Market master, and
+#     2) every preserved pet UUID/team field exactly matches the pre-write value.
+# - It also rejects any unexpected NON-EMPTY pet/team identity field that was not
+#   present in the target UID snapshot, preventing foreign template UUID leakage.
+# - File2/Session may still be created if missing; File1 may not, because File1 is
+#   the authoritative source of the account's pet teams.
+#
+# V4.81.90 — BUBBLE-ONLY LIVE-SIBLING PROTECTION
+# - Fixes the Hatcher path seen in the live screenshot:
+#     "bubble-only shell confirmed; target-only recovery queued".
+# - On Redfinger/App Cloner, exact target PID stop is sibling-safe, but creating
+#   a new floating target task with plain `am start` can still reshuffle/close a
+#   sibling floating clone. Bubble-only recovery is the path where this has been
+#   observed.
+# - Automatic bubble-only hard recovery is therefore HELD whenever any configured
+#   sibling clone is currently ALIVE.
+# - A PID-query error for any sibling also fails safe and holds the bubble recovery.
+# - Existing queued bubble-only items are rechecked at execution and dropped if
+#   live siblings are present, so a queue created before the update cannot kill/open.
+# - Normal DEAD-package recovery, ordinary non-bubble stale recovery, solver/auth,
+#   Option 17, and manual recovery paths are unchanged.
+#
+# V4.81.89 — PRE-WRITE RESPAWN GUARD
+# - V4.81.88 handled respawns during the post-write offline hold, but a clone
+#   could respawn immediately during initial offline preparation and cause an
+#   abort before the respawn guard ran.
+# - Initial Option 17 offline prep now also tolerates brief exact-package respawns:
+#     * first exact-PID stop every selected package,
+#     * run a PRE-WRITE stable-DEAD guard,
+#     * exact-PID stop a respawned selected package again,
+#     * require 2 continuous seconds DEAD before reading/preserving pet identity.
+# - No payload is re-applied during PRE-WRITE because nothing has been written yet.
+# - POST-WRITE guard still re-applies the immutable prepared payload after any
+#   brief respawn and requires the existing 4-second stable-DEAD window.
+# - Both guards remain bounded to max 3 respawns/package and fail closed on
+#   UNKNOWN PID state or repeated relaunch loops.
+#
+# V4.81.88 — OPTION 17 RESPAWN GUARD / REAPPLY PAYLOAD
+# - V4.81.87 correctly detected when a selected clone came back ALIVE during
+#   the offline hold, but immediately failed the install.
+# - Option 17 now tolerates brief package respawns safely:
+#     * detect the exact selected package PID,
+#     * stop only that exact package again with the existing sibling-safe PID stop,
+#     * re-apply the exact already-prepared EXO payload,
+#     * require a stable DEAD window before certifying PASS.
+# - The payload is prepared only after the first confirmed offline stop, so a
+#   respawn cannot change which pet UUID/team identity was preserved.
+# - If a package repeatedly respawns beyond the bounded retry limit, or PID
+#   state becomes UNKNOWN, the install fails closed with a clear reason.
+# - No am force-stop, killall, pkill, broad package kill, or sibling stop added.
+#
+# V4.81.87 — OPTION 17 OFFLINE EXO INSTALL / LIVE-CONFIG WRITEBACK FIX
+# - Fixes a real failure mode where Option 17 wrote the correct master JSON and
+#   immediate read-back passed, but the already-running ExoticHub Lua still had
+#   its old config in memory (and could later save that stale config back).
+# - Before any EXO master write, Option 17 now stops ONLY the selected packages'
+#   verified exact PIDs, one package at a time, using the existing fail-closed
+#   sibling-safe PID stop. No am force-stop / killall / pkill.
+# - Pet UUID/team identity is read only AFTER the selected package is confirmed
+#   stopped, so the preserved account-specific team data is the stable on-disk state.
+# - If any selected package PID state is UNKNOWN or an exact stop fails, the whole
+#   install aborts BEFORE modifying EXO files.
+# - After install, NOMO waits for disk settle and verifies all selected packages
+#   are still stopped, then performs the existing master-vs-installed verification.
+# - Selected clones are intentionally left stopped. The next normal launch/rejoin
+#   starts EXO fresh so the new sellingpets/giftpets/etc. are actually loaded.
+#
+# V4.81.86 — EXO MASTER REPLACES SETTINGS BUT PRESERVES PET-IDENTITY/TEAM DATA
+# - Master settings overwrite the account config EXCEPT per-account pet UUID/team identity.
+# - Preserve team membership lists (team1..team7, custom/nested *_team lists).
+# - Preserve pet UUID selection lists such as selected_pet_uuids and
+#   pet_level_selected_pets, plus direct *_uuid pet identity/state.
+# - Normal settings still come from the master: sellingpets, sell_pets, giftpets,
+#   toggles, delays, booleans, sizes, pet-name filters, etc.
+# - file1/file2/filesession/gag2 all use the same identity-safe overlay.
+# - Missing target file: scrub source-template pet UUID/team values instead of
+#   copying another account's pet IDs.
+# - Verification compares all NON-pet-identity settings against the selected master.
+#
+# V4.81.85 — OPTION 17 EXO GROUPING IS UID-BASED; REST = MARKET
+# - Corrects V4.81.84's experimental username-grouping idea. EXO config ownership
+#   is always Roblox UID-based: <UID>file1.json / <UID>file2.json / <UID>filesession.json.
+# - Option 17 now has a persistent UID Group Manager. It resolves each installed
+#   package's live Roblox username + UID only to help the user identify the account,
+#   then stores the classification by exact UID.
+# - Exact UID in Hatching -> file1_hatching.json.
+# - Every other selected UID -> file1_market.json (REST = MARKET).
+# - Local UID classification overrides old/bad master groups.json values. This lets
+#   the user repair an older master that had 111 Ungrouped without regenerating it.
+# - V4.81.84 username-grouping masters are rejected so they cannot silently apply
+#   the wrong ownership model.
+# - Install plan now shows grouping source plus pet/target counts, and performs a
+#   post-write read-back verification of every <UID>file1.json.
+#
+# V4.81.83 — EXACT CAPTCHA OVERRIDES FRESH HEARTBEAT + AUTH IS PACKAGE-LOCAL
+# - FIX: a visible Roblox Security / "Verifying you're not a bot" challenge could be hidden by a
+#   clean/fresh Lua heartbeat. The dashboard could therefore show Ingame while the clone visibly
+#   sat on Start Puzzle.
+# - Exact package-scoped Option-16 accessibility text for CAPTCHA/529 is now checked even when the
+#   Lua heartbeat is fresh. Exact verification UI outranks Ingame.
+# - Screenshot/geometry CAPTCHA heuristics remain loading-only to avoid normal-game false positives.
+# - CAPTCHA/529/solver state is now package-local just like Face Lock/Ban: it never suppresses
+#   sibling recovery. A challenged D can be held/solved while A/B/C continue independently.
+# - When visible verification is detected but the provider does not start, Activity now prints the
+#   actual solver reason and applies a bounded retry time instead of repeating the generic
+#   "held in-place" line every dashboard cycle.
+# - No package is reopened simply because verification is visible.
+#
+# V4.81.82 — MARKET AUTH HOLD MUST CANCEL ITS OWN RECOVERY QUEUE
+# - FIX: proactive moderation could classify a Market package as FACE LOCK, but
+#   apply_rejoin_action() had no explicit bad=='face_lock' branch. The same package
+#   could therefore immediately queue market alive-old-state hard_force anyway.
+# - A package-local Face Lock now cancels only that package's queued recovery and
+#   returns Face Lock immediately. No PID/cache/open intent survives for that clone.
+# - Market FIFO cosmetics no longer overwrite Face Lock/Banned/Manual status with
+#   Waiting/Next when an old queue item existed.
+# - This removes dead queue slots in front of healthy stuck Market clones, so B/C/D
+#   can reach the existing solver -> Clear Cache -> exact-PID Market recovery faster.
+# - No change to the one-at-a-time exact-PID safety model or 5m Market stuck threshold.
+#
+# V4.81.81 — FACE LOCK / BAN IS PACKAGE-LOCAL, NEVER PEER BLOCKER
+# - FIX: active_noka_auth_incident() still returned authoritative Face Lock/Banned runtime state
+#   as a pool-wide auth incident. If nokaC was Face Locked, A/B/D ALIVE App Cloner shells could
+#   have their exact-target hard recovery suppressed forever with:
+#       hard recovery suppressed; peer nokaC auth incident (face lock)
+# - Authoritative Face Lock and account ban/moderation now hold ONLY that exact package.
+# - Healthy/stuck/closed sibling clones continue normal Hatcher/Market recovery and reopen.
+# - Peer-wide short safety suppression remains only for active transient challenge work:
+#   current CAPTCHA/529/verification UI and a running solver/auth job.
+# - The selected package still performs its own direct moderation/API + exact Account Locked check
+#   before any PID stop/open, so removing peer Face Lock suppression does not weaken target safety.
+#
+# V4.81.80 — REAL EXOTIC MASTER INSTALLER
+# - FIX: Option 17 was still prompting for /Download/config.zip and treating exotic_master.zip
+#   as a generic Workspace ZIP. exotic_master.zip is a template bundle, not a ready Workspace tree.
+# - Option 17 -> 1 now auto-finds the newest exotic_master*.zip in /storage/emulated/0/Download
+#   (with /sdcard/Download and /storage/emulated/0 fallback) and installs it to the selected
+#   packages' CURRENT executor Workspace(s).
+# - Each selected package's live Roblox UID is resolved from its own cookie/API (cached UID fallback).
+# - groups.json decides the sender config:
+#       Hatching UID -> file1_hatching.json (Divine -> Market targets)
+#       Market UID   -> file1_market.json   (Trash -> Hatching targets)
+#       Other UID    -> file1_default.json
+# - Master shared templates are expanded per UID:
+#       file2.json       -> <UID>file2.json
+#       filesession.json -> <UID>filesession.json
+#       gag2.json        -> <UID>gag2.json (when present)
+#   under Workspace/exotichub99/.
+# - Existing per-UID files are backed up before overwrite.
+# - Generic Workspace ZIP import is preserved as Option 17 -> 2.
+#
+# V4.81.79 — OPTION 17 USES CURRENT EXECUTOR WORKSPACE
+# - FIX: Workspace ZIP Tools were still hardcoded to /Delta/Workspace even when
+#   the selected package was configured for Arceus X Global, Arceus per-clone,
+#   or a custom global executor path.
+# - Option 17 now resolves the Workspace from each selected package's CURRENT
+#   executor configuration/state path (same source of truth used by Option 20).
+# - Shared/global paths are automatically deduplicated; per-clone executor
+#   Workspaces are handled separately.
+# - Import writes the ZIP to every selected unique current Workspace and backs
+#   up overwritten files per destination first.
+# - Export creates one ZIP per selected unique current Workspace.
+# - Legacy import_workspace_zip_to_delta()/export_delta_workspace_zip() remain
+#   for compatibility, but the interactive Option 17 no longer forces Delta.
+#
+# V4.81.78 — RESTORE HIDDEN MAIN-MENU OPTIONS 16/17/18
+# - FIX: Main dispatch handlers for Options 16, 17, and 18 still existed, but their entries
+#   were accidentally missing from MAIN_MENU_ITEMS. read_menu_choice() therefore rejected
+#   those numbers before the handlers could run.
+# - Restore 16 Layout / detector tools.
+# - Restore 17 Workspace ZIP / EXO config tools.
+# - Restore 18 APK download / install tools.
+# - No Workspace ZIP, EXO groups, Face Lock, solver, PID, or recovery behavior is changed.
+#
+# V4.81.77 — PROACTIVE LOADING MODERATION API WATCH
+# - V4.81.76 restored authenticated Face Lock source=5/status=2, but the direct moderation API was still
+#   primarily reached at queued recovery/open boundaries. A genuinely locked/banned clone could therefore
+#   sit in Loading/HTTP-error state until the recovery timer expired.
+# - ALIVE + no clean/fresh post-open state now starts a NONBLOCKING package-local moderation API check
+#   immediately, then at a throttled interval (default 5m) while it remains unhealthy.
+# - A completed API Face Lock/Ban result updates the dashboard to Face Lock/Banned and holds only that package.
+# - Before a confirmed current non-529 disconnect is allowed to become Kicked, NOMO performs one throttled
+#   synchronous package-local moderation check. API Face Lock/Ban outranks the kick before any recovery queue.
+# - Existing direct moderation check before route/PID/solver/open remains the final destructive safety boundary.
+# - Healthy siblings are never stopped or held because another package is Face Locked/Banned.
+#
+# V4.81.76 — RESTORE AUTH FACE-LOCK + EXO GROUP IMPORT GUARD
+# - Restore Roblox's authenticated moderation restriction source=5 + moderationStatus=2 as package-local
+#   authoritative Face Lock evidence. Later testing isolated the major false-lock cascade to stale/cross-clone
+#   UI evidence; disabling this authenticated signature caused a genuinely locked clone to be treated as Kicked.
+# - The direct moderation guard still runs before ANY route/PID/solver/open intent, so a confirmed Face Lock
+#   cannot be restarted as a kick and cannot disturb healthy sibling App Cloner tasks.
+# - Face Lock evidence source is recorded as api_restriction_5_2 for diagnostics.
+# - Option 17 Workspace ZIP import now recognizes EXO master groups.json and prints Hatching/Market/Ungrouped counts.
+# - If hatchingAuto=true produced the exact complement all-market (e.g. 139 total - 28 market = 111 hatching),
+#   NOMO flags it as AUTO-COMPLEMENT and requires an explicit unsafe-import confirmation instead of silently
+#   installing a bad group map.
+# - NOMO does not guess which UIDs belong to the real Hatching group.
+#
+# V4.81.75 — RESTORE BACKGROUND STUCK CAPTCHA SOLVER
+# - V4.81.66/.70 moved Hatcher/Market fresh verification out of wait_until_fresh_after_open() so the
+#   dashboard would no longer freeze for minutes. That also accidentally bypassed the old ~3m
+#   post-open CAPTCHA provider probe that lived inside the synchronous wait loop.
+# - Restore that probe as a package-local background watchdog: an ALIVE clone with no clean fresh state
+#   for solver_probe_after_seconds (default 180s) gets one direct provider check for that stuck incident.
+# - This background solver probe is NON-DESTRUCTIVE: no PID stop, no cache clear, no route/open.
+# - A confirmed Face Lock on one peer does NOT suppress another package's solver-only probe. Peer-auth
+#   protection still blocks destructive sibling hard recovery while its safety condition applies.
+# - The background probe explicitly calls the provider even when Roblox base auth is valid, matching
+#   Manual Solver Test behavior; this catches invisible join CAPTCHAs that UI/Lua cannot see.
+# - One probe per stuck incident/open generation + existing >=10m provider submit cooldown prevents spam.
+# - A clean fresh heartbeat resets the package-local stuck-probe incident.
+#
+# V4.81.74 — CURRENT DISCONNECT ONLY + STRICT OPTION-16 UI ISOLATION
+# - Hours-old disconnect/267 fields in stale state.json are no longer treated as CURRENT kick popups.
+# - Android auth/disconnect text uses the exact saved Option-16 rectangle as the authoritative clone boundary.
+# - Shared/App-Cloner package-name text is no longer unioned across clone cells when a saved rectangle exists.
+# - Adds Recovery Tools option 9 to persist one user-confirmed Face Lock package across transient HTTP/kick/loading UI.
+#
+# V4.81.73 — NUMERIC MODERATION RESTRICTION IS NOT FACE-LOCK PROOF
+# - Roblox moderation restriction source=5 + moderationStatus=2 is no longer sufficient by itself to create
+#   FACE LOCK HOLD. Multiple normal accounts can expose that numeric restriction shape, so treating it as
+#   Account Locked caused pool-wide false face-locks.
+# - The numeric restriction remains diagnostic/advisory. It becomes Face Lock only when the same API payload
+#   contains explicit Account Locked / suspicious-activity / unlock-account wording.
+# - Exact package-scoped Account Locked UI text remains authoritative.
+# - Old V4.81.58-.72 API-numeric Face Lock latches self-clear unless actual explicit lock wording is retained.
+# - Activity now names the authoritative source when Face Lock is created.
+#
+# V4.81.72 — LEGACY/GENERIC FACE-LOCK LATCH SELF-HEAL
+# - V4.81.71 only cleared Face Lock runtime entries that still contained the original visual-panel marker.
+#   Older runtime.json entries can retain only generic face_lock / face_lock_detected fields, so they still
+#   suppressed every sibling even when no clone currently has Account Locked.
+# - A persisted Face Lock is now authoritative only when runtime retains strong Account Locked text or a direct
+#   Roblox moderation/API face_lock result. Bare/generic/visual-only legacy Face Lock latches self-clear.
+# - Peer-auth suppression also ignores generic Face Lock state unless that strong evidence exists.
+# - The final destructive boundary still performs the direct moderation API + exact Account Locked UI checks,
+#   so a real lock is re-established before any PID stop.
+#
+# V4.81.71 — VISUAL FACE-LOCK IS ADVISORY, NEVER AUTHORITATIVE
+# - Screenshot-only Face Lock candidates no longer create manual holds, peer-auth suppression, or hard-open deferrals.
+# - Only exact package-scoped Account Locked text or Roblox moderation/API proof may create a real Face Lock hold.
+# - Existing V4.81.69/V4.81.70 visual-only Face Lock latches are automatically cleared package-locally.
+# - Grow Offline/hourglass/loading overlays can therefore no longer freeze the entire Hatcher/Market recovery pool.
+# - Real Account Locked / moderation / 529 / CAPTCHA protections remain unchanged.
+#
+# V4.81.70 — NONBLOCKING MARKET CACHE RECOVERY QUEUE
+# - Market combined-stuck recovery no longer monopolizes the single-flight queue while waiting minutes for a
+#   fresh post-open heartbeat. After exact-target PID stop -> forced Clear Cache -> Market open, verification is
+#   package-local/backgrounded and the queue immediately continues to the next clone.
+# - Existing post-open grace + Market incident cooldown still prevent rapid PID/cache loops. A fresh clean Market
+#   state resets the incident normally; a clone that remains stuck can recover again after the package cooldown.
+# - Pending legacy Market hard items from older runtime.json generations (market alive old/no-state or the old
+#   homepage/no-state hard retry) are upgraded at execution time into the combined Market Clear Cache generation,
+#   unless they belong to manual/solver/auth/disconnect/AutoExec/Exotic recovery.
+# - This preserves the package-only exact-PID rule, peer-auth safety, and all Face Lock/Account Locked protections.
+#
+# V4.81.69 — DISCONNECT OUTRANKS VISUAL FACE-LOCK FALSE POSITIVES
+# - A current package-scoped Roblox kick/disconnect popup (267/288/524/etc.) now outranks screenshot-only
+#   Face Lock/CAPTCHA heuristics. The visual Account-Locked detector is skipped while that strong disconnect is
+#   visible, so a normal gray Disconnected modal cannot become a false FACE LOCK HOLD.
+# - If an earlier screenshot-only Face Lock hold is still latched for that same package, a current non-529
+#   disconnect clears only that visual-origin hold and its peer-auth suppression. Direct Account Locked text,
+#   moderation API source=5/status=2, bans, and real 529/verification evidence remain authoritative.
+# - The queued HARD boundary performs the same precedence check before the strong-auth discard and again before
+#   visual auth checks, so an Error 267 kick can reach its exact-PID recovery instead of being discarded as auth.
+#
+# V4.81.68 — MARKET PEER-AUTH QUEUE FIX
+# - Market 5m stuck recoveries no longer downgrade an ALIVE stuck clone into a sticky peer-auth route-only
+#   generation while another Noka clone is running solver/auth protection. That route-only metadata blocked the
+#   later exact-PID + Clear Cache upgrade and could leave a genuinely stuck Market clone sitting on Next forever.
+# - During any peer auth/solver safety window, the Market combined-stuck path now simply waits package-locally.
+#   Once the peer blocker clears, the same >=5m stale/no-state clone queues its normal exact-target PID stop, forced
+#   Clear Cache, and Market reopen. Confirmed face-lock/Account Locked protection is not weakened.
+# - On upgrade from V4.81.67, any still-pending peer-auth safe-route item for that stuck Market package is removed
+#   before waiting, so old runtime queue metadata cannot keep suppressing the cache recovery after restart.
+#
+# V4.81.67 — MARKET 5M STUCK CACHE RECOVERY + VALID-TS MARKET AGE
+# - Market now gets the package-scoped equivalent of the proven Hatcher stuck repair. When the actual Market
+#   Roblox session has a clean-but-stale valid timestamp for >=5m, or stays ALIVE with no state for >=5m, NOMO
+#   runs one solver/auth safety preflight, exact-target PID stop, forced Android Clear Cache, then reopens the
+#   normal Market route. Market never regenerates a private-server link because Trade World does not use one.
+# - Market no longer discards a real 24h/146h/etc. state merely because it crosses the historical 24h ceiling.
+#   A plausible Unix `ts` is authoritative; only the missing/broken `ts=0` -> `999999s` (~277h) sentinel remains
+#   invalid and cannot drive a destructive recovery.
+# - The Market combined-stuck generation has no automatic route/hard fallback chain after its one cache repair.
+#   If it still cannot produce fresh state, a package-local cooldown prevents rapid cache/PID loops; a clean fresh
+#   heartbeat resets the incident so a later independent 5m stall can recover normally.
+# - Existing face-lock/Account Locked/moderation/CAPTCHA gates remain authoritative. Market AutoExec script-only
+#   failures still use the existing loader self-heal path and are NOT converted into Android PID/cache recovery.
+#
+# V4.81.66 — VALID-TS STALE RECOVERY + NONBLOCKING HATCHER FRESH WAIT
+# - Hatcher no longer treats every state older than 24h as invalid. A real Unix `ts` is now authoritative: any
+#   clean stale state at/after the 5-minute recovery threshold remains eligible even at 24h/146h/etc. The historic
+#   `999999s` (~277h) missing/broken-timestamp sentinel is still rejected because its `ts` is absent/invalid.
+# - Automatic Hatcher opens no longer hold the whole watchdog inside the old synchronous 240s fresh-state wait.
+#   NOMO records a package-local background fresh deadline, releases the single-flight lock immediately, redraws
+#   uptime/checks normally, and keeps checking the other clones every watchdog cycle.
+# - While that background deadline is active, the old-state watchdog cannot race/upgrade the same package. A fresh
+#   post-open state clears the pending incident; if five minutes pass with no fresh state, the normal package-scoped
+#   5m recovery is queued (solver -> refreshed PS -> exact PID -> Clear Cache -> one reopen).
+# - Manual Option 6, explicit solver-result recovery, disconnect recovery, auth/manual opens, and Booster routing keep
+#   their existing synchronous verification semantics; only ordinary automatic Hatcher watchdog opens are backgrounded.
+#
+# V4.81.65 — COMBINED 5M STUCK RECOVERY (NEW PS CODE + CACHE + EXACT PID)
+# - A real Hatcher 5-minute ALIVE old/no-state incident is now one atomic recovery generation: one solver
+#   preflight (when the provider gate allows it), refresh that package's owned private-server join code, exact-target
+#   PID stop, forced Android CLEAR CACHE, then one launch. Cache cleanup bypasses the normal cache toggle/cooldown
+#   only for this tagged stuck generation; Clear Data / plain `pm clear <package>` remains forbidden.
+# - The stuck generation does not consume recent NO_CAPTCHA trust and explicitly permits the one provider probe even
+#   when Roblox authentication is otherwise valid. Ordinary opens keep the existing challenge-only/NO_CAPTCHA trust.
+# - Provider-only INVALID/FLAGGED wording is no longer enough to strand the stuck clone. NOMO re-checks the live
+#   package cookie against Roblox: valid auth ignores the provider claim and continues the combined recovery; Roblox-
+#   confirmed invalid/restricted auth is held; a real Roblox challenge or inconclusive verification is deferred safely.
+# - Private-server refresh validates package ownership and root place before saving the new code. Refresh failure is
+#   non-destructive to sibling clones and falls back to the already-saved route while still attempting package cache
+#   recovery; owner/place mismatch blocks the combined open. Existing moderation/529/Account-Locked final gates remain.
+#
+# V4.81.64 — ROUTE-ONLY HARD-FALLBACK + AGE-HOLD MIGRATION SAFETY
+# - `no_hard_fallback` is now a first-class immutable queue contract: any queued soft/route generation carrying it
+#   cannot be upgraded in-place to hard/hard_force by a later duplicate watchdog/recovery item; safety metadata is
+#   sticky even when a safe route merges into an already-pending equal-priority route.
+# - Route/open failure and terminal soft-fallback branches honor `no_hard_fallback` before queueing any hard retry;
+#   DEAD recovery, when appropriate, must arrive later as a new watchdog generation rather than mutating the safe route.
+# - The V4.81.63 age/access migration now clears runtime state only when manual_login_reason is exactly age_access_gate,
+#   clears captcha_hold.json only when that file itself contains the obsolete age hold, and never calls the generic
+#   manual-login clearer that also wipes face-lock runtime. Stale detail/note text cannot erase a newer real auth hold.
+#
+# V4.81.63 — CLEAR OBSOLETE V4.81.61 AGE-HOLD STATE
+# - V4.81.62 stopped treating the Roblox age/access banner as a blocker, but a package that was already seen by
+#   V4.81.61 could keep its persisted manual_login_reason=age_access_gate and captcha_hold.json entry for up to an
+#   hour. That ghost hold could consume/drop the new peer-auth safe route before Android ever received the intent.
+# - Package health now migrates that one obsolete hold in-place: only age_access_gate / the V4.81.61 AGE / ACCESS
+#   note is cleared. Real face_lock, CAPTCHA/529, parental/account restriction, and ban/moderation holds are untouched.
+# - Clearing the obsolete hold also resets the peer-auth safe-route cooldown so the unrestricted package can queue
+#   and execute its route immediately on the same Option-1 run. V4.81.60-.62 Face Lock API/peer-hard safety stays intact.
+#
+# V4.81.62 — AGE / ACCESS BANNER FALSE-POSITIVE REVERT
+# - Reverts V4.81.61 after live proof showed the Roblox "Access to popular games has changed / check your age /
+#   Unlock" panel does NOT prevent this client from joining a game. Those age/access banner phrases are now
+#   informational only: they never create a manual/auth hold, never call the solver, never create peer-auth hold,
+#   and never suppress normal route/recovery.
+# - The V4.81.61 main-loop AGE / ACCESS GATE early-return is removed completely.
+# - Generic UI challenge detection also ignores the age-banner phrases globally so older/manual route paths cannot
+#   reintroduce the same false positive. Explicit parental/account restriction text remains a manual join block.
+# - V4.81.60 package-local Face Lock/Ban moderation ordering and safe peer-route rules remain unchanged.
+#
+# V4.81.60 — PACKAGE-LOCAL AUTH CLASSIFICATION + SAFE PEER ROUTE
+# - A peer Noka face-lock/ban no longer short-circuits another package before that package gets its own direct
+#   moderation API classification. A second face-locked account can therefore become FACE LOCK HOLD independently.
+# - Peer auth safety now suppresses only destructive ALIVE stale/no-state hard recovery. After its own moderation
+#   check is clear/unknown, an ALIVE sibling may receive a bounded route-only recovery so a hidden/closed App Cloner
+#   task can be brought back without PID-stop. Confirmed DEAD crash recovery remains unchanged and never waits on a peer.
+# - Peer-auth safe routes are immutable route-only generations and cannot be upgraded later to hard_force.
+#
+# V4.81.59 — MODERATION-FIRST OPEN GATE
+# - Every queued Roblox open/route now runs a package-scoped direct Not Approved moderation guard BEFORE any
+#   route intent, solver/provider preflight, Android PID decision, or legacy API bypass. A known ban payload or
+#   the captured Account-Locked restriction source=5/moderationStatus=2 immediately holds that package.
+# - Manual Option 6 may still bypass the solver/provider preflight for its ALIVE Noka route-only probe, but it can
+#   no longer bypass the direct moderation guard. Banned/face-locked accounts therefore never receive the probe.
+# - The legacy API precheck now recognizes account-locked/face-lock/banned/terminated restriction detail as a
+#   moderation hold too. Direct restriction proof cancels duplicate queued opens before any PID-stop.
+# - Solver ordering is now explicit: moderation guard first; only unrestricted/unknown sessions can reach CAPTCHA
+#   challenge handling. Direct face-lock/moderation proof is never submitted to the solver provider.
+#
+# V4.81.58 — DIRECT FACE-LOCK RESTRICTION API
+# - Roblox's Not Approved endpoint can return a restriction-only payload for Account Locked / face-lock instead of
+#   the ban-style punishedUserId payload. The captured known-safe signature is restriction.source=5 plus
+#   moderationStatus=2, with startTime/endTime metadata. NOMO now treats that exact schema as FACE LOCK HOLD.
+# - The restriction signal is non-solver and non-destructive: no PID-stop, no hard rejoin, and existing peer ALIVE
+#   hard suppression remains active. Manual Option 6 may still send its immutable route-only probe when explicitly
+#   requested, so native 529 can be exposed without turning the hold into a destructive recovery.
+# - Unknown restriction source/status values remain UNKNOWN; NOMO does not invent meanings for undocumented numeric
+#   values. Ban-style punishedUserId/intervention payload handling from V4.81.57 remains unchanged.
+#
+# V4.81.57 — DIRECT ROBLOX MODERATION API GATE
+# - After the authenticated-user cookie check succeeds, NOMO now queries Roblox's own Not Approved moderation
+#   endpoint (usermoderation.roblox.com/v2/not-approved) before relying on the website redirect heuristic.
+# - A moderation response is accepted only when it has strong punishment identity (matching punishedUserId plus an
+#   intervention/punishment/message field). The hold records the punishment type and begin/end dates when present.
+# - Direct moderation proof is a non-solver AUTH/MODERATION hold: no PID-stop, no hard rejoin, and V4.81.54 peer
+#   ALIVE-hard suppression remains active. /home -> /not-approved stays as fallback; Account Locked/529 remain the
+#   package-scoped face-lock/CAPTCHA path. Network errors, malformed JSON, user-id mismatch, or ambiguous payloads
+#   stay UNKNOWN/non-destructive and never become a false ban.
+#
+# V4.81.56 — OPTION 6 AUTH-PROBE + ROUTE-ONLY QUEUE LOCK
+# - Manual Option 6 on an already-ALIVE Noka is allowed to send exactly the safe task-reuse route even when a
+#   manual/API-cookie hold exists. The route bypasses API/provider preflight only for that non-destructive probe,
+#   so Account Locked can reliably expose native 529 for package-scoped detection without any PID-stop.
+# - An ALIVE-Noka route-only generation (Option 6, Exotic, or Market) can no longer be upgraded in-place to
+#   hard_force by a later duplicate old-state/no-state watchdog item. A later genuinely DEAD cycle may queue its
+#   own crash recovery after the route generation is gone.
+# - Strong auth evidence (Account Locked, 529/verification, CAPTCHA, /not-approved moderation, banned/terminated)
+#   now survives stale/invalid-cookie API checks. API-valid/invalid alone cannot clear a stronger visible/auth hold;
+#   only a genuinely fresh clean in-game state or explicit recovery clears it. Already-queued HARD items for a held
+#   package are discarded before any PID-stop, while CAPTCHA_SUCCESS auth-result recovery remains allowed.
+#
+# V4.81.55 — /NOT-APPROVED WEB-SESSION AUTH GATE
+# - A valid Roblox cookie is no longer treated as proof that the account is usable. Before risky recovery, NOMO
+#   also checks the authenticated website route: a session that lands on /not-approved is held immediately as an
+#   account restriction/moderation signal, before any PID-stop. This catches locked/moderated sessions even when
+#   App Cloner hides Account Locked/529 text from uiautomator.
+# - /not-approved is intentionally classified only as AUTH/MODERATION RESTRICTED; it does not guess whether the
+#   exact cause is face-lock, temporary moderation, parental/daily-limit restriction, or termination. The existing
+#   package-scoped Account Locked / 529 / banned visual chain remains authoritative for the specific reason.
+# - Website-route probing is package-cookie scoped and shares the existing API precheck cooldown/backoff, so it is
+#   not polled every dashboard tick. Network errors or unrelated redirects are non-destructive/unknown, never bans.
+#
+# V4.81.54 — 529 VISUAL AUTH CHAIN + PEER HARD-SAFETY GATE
+# - A previously observed Account Locked/face-lock incident now remains authoritative when a safe route exposes
+#   Roblox's native Join Error wrapper but App Cloner hides its text from uiautomator. A strict per-Option-16-cell
+#   dark Join-Error modal detector supplies the missing visual fallback; it is promoted to 529 auth only when the
+#   same package already has face-lock/auth context, while exact text 529 remains authoritative without a hint.
+# - Visible Account Locked text is accepted immediately as face-lock; explicit banned/terminated/moderated text is
+#   held as account-banned and is never sent to the CAPTCHA provider. Existing API moderation checks remain a
+#   supplemental signal only.
+# - NO_CAPTCHA while the 529/auth wrapper remains visible now becomes CAPTCHA/FACE-LOCK HOLD in-place instead of
+#   clearing the incident. CAPTCHA_SUCCESS may queue one safe task-reuse route retry; it never PID-stops Noka.
+# - While any Noka package has an active CAPTCHA/529/face-lock/banned incident, speculative HARD recovery of other
+#   ALIVE Noka packages is deferred. Confirmed DEAD crash/start recovery remains allowed. The execution gate also
+#   catches already-queued hard items, preventing sibling floating-window collapse during an auth incident.
+#
+# V4.81.53 — AUTH-HOLD FINAL GATE + RECT-SCOPED 529
+# - App Cloner may expose Error 529 / disconnect accessibility nodes under Roblox's shared/original package.
+#   Auth/disconnect checks now supplement exact-package text only with nodes physically inside that clone's saved
+#   Option 16 rectangle, so a visible 529/288/524 cannot be missed merely because the package attribute is wrong.
+# - Every queued HARD recovery performs one last package-scoped auth/Account-Locked check immediately before any
+#   PID-stop. A confirmed 529/verification is handed to the existing one-shot solver/hold path in-place; a visual
+#   Account-Locked signal cancels the destructive open and holds only that package. UNKNOWN still defers.
+# - Market failure UI now checks the active loader revision. An already-running rev<8 session is shown as
+#   "rev8 staged; self-heal after next real restart" instead of pretending the new in-place self-heal is active.
+# - Existing cookie/API moderation probe also recognizes explicit locked/suspicious/terminated moderation text when
+#   Roblox returns it. API-valid alone is never treated as proof that the visible client is unlocked.
+#
+# V4.81.52 — MARKET AUTOEXEC PROOF + IN-PLACE SELF-HEAL
+# - Fixes V4.81.51 test finding: a fresh normal state no longer proves Market AutoExec recovered.
+#   Recovery completion now also requires the current Trade World JobId marker to return MARKET_RUNNING.
+# - ALIVE Market-script failures no longer send a route/deep-link retry (that does not rerun AutoExec).
+#   They wait for the installed Market loader's bounded in-place self-heal instead; no PID-stop is used.
+# - The Market loader retries a runtime failure up to 3 times with 30-second spacing and writes a local
+#   MARKET_RUNNING heartbeat every 60 seconds, so stale/forced failure markers self-correct without network spam.
+# - DEAD Market targets still get one normal exact-PID crash/start recovery, with no second hard fallback;
+#   UNKNOWN/manual-auth states defer. Option 6 and the Exotic key flow are unchanged.
+#
+# V4.81.51 — AUDIT BATCH: MARKET AUTOEXEC + EXOTIC BACKEND + WRITER VERIFY
+# - Market runtime markers are now consumed by the Python watchdog instead of write-only telemetry.
+#   A current Trade World session with missing/stuck/failed NOMO Market AutoExec gets one safe recovery
+#   generation per Market source identity; ALIVE Noka stays route-only with no PID-stop hard fallback.
+# - Cloudflare Hatcher/Booster reporting now treats a confirmed current-server Exotic failure as
+#   non-reportable state, preserving the last-good backend route instead of advertising a broken clone online.
+# - Writer cloud verification is independent from generation/upload retry waits. A same-key early-renewal
+#   backoff no longer suppresses the scheduled second-writer verification READ.
+# - Option 6 behavior, Exotic 4-hour renewal, 10-minute reader cadence, and rate-limit backoffs are unchanged.
+#
+# V4.81.50 — EXOTIC KEY MENU LIVE REFRESH
+# - Exotic Key Manager no longer blocks forever on input() with a frozen status snapshot.
+# - While the menu is open it redraws about every 2 seconds and continues running the normal
+#   Exotic manager tick, so scheduled writer verify/generate and reader sync work are not paused.
+# - Actual Cloudflare/key traffic keeps the existing manager throttles and due-time checks; the
+#   live UI refresh itself does not bypass reader cadence, verification cadence, or backoff.
+# - Menu choices still use the same numbered actions; this is UI/control-loop behavior only.
+#
+# V4.81.49 — EXOTIC EXPIRY GAP + SELF-RECOVERY
+# - Writer renewal now starts 4 hours before the 24-hour Exotic key expiry instead of only 15 minutes before;
+#   existing default-15m schedules migrate in place, while custom refresh buffers are preserved.
+# - Reader devices keep the proven 10-minute Cloudflare cadence. A slow Writer therefore gets a much larger
+#   safety window without creating extra steady-state Worker traffic on every reader. Early renewal only advances
+#   expiry when Exotic returns a different key; the same token is treated as "not renewed yet" and retried later.
+# - Current-server Exotic failures (missing key/status, download/compile/source/runtime failure, or a stuck loader)
+#   now trigger one safe target-only reload attempt for the current key instead of only changing the dashboard row.
+# - ALIVE Noka/App-Cloner Exotic recovery is route-only with the same Home-aware retry safety: no PID-stop hard
+#   fallback while the clone remains ALIVE. DEAD uses normal exact-PID crash/start recovery; UNKNOWN defers.
+# - If that same key fails again, NOMO waits instead of looping. When a reader receives a different shared key,
+#   the key fingerprint changes and NOMO automatically retries so AutoExec can actually start Exotic with it.
+# - V4.81.48 experimental Writer watchdog was not adopted and is intentionally not part of this build.
+#
+# V4.81.47 — OPTION 6 MARKET HOME RETRY FIX
+# - Option 6 ALIVE-Noka route generations now run the same rect-scoped Roblox Home watcher for Market
+#   as Hatcher/Booster; the watcher is keyed to the safe route-only generation, not the destination role.
+# - A continuously visible Home screen ends that route attempt after the configured 45s and drains the next
+#   safe route retry, up to the existing 3-attempt limit. No PID-stop fallback is allowed while Noka stays ALIVE.
+# - Option 6 post-check now treats the Home detector as mandatory truth and can use the current generation's
+#   recent rect-scoped Home observation if a final uiautomator refresh is temporarily unavailable.
+# - Existing exact-PID DEAD recovery, sibling verification, solver/CAPTCHA policy, and normal Option 1 behavior
+#   are unchanged.
+#
+# V4.81.46 — OPTION 6 RECT-SCOPED HOME DETECTOR
+# - App Cloner can expose Roblox UI nodes under a shared/original Android package name, so package-name-only
+#   uiautomator scoping can miss a visibly obvious Roblox Home screen. Home detection now falls back to UI
+#   node bounds inside the exact Option 16 saved rectangle for the selected clone.
+# - Keeps the existing strict Home signature (Search + Home + navigation cluster) and V4.81.45's route-only
+#   safety; this patch changes observation only, not Android launch/recovery behavior.
+#
+# V4.81.45 — OPTION 6 HOME-AWARE ROUTE RETRY
+# - Keeps V4.81.44's ALIVE-Noka route-only safety: no PID-stop hard fallback while the selected Noka clone lives.
+# - A package-scoped Roblox Home screen continuously visible for 45s ends that route attempt early instead of
+#   burning the full 240s soft-hop wait. Option 6 then tries the next safe route attempt.
+# - Bounds the manual generation to 3 total route attempts by default. Loading/joining screens still receive the
+#   normal longer wait; only a confidently visible Roblox Home page gets the early retry.
+#
+# V4.81.43 — OPTION 6 OPTION-1 ROUTE-FIRST RECOVERY
+# - Option 6 is again an explicit operator force-reopen: selected packages hard-reopen once regardless
+#   of healthy/Home/CAPTCHA/face-lock/manual-hold status, while still using exact-PID sibling safety.
+# - Market Option 6 stages the newest validated Market source first, then reopens the selected clone so
+#   AutoExec actually re-executes the staged/current Market script immediately.
+# - Manual Option 6 supersedes that package's old queued recovery/solver generation and clears stale
+#   auth/CAPTCHA holds; after the one hard open, the normal Option 1 Home/no-state recovery chain owns retries.
+# - The old 5-minute repeat restriction is replaced by a short accidental double-submit debounce only.
+#
+# V4.81.41 — MARKET SAFE REFRESH / MULTI-SOURCE LOADER GUARD
+# - Market Option 6 no longer hard-restarts a healthy Noka/App Cloner clone. It stages the
+#   latest validated Market source in Workspace and leaves the healthy Android task untouched.
+# - Dead/Home/stale Market targets still enter the normal Option 1 recovery queue.
+# - The Market AutoExec loader now tries raw GitHub, jsDelivr, a Termux-staged candidate,
+#   then the per-UID last-good cache. Only a source that compiles and runs is promoted.
+# - Runtime markers expose the selected Market source and remote failure detail.
+#
+# V4.81.40 — MARKET 773 TELEPORT OWNERSHIP GUARD
+# - Delta-key panel capture never launcher-foregrounds a Noka/App Cloner package. It only
+#   operates when that clone is already visibly present in its saved floating layout; hidden/
+#   ambiguous Noka windows are deferred instead of using `am start -n` on the launcher.
+# - Delta-key capture preserves ALIVE/DEAD/UNKNOWN. UNKNOWN never becomes an auto-open, and an
+#   already-ALIVE clone is never hard-restarted merely because the key panel was not captured.
+# - Core WebView cookie extraction uses a package/process/thread/nonce-specific temporary SQLite
+#   copy, so concurrent reads of the same clone cannot overwrite/delete each other's temp DB.
+#
+# V4.81.38 — FINAL PID TRUTH CLEANUP
+# - Booster Hatcher startup preserves ALIVE/DEAD/UNKNOWN; an unavailable Android ps check
+#   defers startup instead of queueing a recovery as though the clone were dead.
+# - Non-Noka Booster second-intent routing also fails closed on UNKNOWN process state instead of
+#   launching during an ambiguous liveness check.
+# - Hatcher backend reporting no longer performs redundant per-profile process queries for the
+#   removed transition system, reducing root/ps churn without changing report semantics.
+#
+# V4.81.37 — OPTION 6 OPTION-1 RECOVERY PATH
+# - Option 6 keeps one initial manual hard restart, but after that it uses the exact normal
+#   Option 1 post-open recovery chain: wait for fresh state, then in-place route retries before
+#   the standard delayed hard fallback. It no longer stops after the first Home/no-state result.
+# - Option 6 resets only the current recovery generation's Home/join-fail counters before queueing
+#   so an old failed generation cannot jump directly to another hard restart.
+# - The 5-minute per-package repeat guard remains as a safety belt, but a normal Option 6 call now
+#   drains the same recovery queue until the selected package reaches the same terminal outcome as Option 1.
+#
+# V4.81.36 — OPTION 6 ROBLOX-ACTIVITY TRUTH GUARD
+# - Option 6 post-check no longer treats a surviving Noka bubble/process as OPEN OK.
+# - Repeat-guarded/manual queue-skipped requests are surfaced explicitly instead of being masked by the bubble PID.
+# - Verification distinguishes Roblox Home, bubble-only/no ActivityRecord, activity-open/loading, and fresh in-game state.
+#
+# V4.81.35 — OPTION 6 SINGLE-ATTEMPT SAFETY GUARD
+# - Option 6 never sends the legacy 8-second route nudge after a manual hard restart.
+# - Option 6 manual items are single-attempt only: Home/no-state does not queue an immediate
+#   route/hard fallback inside the same menu action; the normal Option 1 watchdog retries later.
+# - A successful Option 6 restart arms a 5-minute per-package repeat guard so pressing Option 6
+#   again cannot rapidly relaunch the same App Cloner task and disturb sibling floating clones.
+#
+# V4.81.34 — STATE READ / COOKIE TEMP / QUEUE TRI-STATE GUARD
+# - State JSON reads tolerate a concurrent Lua rewrite: parse failures are retried briefly before
+#   being surfaced as missing/broken telemetry, preventing one partial write from becoming a recovery signal.
+# - Legacy cookie webhook export uses package/thread-specific temporary SQLite copies instead of the
+#   shared /sdcard/Download/tmp_cookie.db path.
+# - skip_if_alive queue decisions preserve ALIVE/DEAD/UNKNOWN; UNKNOWN is deferred before a hard
+#   recovery item enters the normal open cycle instead of churning as effectively dead.
+#
+# V4.81.33 — LAST-SECOND / SHELL / REJOIN-ONLY DURABILITY GUARD
+# - The final pre-stop healed check is tri-state too: a second Android `ps` failure defers the
+#   queued hard recovery instead of falling through to an exact-PID stop.
+# - The legacy `shell()` helper now has a hard timeout, so cache cleanup / package-list commands
+#   cannot freeze the entire NOMO loop forever if `su`, PackageManager, or `find` wedges.
+# - Rejoin Only runtime uses the same protected JSON + last-good recovery used by critical local
+#   state. Corruption no longer silently resets its cooldown/open history.
+#
+# V4.81.32 — FINAL ROUTING TRI-STATE GUARD
+# - Final open_target routing preserves ALIVE/DEAD/UNKNOWN; UNKNOWN emits no stop/open.
+# - Home/no-state retry escalation defers on UNKNOWN instead of jumping toward hard recovery.
+# - Invalid-cookie API precheck defers manual-auth holds when process liveness is UNKNOWN.
+# - Cloudflare Hatcher reporter refuses stale/invalid/challenge/Home-hidden-heartbeat state as an online update; last-good backend records are preserved instead.
+# - Rejoin Only uses ALIVE/DEAD/UNKNOWN process state, including the last-second action recheck, so Android ps failures never become crash opens.
+# - Noka/App Cloner packages skip rapid second soft intents and Delta cold-start launcher/second-deeplink tricks; normal later retry paths remain.
+#
+# V4.81.29 — SESSION RUNTIME TRUTH GUARD
+# - Bubble-only classification no longer trusts dumpsys window visibility. Only a confirmed
+#   NO_ACTIVITY result can fast-track the special bubble recovery; window dumps remain status-only.
+# - Speculative alive-old-state / alive-no-state / bubble hard recoveries are rechecked immediately
+#   before execution. If the clone healed or the bubble condition disappeared while queued, NOMO
+#   cancels that special hard stop and lets the normal watchdog decide again.
+# - Android uiautomator snapshots use a serialized per-thread temp file that is deleted after read,
+#   and Android UI/window/visual caches are invalidated around app launches so Home/CAPTCHA logic
+#   cannot reuse a pre-launch snapshot against the new Roblox screen.
+#
+# V4.81.27 — BUBBLE PREWARM SAFETY ROLLBACK
+# - Removes the App Cloner launcher/materialize prewarm from every recovery hard-open. Runtime
+#   recovery is restored to the proven safety invariant: exact target PID stop -> sibling verify ->
+#   one plain target deep-link am start. No launcher/monkey action occurs before the stop.
+# - Bubble-only detection/cooldown bypass remains, but it uses the same normal exact-PID hard-open
+#   path as every other recovery. If Roblox lands on Home, NOMO waits for a later ordinary retry
+#   instead of trying extra launcher/route actions that can disturb sibling floating tasks.
+# - Adds a bubble-recovery post-launch sibling PID diagnostic so, if a plain target am start itself
+#   ever makes another clone disappear, the log can prove the loss happened after launch.
+#
+# V4.81.26 — NO ROUTE NUDGE SAFETY HOTFIX
+# - Tightens automatic screenshot-only CAPTCHA detection: a generic white Roblox/Home panel plus a
+#   green avatar/game icon is no longer enough. Color-only CAPTCHA now requires a near-white challenge
+#   panel and a centered green-button signal before confirmations can start the provider.
+# - Automatic 15s/45s bubble route nudges are disabled for App Cloner safety.
+#
+# V4.81.23 — BUBBLE HOME SECOND-INTENT RESCUE
+# - Bubble/minimized shell detection now accepts a stale package with no visible package window even
+#   when App Cloner leaves a ghost ActivityRecord after the floating window is X-closed.
+# - After the target-only exact-PID recovery, NOMO waits briefly and, if no fresh state exists, sends
+#   the same Hatcher private deep link once more in-place. The second intent never PID-stops anything.
+#
+# V4.81.21 — BUBBLE-ONLY HOME RESCUE
+# - Detects the App Cloner/Noka edge case where the clone process/floating bubble is still alive
+#   but Android has no live ActivityRecord for that package after its floating window was closed.
+# - Before an exact-PID hard open of that shell-only target, NOMO materializes that clone's launcher
+#   once, then performs the existing exact-package PID stop and sends the intended game/private link.
+# - Normal visible/in-game clone activities skip this prewarm path; UNKNOWN activity queries fail safe.
+# - No sibling kill, no floating-button cleanup, no am force-stop/killall/pkill, and solver behavior unchanged.
+#
+# V4.81.20 — COOKIE + LUA CACHE DURABILITY
+# - cookie_cache.json now uses lock-protected read/merge/write + last-good recovery, so concurrent
+#   solver/private-server/cookie-tool updates cannot erase another package's cached cookie.
+# - Pet Counter AutoExec uses a per-UID last-good Lua cache and promotes GitHub source only after
+#   successful compile/startup; legacy shared cache remains a one-time compatibility fallback.
+# - Booster AutoExec gets the same per-UID validated last-good behavior. Known old NOMO counter/
+#   booster loaders auto-upgrade safely, with backups stored outside executor AutoExec.
+#
+# V4.81.19 — CRITICAL LOCAL STATE DURABILITY
+# - captcha_hold.json is lock-protected, atomic, and backed by captcha_hold.json.last_good.
+# V4.81.22: confirmed bubble-only shells bypass stale startup/cooldown gates and queue target-only recovery.
+# - exotic_key_state.json and delta_key_runtime.json use last-good recovery and fail closed when
+#   both copies are unreadable.
+#
+# V4.81.18 — EXOTIC WRITER / LAST-GOOD CACHE GUARD
+# - Writer devices periodically verify the cloud key against their local authoritative key.
+#   A mismatch becomes a hard WRITER CONFLICT that blocks automatic generation/upload until
+#   a later verification matches again; explicit manual generation remains available.
+# - Writer Cloudflare READ/test now really performs a verification read even while Writer mode
+#   is active, so a resolved conflict can be cleared without generating a replacement key.
+# - Hatcher AutoExec keeps a per-UID Nomo/exotic_last_good_<UID>.lua and falls back to it when
+#   Exotic's remote auto.lua cannot be downloaded or compiled. Cache replacement happens only
+#   after the downloaded remote chunk executes successfully, so failures cannot poison it.
+#
+# V4.81.17 — TRI-STATE / ALLOWLIST / MARKET CACHE GUARD
+# - Android process liveness is tri-state (ALIVE/DEAD/UNKNOWN) in startup and
+#   watchdog decisions. A failed `ps` query is UNKNOWN and defers recovery instead
+#   of being treated as a dead Roblox clone. Exact-PID stop remains fail-closed.
+# - Private-server allowlist verification distinguishes confirmed missing users from
+#   unavailable verification APIs. A successful PATCH followed by failed verification
+#   is deferred; NOMO never fans out duplicate individual PATCH retries blindly.
+# - Global Arceus Market last-good cache is isolated per Roblox UID and the loader
+#   rejects remote NOMO Market versions older than V17.5 before execution/cache write.
+# - Legacy shared market_last_good.lua is read only as a one-time migration fallback;
+#   validated content is copied into market_last_good_<UID>.lua.
+#
+# V4.81.16 — SOLVER NO-REOPEN GUARD
+# - A visible/Lua-confirmed CAPTCHA is solved against the currently-open clone; NOMO
+#   cancels that package's pending reopen instead of restarting Roblox before solving.
+# - Solver 503/maintenance/SERVER_BUSY retries wait in place and retry the provider
+#   after cooldown; they never queue an exact-PID hard reopen just to retry the solver.
+# - This prevents repeated challenge retries from relaunching one Noka clone and
+#   disturbing sibling floating Roblox tasks on Redfinger/App Cloner.
+# - Crash/dead/stale recovery remains exact-package PID-only and otherwise unchanged.
+#
+# V4.81.15 — DURABILITY GUARD
+# - Healthy Delta key validity checks now run every 5 minutes instead of every 60s.
+# - Within 2 hours of expiry, or after a validity API error, monitoring tightens to 60s.
+# - Pending renewal tickets keep the existing 15s poll cadence for fast completion/rejection.
+# - Existing 60s healthy defaults migrate to the adaptive 300s policy; custom intervals remain configurable.
+# - Delta settings show both the healthy interval and the fixed adaptive near-expiry/error interval.
+#
+# V4.81.12 — BOOSTER CLOUDFLARE PRESERVE GUARD
+# - Market AutoExec now validates GitHub source before execution and keeps a last-good
+#   local cache under the executor Workspace (Nomo/market_last_good.lua).
+# - GitHub/network/validation/compile failures fall back to the last-good Market source
+#   instead of leaving the clone without NOMO Market after a rejoin.
+# - The cache is updated only after the downloaded Market script successfully starts,
+#   so HTTP error pages or broken source can never poison the last-good copy.
+# - Market runtime marker v3 reports market_source=github/cache and cache availability.
+#
+# V4.81.9 — AUTOEXEC BACKUP GUARD
+# - NOMO-owned AutoExec backups/disabled copies are removed from executor folders;
+#   backups now live under NOMO's own backup directory outside AutoExec.
+# - Startup cleans legacy nomo_market_loader / pet-counter / booster .bak/.tmp/disabled
+#   artifacts that Delta may otherwise execute as real AutoExec code.
+# - Market loader revision 3 reports V4.81.9 so old backup loaders cannot overwrite
+#   the runtime marker after a clean restart.
+# - Successful Exotic-reader schedules are migrated/clamped to the 10-minute cadence;
+#   real network/rate-limit backoffs remain untouched.
+#
+# V4.81.8 — STABILITY GUARD
+# - Exotic readers sync every 10 minutes; state updates are serialized/merged.
+# - Exact-PID recovery fails closed when Android PID queries fail.
+# - Sibling PID verification failures abort the target reopen instead of being ignored.
+# - Internal updater/rollback now targets the actual running nomo_rejoin_dev.py.
+# - Exotic writer verifies its published cloud key and warns on possible second-writer mismatch.
+# - Market AutoExec has an explicit loader revision and shared Exotic key repairs stale UID login files.
+#
+# V4.81.7 — BLOCKSOLVE FIRST-CLASS PROVIDER
+# - Adds an explicit BlockSolve provider profile instead of relying on the generic
+#   Winter-compatible adapter by accident. BlockSolve uses POST /join, X-API-Key,
+#   and JSON {cookie, placeId} exactly as documented.
+# - A bare https://blocksolve.site endpoint now resolves to /join automatically;
+#   Winter bare hosts retain /api/captcha/solve compatibility. Exact custom paths
+#   are preserved.
+# - Solver menu now shows detected provider + effective endpoint, making it obvious
+#   which request contract automatic jobs will use.
+# - BlockSolve automatic jobs remain challenge-only; manual package/sample tests
+#   remain explicit direct provider calls.
+# - Provider identity is attached to safe response/runtime diagnostics; API keys and
+#   Roblox cookies are never logged.
+#
+# V4.81.6 — BLOCKSOLVE CHALLENGE-ONLY AUTO MODE
+# - Automatic pre-open no longer submits the provider merely because a real rejoin
+#   is queued. A valid/no-challenge Roblox cookie skips the provider and opens normally.
+# - Inconclusive Roblox precheck also skips blind pre-open submission; the normal
+#   post-open Loading/UI detector remains armed for that generation.
+# - Confirmed package-scoped CAPTCHA/login UI can still submit the provider once,
+#   even when the authenticated-cookie API itself still reports the cookie as valid.
+# - Post-open no-state by itself no longer probes BlockSolve when challenge-only mode
+#   is enabled; a real API/UI challenge signal is required.
+# - Manual Solver Test remains a direct explicit provider call and is unchanged.
+#
+# V4.81.5 — SOLVER FRESH COOKIE PATH
+# - Automatic pre-open solver submissions now refresh .ROBLOSECURITY directly
+#   from the target package WebView DB immediately before a real provider send.
+# - The >=10-minute provider gate is checked before cookie extraction, avoiding
+#   pointless DB copies while a package is still cooling down.
+# - A fresh package cookie is saved back to cookie_cache.json; cached cookie is
+#   used only as a fallback when live extraction is unavailable.
+# - Manual package Solver Test uses the same fresh-cookie helper, eliminating the
+#   old mismatch where manual BlockSolve tests worked but automatic pre-open sent
+#   an older cached cookie.
+# - Solver runtime records cookie source/refresh note only; cookie contents remain
+#   secret and are never logged.
+#
+# V4.81.4 — MARKET RUNTIME MARKER
+# - Market AutoExec now writes Nomo/market_runtime_<UID>.json per account.
+# - Marker records the exact downloaded Market version, load result, JobId,
+#   remote-config source, last/next fetch, refresh interval and active backoff.
+# - Marker updates only on state changes plus a 5-minute heartbeat; it creates no
+#   Cloudflare/Worker traffic and is safe for shared Delta Workspace.
+# - Normal NOMO startup upgrades the known V4.81.x Market/GAG loader automatically;
+#   Option 13 is not required. Unrelated/custom AutoExec files remain untouched.
+#
+# V4.81.3 — SOLVER HARD PROVIDER GATE
+# - Automatic solver submissions now obey the >=10-minute per-package provider
+#   interval even when pre-open uses force=True; force can no longer bypass it.
+# - The gate honors both last-submit and next-submit timestamps and reserves the
+#   provider slot before the background request starts, surviving NOMO restarts.
+# - A rejoin blocked only by provider cooldown still performs its original one
+#   exact-PID recovery without submitting the provider again for that generation.
+# - Post-open challenge probes use the same next-submit-aware cooldown check.
+# - Manual Solver Test remains an explicit manual action and is unchanged.
+#
+# V4.81.2 — EXOTIC KEY MANAGER STATUS UI
+# - Key Manager menu now shows Manager/Reader/Writer state separately.
+# - Writer readiness explicitly reports READY/BLOCKED/RATE-LIMITED/BUSY.
+# - Enabling Writer automatically enables the Key Manager.
+# - Writer secret is shown as MISSING / SET-UNVERIFIED / VERIFIED / REJECTED.
+# - Cloudflare 429/1027 write failures now use the same persistent 6-hour backoff.
+# - Manual writer generation reports clear blocked reasons instead of just disabled.
+#
+# V4.81.1 — EXOTIC LOGIN FORMAT FIX
+# - Existing <UID>_exologin.json files preserve their current type/extra fields;
+#   only token is updated. New/shared login data defaults to type="lootlabs".
+# - Invalid/non-object existing login JSON is left untouched instead of overwritten.
+#
+# V4.81.0 — EXOTIC KEY MANAGER
+# - Integrates the Exotic Hub 24-hour key writer into NOMO; no second Flask/Termux
+#   process is required. Exactly one device is the writer; the others are readers.
+# - Reader devices cache the shared key locally and update UID_exologin.json files;
+#   normal Roblox rejoins no longer call the key Worker.
+# - Writer timing and pending uploads survive NOMO restarts; slow network/key work
+#   runs in a background thread and never blocks the rejoin loop.
+# - Hatcher AutoExec writes per-UID Exotic execution status so failures are visible.
+#
+# V4.80.39 — CLOUDFLARE RATE GUARD
+# - Cloudflare 429 / Error 1027 now starts one persistent 6-hour backend hold
+#   shared by reads and writes on this device. During the hold no Worker request
+#   is sent; local rejoin/routing/state logic continues normally.
+# - Market restock no longer force-bypasses the existing Hatcher read cache when
+#   Cloudflare is active. JSONBin behavior is unchanged.
+# - The Hatcher cache preserves the last good Cloudflare /hatchers payload on
+#   fetch failure and also caches failures, preventing retry spirals.
+# - Cloudflare Hatcher no_state telemetry no longer deletes a good backend record.
+#   disabled/no_server tombstones are sent once per status change, not every minute.
+# - Deferred/rate-limited Hatcher uploads are not marked as successfully reported,
+#   so the pending change is retried after the backend hold expires.
+#
+# V4.58.50 — DELTA REJOIN TAKEOVER FIX
+# - The normal Market/Hatcher/Booster/Rejoin Only loops now pause their queued
+#   package recoveries while a device-key renewal is active.
+# - This removes the deadlock where the rejoin queue stayed non-empty forever,
+#   so the Delta worker clone was never allowed to open/click Copy Link.
+# - The valid-key API refresh now handles PlatoRelay ticket rejection even when
+#   the locally calculated expires_at is still in the future.
+# - The old 10-minute validity refresh default is migrated to 60 seconds.
+# - One worker clone still performs the key flow; normal rejoin resumes only
+#   after the shared license is applied and that worker clone is restored.
+#
+# V4.58.49 — COOKIE IMPORT MODE LOCK
+# - Cookie import no longer uses Market tabs/usernames while Hatcher mode is
+#   active. Hatcher mode uses enabled Hatcher profiles and hatcher_name order.
+# - Booster mode uses enabled Booster profiles and booster_name order.
+# - The active rejoin mode is snapshotted before cookie injection and restored
+#   in a finally block, so import/first-launch/config reload cannot turn
+#   Hatcher/Booster/Rejoin Only back into Market.
+# - Cookie injection still changes only the selected app cookie DB and local
+#   cookie_cache.json; routing/server/role configuration is not rewritten.
+#
+# V4.58.48 — OPTION 13 AUTH VALIDATION + UPDATER FIX
+# - Restores the required '# NOMO REJOIN' marker at the top of the file.
+# - Option 13 validates the secret against authenticated /accounts, not only
+#   the public /health endpoint.
+# - Explicit 401 auth rejection clears only cloudflare_secret and reprompts.
+# - D1 account failures are normalized to [] to prevent NoneType crashes.
+# - CAPTCHA solver settings remain untouched.
+#
+# V4.58.47 — OPTION 13 INVALID-SECRET REPROMPT
+# - Option 13 validates saved Cloudflare/D1 credentials before automatically
+#   reusing them.
+# - HTTP 401, unauthorized, and "Missing or invalid NOMO secret" clear only the
+#   rejected backend secret and immediately prompt for a replacement.
+# - Temporary network/server failures do not erase a potentially valid secret.
+# - CAPTCHA solver settings and every solver_* key remain untouched.
+#
+# V4.58.46 — DEVICE-NAMED WEBHOOK + SINGLE-CLONE KEY WORKER
+# - Uses the requested Delta Discord webhook by default.
+# - Webhook message contains the device name and URL; no /bypass prefix.
+# - One fixed clone performs all device-key UI work.
+# - After applying the shared key, only that source clone is restarted.
+# - Option 19 -> 8 still manually restarts all enabled clones.
+#
+# V4.58.45 — PLATORELAY EXP-CLAIM EXPIRY DETECTION
+# - Treats PlatoRelay's exact expired-JWT response
+#     {"success":false,"message":"\"exp\" claim timestamp check failed"}
+#   as a dead/expired ticket.
+# - Manual waiting immediately clears that ticket and captures a replacement.
+# - Automatic mode schedules a fresh expired-panel / Copy Link cycle instead
+#   of polling the rejected URL forever.
+#
+# V4.58.44 — DELTA COLD-START + WEBHOOK + TICKET RECOVERY
+# - A clone that has never been launched is pre-warmed through its launcher,
+#   exact-PID stopped, then opened through the bootstrap deep link. The same
+#   deep link is delivered once more after a short delay so a cold first launch
+#   cannot remain on Roblox Home.
+# - Restores Discord ticket delivery as exactly: /bypass <PlatoRelay URL>.
+#   Uses delta_key_webhook_url first, then the existing login/cookie webhook.
+# - Pending minutesLeft=0 is no longer presented as expiry; it only means the
+#   server has not issued a key yet.
+# - Explicit invalid/expired server responses and over-age pending tickets are
+#   cleared and regenerated instead of polling the dead URL forever.
+#
+# V4.58.43 — DELTA VALIDITY PREFLIGHT
+# - Manual FULL refresh / ticket capture checks the saved PlatoRelay status
+#   before stopping or opening any clone.
+# - A still-valid key prints minutesLeft and exits; the bootstrap place is not
+#   opened because Delta cannot display Copy Link until the key expires.
+# - A pending renewal ticket is reused instead of generating another ticket.
+# - Missing-ticket first setup remains allowed; status errors require explicit
+#   confirmation before a manual panel test.
+#
+# V4.58.42 — DELTA BOOTSTRAP EXACT-PID + 60S LOAD WAIT
+# - Delta key bootstrap now uses PlaceId 123974602339071
+#   (https://www.roblox.com/games/123974602339071/Just-a-baseplate).
+# - Before launching the bootstrap place, NOMO stops only the selected clone's
+#   verified exact package PID(s), using the same PID-only safety policy as
+#   Option 6. It never uses am force-stop, killall, or pkill.
+# - The bootstrap load wait is now 60 seconds before visual panel scanning.
+# - Normal Market/Hatcher/Booster routes remain untouched and are restored
+#   after the device key is updated.
+#
+# V4.58.41 — DELTA BOOTSTRAP PLACE + HOME-SCREEN GUARD
+# - Uses the dedicated lightweight bootstrap PlaceId 123974602339071 for Delta
+#   key-panel initialization instead of a saved Market/Hatcher route.
+# - A Roblox Home screen is never counted as success: NOMO still requires the
+#   verified expired-panel visual match and a fresh PlatoRelay VIEW intent from
+#   the selected clone UID before accepting a ticket.
+# - At confirmed expiry, the automatic monitor opens one selected clone in the
+#   bootstrap place once, waits for Delta to initialize, then begins scanning.
+# - If the panel is not found, the bootstrap attempt is reset before the normal
+#   delayed retry. Enabled clones still return to their original saved routes
+#   only after the new device key is applied.
+#
+# V4.58.40 — DELTA EXPIRY VISUAL AUTO-MONITOR
+# - Adds a one-time expired-panel visual template tied to the exact Option 16
+#   rectangle. The template is a compact sampled fingerprint; no OCR/OpenCV.
+# - While a key is valid, NOMO performs no screenshots and never clicks early.
+# - At the stored expires_at time, the running rejoin loop scans only one alive
+#   clone every few seconds, requires two visual matches, then clicks Copy Link.
+# - The renewed ticket is polled non-blockingly; when FREE_... is ready NOMO
+#   atomically updates the shared Delta license and restarts enabled clones at
+#   the next safe idle point. Missing panels pause for 10 minutes before retry.
+# - The first manual successful Copy Link can bootstrap the visual template from
+#   the verified pre-click frame, so no blind automatic tapping is ever needed.
+#
+# V4.58.39 — DELTA KEY AUTO-OPEN PREFLIGHT
+# - Option 19 no longer requires the selected Delta clone to be opened first.
+# - It first checks an already-visible expired panel, then hard-opens only the
+#   selected clone through its saved game/private link and waits for Delta to load.
+# - Copy Link is retried only inside the selected Option 16 rectangle and is
+#   accepted only after a fresh PlatoRelay VIEW intent from that clone UID.
+# - Via Browser is exact-PID closed before every attempt and on timeout, so an
+#   old blank browser window cannot be mistaken for a captured ticket.
+# - Panel wait, initial load wait, retry interval, and per-attempt intent wait
+#   are configurable in the Delta Key Settings menu.
+#
+# V4.58.38 — DELTA DEVICE KEY MANAGER
+# - Adds Main Option 19: full Delta key refresh manager.
+# - Uses the saved Option 16 clone rectangle and the proven 84% / 63%
+#   layout-relative double tap to open Copy Link on an expired Delta panel.
+# - Verifies the fresh PlatoRelay VIEW intent came from the selected clone UID,
+#   captures the renewed d= ticket URL, closes Via Browser by exact PID, and
+#   returns to the same clone.
+# - Polls the official page status request used by the loaded web client:
+#     /api/session/status?ticket=<d value>
+# - A key is accepted only from success=true + FREE_... JSON. minutesLeft is
+#   stored as an exact local expiry estimate. No early renewal is attempted.
+# - Writes the device-wide Delta license atomically, then can restart enabled
+#   clones sequentially through their saved private/rejoin links.
+# - No DevTools, UI dump, OCR, clipboard scraping, or bypass API.
+#
+# V4.58.37 — OPTION 13 SOLVER CONFIG PRESERVATION
+# - Option 13 now snapshots and restores every solver_* setting.
+# - Preserves solver_enabled, solver_endpoint, solver_api_key, and all solver policy/timer values.
+# - Restoration runs even when setup is cancelled or errors.
+# - Fresh devices still retain the normal disabled/blank defaults.
+#
+# NOMO REJOIN
+# V4.58.36 — DELTA PRIVATE LINK LAUNCH FIX
+# - Keeps saved Hatcher/Booster server_link values unchanged in nomo.json.
+# - Immediately before Android launch, privateServerLinkCode/linkCode routes are
+#   converted to the Delta-proven direct-app format:
+#     roblox://placeId=<placeId>&linkCode=<code>
+# - accessCode routes use roblox://placeId=<placeId>&accessCode=<code>.
+# - The shared open_roblox() path applies this to Option 1, Option 6, Hatcher,
+#   Booster, kick/timeout/loading recovery, and manual routes.
+# - Exact-package PID stopping, sibling verification, cache behavior, solver,
+#   setup, and both Lua files are unchanged.
+#
+# V4.58.35 — REDFINGER CACHE FALLBACK
+# - Redfinger returned plain `Failed` / exit 1 for Package Manager cache-only.
+# - Any failed cache-only system call now activates the safe root fallback.
+# - Fallback clears normal app cache folders only, matching the visible cache
+#   value in Android App Info.
+# - Fallback intentionally does not delete code_cache because Arceus is already
+#   unstable and the package may still be active before its restart cycle.
+# - It never uses plain `pm clear <package>` and never erases app data/login.
+# - Option 1, Option 6, and Option 13 continue using the same shared helper.
+#
+# V4.58.34 — ANDROID CLEAR CACHE BUTTON
+# - Cache cleanup now uses Android Package Manager's cache-only action:
+#     pm clear --user 0 --cache-only <package>
+# - This matches the Settings -> App info -> CLEAR CACHE operation on Android
+#   builds that expose the cache-only package-manager shell flag.
+# - It clears normal cache and code cache, but never app data/login/cookies.
+# - Older builds without --cache-only use a root compatibility fallback that
+#   clears cache + code_cache under CE, DE, legacy, and external cache paths.
+# - NOMO never falls back to plain `pm clear <package>` because that would erase
+#   all application data.
+# - Option 1, Option 6, and Option 13 all use this same implementation.
+# - No package force-stop, routing, solver, private-server, APK, or Lua changes.
+#
+# V4.58.33 — CACHE STATUS FIX
+# - Missing cache directories no longer make cleanup report FAILED.
+# - Existing cache directories are cleared independently.
+# - Only a real deletion failure returns FAILED.
+# - Reports how many cache directories existed and were processed.
+# - No app data, cookies, login, Workspace, AutoExec, or package stop changes.
+#
+# V4.58.32 — CACHE CLEANUP BEFORE OPTION 6
+# - Option 6 clears cache once for only packages it will actually restart.
+# - Applies to Market, Hatcher, Booster, and Rejoin Only.
+# - Hatcher/Booster cleanup happens after profile/link validation.
+# - Cleanup runs before the existing exact-PID hard restart/open path.
+# - Independent toggle: clear_cache_before_option6_restart.
+# - Option 13 enables Option 1, Option 6, and setup-time cleanup.
+# - Cache-only: no app data, cookies, login, Workspace, or AutoExec removal.
+#
+# V4.58.31 — AUTO CACHE CLEANUP BEFORE START
+# - Main Option 1 clears cache for every active package once before starting
+#   Market, Hatcher, Booster, or Rejoin Only.
+# - Option 13 enables this startup behavior and clears selected packages once
+#   during the setup wizard.
+# - One shared helper resolves the correct active package list for every mode.
+# - Startup/setup cleanup bypasses the old per-open cache toggle and cooldown,
+#   while existing hard-open/soft-hop cache behavior remains unchanged.
+# - Cleanup removes cache contents only:
+#     /data/data/<package>/cache
+#     /data/user/0/<package>/cache
+#     /storage/emulated/0/Android/data/<package>/cache
+# - It never clears app data, cookies, login files, Workspace, or AutoExec.
+# - It never force-stops packages and remains package-scoped.
+# - Routing, private-server fetch, solver, PID policy, APK tools, and Lua files
+#   remain unchanged.
+#
+# V4.58.30 — STORAGE ROOT + DELETE APK/ZIP SOURCES
+# - Option 18 local browsing now defaults to /storage/emulated/0/.
+# - The recursive scan still includes /storage/emulated/0/Download/.
+# - The root scan uses error-tolerant os.walk so inaccessible folders do not
+#   abort the complete APK/ZIP file list.
+# - Option 18 -> 4 can optionally delete the selected original APK/ZIP sources
+#   after every collected APK installs successfully.
+# - ZIP extraction leftovers are removed with that optional source cleanup.
+# - Option 18 -> 8 deletes selected local APK/ZIP files without installing.
+# - Every destructive delete has a separate confirmation defaulting to NO.
+# - Partial/failed install batches never auto-delete their source files.
+# - Rejoin, solver, routing, private-server, PID, and Lua behavior are unchanged.
+#
+# V4.58.29 — LOCAL ZIP APK INSTALL
+# - Option 18 -> 4 now scans the local folder recursively for both APK and ZIP.
+# - A selected local ZIP is safely extracted and every APK inside is installed.
+# - Supports one ZIP containing multiple Noka clone APKs, including subfolders.
+# - APKs and ZIPs can be selected together in one batch.
+# - ZIP traversal/symlink members are ignored by the existing safe extractor.
+# - Extracted APK packages are displayed before the final install confirmation.
+# - Existing one-time uninstall confirmation and exact-package install behavior
+#   remain unchanged.
+# - Rejoin, solver, routing, private-server, PID, and Lua behavior are unchanged.
+#
+# V4.58.28 — SOLVER RESULT GETS ONE RECOVERY
+# - Every real queued rejoin still submits the provider exactly once.
+# - Post-open CAPTCHA_SUCCESS and NO_CAPTCHA are now equivalent:
+#     result -> one exact-PID hard recovery -> no second provider submission.
+# - Removes the broken NO_CAPTCHA "current open kept" behavior that left the
+#   Roblox Join Error 529 popup permanently stuck.
+# - If CAPTCHA/529 remains after the one recovery, only that package enters
+#   CAPTCHA / FACE LOCK HOLD and the other clones continue.
+# - No automatic Retry button click and no repeated restart loop.
+# - Provider resubmission remains blocked for at least 10 minutes.
+# - Hatcher/Booster routing, shared private-server fetch, Option 6, PID policy,
+#   and Lua files remain unchanged.
+#
+# V4.58.27 — JOIN ERROR 529 AUTH HOLD
+# - Detects the exact package-scoped Roblox popup:
+#     Join Error / A Http error has occurred / Error Code 529
+# - Treats it as an ambiguous CAPTCHA-or-face-lock authentication hold instead
+#   of a generic disconnect/network retry.
+# - Detection works even when screenshot-only CAPTCHA mode is enabled because
+#   this native popup is checked through package-scoped Android UI text.
+# - Solver is submitted at most once for the current rejoin when enabled.
+# - If the provider returns NO_CAPTCHA while the popup remains visible, NOMO
+#   keeps the package in manual face-lock/auth hold and continues other clones.
+# - NOMO never presses Retry automatically and never loops repeated reopens for
+#   this popup.
+# - Shared Hatcher/Booster runtime, one private-server fetch engine, PID policy,
+#   Option 6 routing, and Lua files remain unchanged.
+#
+# V4.58.26 — ONE PRIVATE-SERVER FETCH ENGINE
+# - Every workflow that fetches/creates private servers now calls one canonical
+#   run_private_server_fetch_shared() entry point.
+# - Covered callers:
+#     * Main Option 5 auto fetch/create
+#     * Option 13 Hatcher setup
+#     * Option 13 Booster setup
+#     * Option 13 Local setup
+#     * future callers can use the same entry point
+# - Only the canonical entry point may call auto_fetch_private_servers().
+# - All fetched routing remains stored in Hatcher profiles.
+# - Role-specific reporting flags are applied only after the shared fetch.
+# - Booster still uses the literal Hatcher setup/runtime and different reports.
+# - Proven Hatcher link serialization and Option 6 raw-link route are unchanged.
+#
+# V4.58.25 — BOOSTER USES HATCHER SETUP
+# - Removes the duplicated Booster private-server setup branch.
+# - Hatcher and Booster Option 13 now call one identical Hatcher server
+#   fetch/create/save helper with the same arguments and same Hatcher profile.
+# - Auto-fetch writes routing only to Hatcher config; Booster config stores
+#   reporting identity/state/probe data and never owns the route.
+# - Booster cold start synchronizes Hatcher profiles, then literally calls the
+#   unchanged start_hatcher_safe_rejoiner().
+# - Switching from a running Hatcher session is no longer treated as proof of
+#   a successful Booster cold start.
+# - Proven Hatcher link serialization and Option 6 raw-link path are unchanged.
+#
+# V4.58.24 — PROVEN HATCHER JOIN PATH
+# - Reverts the unproven V4.58.23 direct-app linkCode conversion.
+# - Restores the exact private-link serializer already used by the working
+#   Hatcher runtime on the user's Redfinger/App Cloner environment.
+# - Booster Option 6 passes the untouched Hatcher profile into the same normal
+#   Hatcher queue; it no longer reconstructs or rewrites server_link first.
+# - Booster Option 1 still literally calls start_hatcher_safe_rejoiner().
+# - Option 6 still displays every installed clone; unconfigured/OFF selections
+#   are shown and skipped explicitly.
+# - Hatcher profiles remain the sole routing source and there is no Market
+#   fallback for target=hatcher.
+# - Option 5 auto-fetch/manual edit and Booster reporting remain unchanged.
+#
+# V4.58.23 — OFFICIAL PRIVATE APP DEEP LINK
+# - Fixes the actual public-server cause: Android private joins now use
+#   roblox://placeId=<id>&linkCode=<code>, not privateServerLinkCode on the
+#   experiences/start route.
+# - Inputs using privateServerLinkCode, linkCode, web links, or saved profile
+#   fields are still accepted and normalized to the direct-app linkCode form.
+# - accessCode routes use roblox://placeId=<id>&accessCode=<code>.
+# - The fix applies to Hatcher start/recovery, Booster, Option 6, auto-fetch,
+#   manual links, and Market->Booster private routes.
+# - Booster/Hatcher Option 6 now shows every installed clone.
+# - Installed clones without a profile/account remain visible and are skipped
+#   with an explicit reason rather than silently disappearing.
+# - Booster remains the literal Hatcher loop with Booster reporting only.
+#
+# V4.58.22 — OPTION 6 LITERAL HATCHER PATH
+# - Booster Option 6 no longer calls a separate Booster restart function.
+# - Booster and Hatcher Option 6 use the exact same package picker, profiles,
+#   target, hard queue, state path, and recovery flow.
+# - Option 6 reconstructs/normalizes the private link from the Hatcher profile.
+# - A profile without privateServerLinkCode/accessCode is skipped fail-closed.
+# - A placeId-only/public link can never be opened by Hatcher/Booster Option 6.
+# - Booster Option 1 remains the literal Hatcher loop with Booster reporting.
+# - Option 5 auto fetch/create and manual editing remain available.
+#
+# V4.58.21 — MAIN OPTION 5 BOOSTER MENU FIX
+# - Main Option 5 no longer redirects Booster mode straight to the manual
+#   package/link editor.
+# - Booster mode now opens the complete private-server submenu:
+#     1 Market game link
+#     2 Market restock/private links
+#     3 Manual Hatcher/Booster private links
+#     4 Auto fetch/create Hatcher/Booster + Market access sync
+#     5 Register Market accounts to D1
+# - Booster Config -> Set private server still opens the manual editor directly.
+# - Rejoin Only keeps its own dedicated link menu.
+# - Booster remains the literal Hatcher loop with Booster reporting only.
+#
+# V4.58.20 — RESTORE PRIVATE-SERVER FETCH
+# - Restores Option 5 Fetch/create HATCHER/BOOSTER servers.
+# - Restores Booster Option 13 automatic create/reuse and Market access sync.
+# - Manual Hatcher/Booster private-link editing remains available.
+# - Booster still literally runs the real Hatcher loop.
+# - Hatcher profiles remain the sole routing/state/link authority.
+# - Booster differs only in dashboard and valuable-pet backend reporting.
+# - Stable counter and verified Booster probe Lua remain unchanged.
+#
+# V4.58.19 — BOOSTER IS HATCHER
+# - Booster mode literally runs the real Hatcher loop.
+# - Only Hatcher reporting/dashboard callbacks are swapped for Booster output.
+# - Hatcher profiles are the sole routing/state/link authority.
+# - Hatcher target routing is fail-closed; no Market/public fallback.
+# - Option 5 private-server fetch/create is removed.
+# - Booster Option 13 never fetches/creates or overwrites manual private links.
+# - Manual Hatcher/Booster links require linkCode/accessCode.
+# - Stable counter and verified Booster probe Lua remain unchanged.
+#
+# V4.58.18 — BOOSTER USES HATCHER CORE
+# - Booster no longer owns a separate private-server routing source.
+# - Matching Hatcher profiles are authoritative for package, private link,
+#   state file, executor mapping, startup open, and recovery destination.
+# - A placeId-only/public Hatcher link is rejected; Booster never falls back
+#   to a public server or the global Market link.
+# - Closed Booster clones use the same hard startup queue as Hatcher.
+# - Alive stale/dead/kick/CAPTCHA recovery uses the shared Hatcher engine.
+# - Booster differs only in its valuable-pet probe, dashboard, and D1 payload.
+# - Booster private-link menu now edits the matching Hatcher profile.
+# - Market Booster manual route, Package Manager, Option 4, PID policy and Lua
+#   files remain unchanged.
+#
+# V4.58.17 — DIRECT MANUAL BOOSTER HARD JOIN
+# - Manual Market->Booster no longer enters the normal open queue.
+# - Bypasses silent solver-preflight, pool-stagger, and stale single-flight waits.
+# - Prints visible progress immediately after the user confirms the route.
+# - Stops only the selected package's verified exact PID and opens once.
+# - Post-open CAPTCHA detection/provider probe remains available while waiting.
+# - Success still requires fresh Main Garden state with exact Booster job_id.
+# - Automatic/recovery queue behavior and every other mode remain unchanged.
+#
+# V4.58.16 — BOOSTER HARD PRIVATE JOIN
+# - Market->Booster no longer uses task reuse or double-soft deep links.
+# - It stops only the selected package's verified exact PID, then opens the
+#   normalized privateServerLinkCode/accessCode link.
+# - Solver preflight still runs once for the hard join generation.
+# - Success requires fresh Main Garden state with exact Booster job_id.
+# - A failed hard join does not enqueue a second hard retry.
+# - Return Booster->Market keeps the normal reusable route.
+# - Sibling packages, Booster reporting, Package Manager, Option 4 and Lua
+#   files remain unchanged.
+#
+# V4.58.15 — BOOSTER JOB-ID CONFIRMATION
+# - Removes private-flag confirmation from Market->Booster routing.
+# - Confirms the exact Booster instance using fresh place_id + exact job_id.
+# - Fresh Market state and random public Main Garden state cannot confirm.
+# - Booster report sources job_id/place_id from normal state or Booster probe.
+# - Booster signature includes job_id so server changes upload immediately.
+# - Pool hides records without a current job_id.
+# - Double-soft task reuse and exact-PID final fallback are preserved.
+#
+# V4.58.14 — PRIVATE BOOSTER ROUTE CONFIRMATION
+# - Fresh Market state cannot confirm a Market->Booster route.
+# - Fresh public Main Garden state cannot confirm a private Booster route.
+# - The second soft intent is skipped only after expected-place PRIVATE state.
+# - Full route wait requires expected place plus is_private_server=true.
+# - Market rejects placeId-only public links before opening Roblox.
+# - Booster reports extracted private join material separately for the pool.
+# - Exact-PID hard fallback remains only after both soft intents fail.
+#
+# V4.58.13 — BOOSTER DOUBLE SOFT ROUTE
+# - Removes the incorrect Roblox homepage age/access-gate assumption.
+# - Market->Booster sends the same task-reuse private-server deep link a second
+#   time when the first intent leaves Roblox on Home with no fresh state.
+# - The second intent is soft/task-reuse only: no PID stop and no duplicate
+#   solver submission.
+# - A fresh state after the first intent skips the second intent.
+# - Route success still requires a fresh Main Garden state after routing.
+# - Only after both soft intents fail may the existing one exact-PID hard
+#   fallback run.
+# - Booster reporter, Package Manager, Option 4, Market/Hatcher loops and Lua
+#   files remain unchanged.
+#
+# V4.58.12 — BOOSTER ROUTE AGE-GATE / CONFIRMATION FIX
+# - Manual Market->Booster route no longer reports success merely because its
+#   queue emptied; it requires fresh state written after the route began.
+# - Detects Roblox age/access/manual gates such as "Access to popular games has
+#   changed" and "check your age" during the interactive route.
+# - Manual gates stop the route without a hard PID fallback and hold only the
+#   selected account for manual Unlock/verification.
+# - Failed routes clear the fake Booster hold and never leave target=booster.
+# - Solver preflight is restored for every manual Booster route generation.
+# - Superseded: app private links now normalize to official linkCode form.
+# - Booster reporter, Market/Hatcher loops, Package Manager, Option 4 and Lua
+#   files remain unchanged.
+#
+# V4.58.11 — MARKET BOOSTER POOL + MANUAL SAFE JOIN
+# - Market reads Booster records from the existing shared backend.
+# - Pool shows only fresh, enabled, link-ready, probe-ready Boosters with pets.
+# - Manual selector routes one installed Market clone with task reuse (0x24000000).
+# - Normal route never stops an alive PID; one exact-PID hard fallback remains.
+# - Manual Booster hold prevents Market pet routing/scheduled hops until released.
+# - Return-to-Market action clears the hold and safely reuses the same clone task.
+# - No automatic Booster selection/reservation yet; this build is manual testing.
+# - Booster reporting/health, Hatcher, Package Manager, Option 4, and Lua unchanged.
+#
+# V4.58.10 — BOOSTER SCHEMA COMPATIBILITY
+# - Validates Booster probe contents before enforcing its schema number.
+# - A complete ready probe with parsed==inventory and no missing age/weight is
+#   accepted even when an older writer labels it schema 0/1.
+# - Old broken probes with missing age/weight remain rejected as incomplete.
+# - Booster health fallback, backend reporting, package/menu fixes, and PID
+#   recovery remain unchanged.
+# - Stable v3.9 counter and verified Booster probe Lua are byte-identical.
+#
+# V4.58.9 — BOOSTER FRESH-PROBE HEALTH FALLBACK
+# - Stable v3.9 state remains the primary Booster health heartbeat.
+# - A fresh verified Booster probe is a safe secondary in-game heartbeat.
+# - Fresh probe cancels stale/no-state restart queues while the exact package lives.
+# - Probe fallback never overrides a dead package or confirmed Android disconnect.
+# - Stale Lua CAPTCHA/disconnect text is ignored only in an in-memory health copy.
+# - Booster start verifies both stable counter and Booster scanner AutoExec loaders.
+# - Backend can report a ready probe even when normal state is temporarily missing.
+# - Market, Hatcher, Package Manager, Option 4, PID policy, and Lua files unchanged.
+#
+# V4.58.8 — BOOSTER PHASE 2
+# - Booster health/rejoin continues to use the stable v3.9 normal state file.
+# - Valuable pets are read only from <username>_booster_probe.json.
+# - D1 Booster reports now include verified valuable pets and private-server link.
+# - Reports are sent only when status/pets/link change or once per hour.
+# - Missing/stale/incomplete probe data never erases the last good Booster report.
+# - Booster Option 13 and Booster start install a GitHub/cache/embedded probe loader.
+# - Non-Booster Option 13 disables a leftover Booster probe AutoExec file.
+# - Market, Hatcher, Package Manager, Option 4, PID recovery, and stable Lua unchanged.
+#
+# V4.58.7 — OPTION 4 ALL INSTALLED USERNAMES
+# - Restores Option 4 as one direct action instead of a submenu.
+# - Detects every actually installed Roblox/Noka package.
+# - Adds the exact installed package ID to NOMO only when missing.
+# - Refreshes username via each package cookie/API with no package selection.
+# - Syncs Main, Hatcher, Booster, Delta state path, and runtime identity.
+# - Never converts package IDs and never uses uninstalled template entries.
+#
+# V4.58.6 — SIMPLE INSTALLED PACKAGE MANAGER
+# - Main Package Manager table shows Android-installed packages only.
+# - Saved/template packages that are not installed are completely hidden.
+# - Adds one cleanup action to remove every uninstalled/invalid NOMO entry.
+# - Add/toggle/username/map selectors operate on installed packages only.
+# - Remove-from-config remains available for exact manual cleanup.
+# - No package-ID conversion, aliasing, or automatic migration.
+#
+# V4.58.5 — INSTALLED PACKAGE TABLE ONLY
+# - Built directly from V4.58.3; the package-ID conversion experiment is discarded.
+# - Package Manager's main table is sourced only from Android-installed packages.
+# - Config/template packages that are not installed are hidden from the main table.
+# - Exact package IDs only; no aliasing or family/slot migration.
+# - Merely opening Package Manager never edits configuration or profiles.
+# - Sync remains an explicit user action through Package Manager option 1.
+#
+# V4.58.3 — INSTALLED PACKAGE LOCK
+# - Option 13 re-locks the exact selected installed package set at completion.
+# - Configured but uninstalled packages are forced OFF in Market/Hatcher/Booster.
+# - Option 6 shows only packages that are both enabled and actually installed.
+# - Keeps V4.58.2 legacy AutoExec cleanup, setup mode lock, and solver every-open.
+#
+# V4.58.2 — AUTOSETUP LEGACY AUTOEXEC CLEANUP
+# - Legacy AutoExec cleanup is now opt-in and OFF by default.
+# - Option 13 preserves existing AutoExec scripts from Pandora, Exo, and other hubs.
+# - If manually enabled, cleanup only touches clear old NOMO/GAG setup filenames.
+# - Keeps V4.58.1 mode lock, solver-every-open, and updater header fix.
+#
+# V4.58 — SETUP MODE LOCK + SOLVER EVERY OPEN
+# - Option 13 reapplies and verifies the selected role after every setup step.
+# - LOCAL setup correctly maps to REJOIN ONLY instead of HATCHER.
+# - Every actual Market/Hatcher/Booster open generation runs one solver preflight
+#   when the solver is enabled, including route/switch and Option 6 restarts.
+# - An unavailable Roblox cookie precheck no longer suppresses the provider POST;
+#   only an explicitly invalid/expired cookie blocks submission.
+# - Keeps V4.57 Event-system removal and all V4.56 maintenance fixes.
+#
+# V4.57 — EVENT SYSTEM REMOVED
+# - Removes Trade World Event hold and Main Garden return confirmation.
+# - Removes transition-based Cloudflare pause/unavailable reporting.
+# - Clears all old hatcher_transition_* runtime state automatically.
+# - Restores the normal Hatcher health/rejoin/CAPTCHA queue for every package.
+# - Keeps V4.56 legacy state-folder cleanup, audit cleanup, APK batch one-Y,
+#   exact-package PID recovery, and stable v3.9 Lua.
+#
+# V4.56 — LEGACY STATE CLEANUP + AUDIT FIXES
+# - Automatically migrates/quarantines Delta/Workspace/gag_rejoiner once.
+# - Patches legacy state-folder references in unified config and template.
+# - Adds a 15-minute maximum active Event hold for fresh wrong-place heartbeats.
+# - Keeps V4.55's 5-minute stale override and exact-package PID recovery.
+# - Removes dead old_inject_cookie_unused code.
+# - Clarifies dashboard columns: StateAge and RunTime.
+#
+# V4.55 — EVENT HOLD 5-MINUTE STALE OVERRIDE
+# - Built directly from corrected V4.54.
+# - Event hold protects intentional hopping only below the existing old-state
+#   hard threshold (default 300 seconds).
+# - At/above that threshold, only the affected package uses the existing
+#   exact-PID hard restart and configured Hatcher server reopen.
+# - False age spikes above the existing max-valid limit remain ignored.
+#
+# V4.54 — APK BATCH SINGLE UNINSTALL CONFIRMATION
+# - Built directly from V4.53; the previous cookie-root V4.54 is discarded.
+# - APK batch "ask" mode prompts Y/N once for all selected installed packages.
+# - Y uninstalls every matching installed package before sequential installation.
+# - N keeps every matching package's app data/cookies and uses pm install -r.
+# - The Uninstall Packages Only tool already prompts once and is unchanged.
+#
+# V4.53 — HATCHER EVENT TRANSITION GUARD
+# Built directly on V4.52. No second monitor and no V5 runtime.
+# - Fresh Trade World state enters a per-package transition hold.
+# - While held, wrong-place/stale/no-state/periodic rejoin actions are paused.
+# - Exact dead-process and explicit kick/CAPTCHA recovery remain enabled.
+# - Cloudflare/JSONBin receives one unavailable transition update, then freezes.
+# - Returning to Main Garden must remain clean/fresh for 300 continuous seconds.
+# - After the stable return, stale timers reset and one fresh backend report resumes.
+#
+# V4.52 — DELTA FULL-SYSTEM IDENTITY SYNC
+# Built from V4.51/V4.49 recovery baseline. Rejoin behavior is unchanged.
+# - One package->username edit synchronizes Main, Hatcher, Booster, and paths.
+# - Runtime username/signature caches are invalidated immediately.
+# - Old backend identity keys are queued for removal after a rename.
+# - New identity is forced into the next Hatcher/Booster backend report.
+# - Auto Refresh no longer overwrites fresh mappings with stale config objects.
+#
+# V4.51 — DELTA GLOBAL PACKAGE MAPPING LOCK
+# Built from V4.49. Rejoin/recovery behavior is unchanged.
+# - Each Delta package reads only its configured username state file.
+# - Shared-folder "freshest JSON" fallback is disabled for Delta.
+# - Delta usernames update only from that package's cookie/API or manual map.
+# - Duplicate package->username mappings are blocked as CONFLICT.
+# - Option 4 adds a manual Delta mapping editor.
+#
+# V4.49 — APK FOLDER + PACKAGE SELECTION
+# - NEW: Local APK installer defaults to /storage/emulated/0/Download.
+# - NEW: Select one APK, multiple APKs, or all APKs before install.
+# - NEW: APK list shows detected Android package names when available.
+# - NEW: Recursive APK scan includes APKs inside Download subfolders.
+# - SAFE: Existing install-only / uninstall-first / ask-each behavior remains.
+# - KEEP: Exact-package uninstall, cookie setup, Delta tools, and exact-PID rules.
+#
+# V4.48 — APK INSTALL / UNINSTALL MODES
+# - NEW: APK install behavior: install-only, uninstall-first, or ask per APK.
+# - NEW: Default ask-per-APK mode asks Y/N before removing the matching package.
+# - NEW: Uninstall-only tool selects exact installed Roblox/Noka packages.
+# - SAFE: Uninstall is always exact-package and requires explicit confirmation.
+# - SAFE: Choosing N keeps app data and continues with pm install -r.
+# - WARNING: Choosing Y removes that package's app data/cookies before install.
+# - KEEP: Direct/GitHub/GoFile downloads, Delta tools, and exact-PID recovery.
+#
+# V4.47 — APK DOWNLOAD / INSTALL TOOLS
+# - NEW: Main menu Option 18 downloads and installs APKs from direct URLs.
+# - NEW: Supports direct APK/ZIP links from any HTTPS host with redirects.
+# - NEW: Supports all APK/ZIP assets from a public GitHub latest release.
+# - NEW: Supports GoFile folder/share lookup through an official API token.
+# - NEW: Installs all APKs from a local folder, sequentially with pm install -r.
+# - SAFE: ZIP extraction accepts APK files only and rejects traversal entries.
+# - SAFE: APKs are ZIP-signature checked before installation.
+# - KEEP: Delta workspace tools, cookie setup, exact-PID rules, and stable v3.9.
+#
+# V4.46 — DELTA WORKSPACE ZIP TOOLS
+# - NEW: Main menu Option 17 imports config/workspace ZIPs into Delta Workspace.
+# - NEW: Recognizes Arceus X/Workspace/, Delta/Workspace/, Workspace/, or
+#        already-flat workspace archive layouts.
+# - NEW: Existing destination files that will be overwritten are backed up first.
+# - NEW: Manual export creates a timestamped Delta Workspace ZIP.
+# - SAFE: ZIP paths are normalized and traversal/symlink entries are rejected.
+# - KEEP: Delta global setup, cookie first-launch OK handler, and exact-PID rules.
+#
+# V4.45 — COOKIE FIRST-LAUNCH OK HANDLER
+# - FIX: A fresh clone with no WebView Cookies DB is initialized automatically.
+# - NEW: After first launch, NOMO waits 3 seconds and taps the Delta/clone OK
+#        position twice (default 868,403) before waiting for cookie storage.
+# - NEW: Cookie DB readiness is polled for up to 35 seconds instead of sleeping
+#        blindly for only 12 seconds.
+# - SAFE: The OK taps run only after injection reports a missing cookie database.
+# - SAFE: Exact-package PID stop remains required before database injection.
+#
+# V4.44 — DELTA GLOBAL AUTO SETUP
+# - NEW: Option 13 asks for executor storage: Delta Global or Arceus X per-clone.
+# - DELTA: Uses /storage/emulated/0/Delta/Autoexecute and
+#          /storage/emulated/0/Delta/Workspace globally for all selected clones.
+# - DELTA: Per-account state stays separated as
+#          Delta/Workspace/nomo_rejoiner/<username>_state.json.
+# - DELTA: Shared AutoExec files are written once, not once per package.
+# - KEEP: Exact-PID recovery, startup loading grace, saved detector rectangles,
+#         and readable Termux Float bounds.
+#
+# V4.43 — HATCHER STARTUP LOADING GRACE
+# - FIX: An already-alive clone with an old state file is no longer PID-stopped
+#        immediately when NOMO starts.
+# - NEW: Existing alive clones receive a 240-second startup observation grace.
+#        During that grace NOMO waits for the game/counter to produce fresh state.
+# - SAFE: No solver preflight and no hard restart are queued during startup grace.
+# - RECOVERY: If state is still old after grace, exact-PID recovery runs normally.
+# - ROLLBACK: Shared GitHub/embedded counter restored to stable v3.9.
+#
+# V4.42 — SLOW-LOAD PROCESS WAIT FIX
+# - FIX: A newly opened clone is no longer declared dead after only 20 seconds.
+# - NEW: Wait up to 120 seconds for the selected package PID to first appear.
+# - NEW: After the PID has appeared, require 45 continuous seconds missing
+#        before treating that package as having died during loading.
+# - SAFE: Continue waiting for the normal fresh state for up to the existing
+#         open/homepage timeout; do not restart merely because Roblox is slow.
+# - KEEP: Exact-PID-only recovery, V4.41 queue fixes, and Booster pet schema.
+#
+# V4.41 — RECOVERY QUEUE HOTFIX + CONFIRMED BOOSTER PET SCHEMA
+# - FIX: Hatcher old-state cooldown is stamped only after a real open succeeds,
+#        never when a restart is merely queued.
+# - FIX: Dead/crashed Hatcher and Booster packages can perform one recovery open
+#        even when stale manual-login/cookie flags would otherwise discard it.
+# - FIX: One-time migration clears the bad queued-only cooldown and stale open lock.
+# - FIX: Hatcher shows Stale instead of misleading Online while cooldown-blocked.
+# - BOOSTER: Uses confirmed PetInventory fields and age-1 base weight,
+#            truncated to 2 decimals with no rounding.
+#
+# V4.40 — BOOSTER STAY-SERVER MODE
+# - NEW: AutoExec installs a loader that fetches the latest
+#        nomo_pet_counter.lua from GitHub on Roblox startup.
+# - SAFE: Successful downloads are cached locally in the executor workspace.
+# - FALLBACK: If GitHub is unavailable, the last cache is used; if no cache
+#             exists yet, the complete tested v3.9 counter embedded here runs.
+# - UPDATE: The embedded fallback is v3.9-release-data-counts.
+# - KEEP: V4.38 no-PID-stop Market/Restock routing and exact-PID hard recovery.
+#
+# V4.38 — EMBEDDED DATA-SERVICE COUNTER + SAFE MARKET ROUTING
+# - NEW: The complete tested NOMO Pet Counter v3.5 is embedded directly in this
+#        file. New Redfinger Setup writes it to AutoExec with no Pastebin loader.
+# - NEW: Normal Market <-> Restock routing reuses the selected clone task without
+#        PID-stopping it. Exact-PID hard restart remains for real recovery only.
+# - SAFE: Intentional routes skip CAPTCHA-solver preflight and pool hard-open gates.
+# - KEEP: V4.37 Market/GAG loader, V4.36 exact-PID recovery, and readable Termux box.
+#
+# V4.37 — DEFAULT MARKET/GAG LOADER IN NEW REDFINGER SETUP
+# - CHANGE: Built-in Market/GAG AutoExec loader now waits for game load and uses
+#           the requested Grow a Garden and GitHub NOMO Market URLs.
+# - NEW: New Redfinger Setup -> MARKET automatically installs/updates
+#        nomo_market_loader.lua for every selected package beside the Pet Counter.
+# - KEEP: V4.36 exact-PID recovery and readable Termux Auto layout.
+#
+# V4.36 — PID-ONLY HATCHER QUEUE + READABLE AUTO LAYOUT
+# - FIX: Hatcher old-state, kick, timeout, challenge, and hard recovery use the
+#        selected package's verified exact PID only; no am force-stop/killall/pkill.
+# - FIX: Hatcher startup immediately queues PID-only recovery for alive packages
+#        whose state is already old, so B/C/D cannot sit forever without opening.
+# - FIX: clear stale V4.34 recovery cooldown/lock fields once after updating.
+# - FIX: Auto 3x2 keeps Termux at its readable saved bottom-right 540x280 box
+#        whenever that box does not overlap an active clone; detector crops follow it.
+# - KEEP: full Market, Hatcher, Rejoin Only, cookie TXT, solver, Cloudflare,
+#         setup, diagnostics, layouts, and GitHub updater.
+#
+# V4.33 — REJOIN ONLY MODE
+# - ADD: third mode for generic per-package link keep-alive.
+# - SAFE: no pet routing, hatcher selection, or Cloudflare reporting in this mode.
+# - ADD: package-dead confirmation, optional state heartbeat, per-package links.
+# - ADD: package-scoped CAPTCHA/face-lock/disconnect checks only during loading.
+# - KEEP: existing Market, Hatcher, cookie, setup, diagnostics, and update features.
+#
+# V4.32 — LOCAL COOKIE TXT
+# - CHANGE: local export writes only cookies/cookies.txt (one cookie per line).
+# - CHANGE: bulk cookie login chooses a TXT from the same local cookies folder.
+# - FIX: a fresh clone is opened once automatically when its WebView cookie DB does not exist.
+#
+# NOMO REJOIN V4.39
+#
+# V4.31 — OPTION 13 AUTOMATIC LAYOUT
+# - NEW: New Redfinger Setup automatically selects Auto layout for the packages
+#        chosen in Option 13, applies each App Cloner floating rectangle once,
+#        and saves the same rectangles for CAPTCHA/face-lock detection.
+# - SAFE: Termux Float bounds are written during setup but Termux is not killed;
+#         the reserved cell takes effect the next time Termux Float is reopened.
+# - CLEAN: Runtime rejoin still never moves or resizes any window.
+#
+# V4.30 — LAYOUT-FOLLOWING VISUAL DETECTOR
+# - NEW: Option 16 can select Auto, 2x2, 3x2, 4x2, 5x2, 4x3, or 5x3.
+#        The exact rectangles applied once to App Cloner are saved and reused by
+#        CAPTCHA detection, face-lock detection, and every manual visual test.
+# - CLEAN: Rejoin now performs only exact-PID stop + plain am start. It never
+#          restores bounds, resizes windows, or uses Android freeform at runtime.
+# - SAFE: Auto layout reserves a spare grid cell for Termux whenever possible.
 #
 import os
 import base64
