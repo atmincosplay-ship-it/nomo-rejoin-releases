@@ -2375,6 +2375,7 @@ import base64
 import copy
 import functools
 from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 import sys
 import json
@@ -2402,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.231"
+__version__ = "V4.81.232"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -40821,6 +40822,75 @@ def roblox_http_error_text(e):
 
 
 
+# Only the interactive server batch can suspend and restart a package.
+_server_attempt = ContextVar("server_attempt", default=None)
+
+
+class _ServerRateLimit(Exception):
+    def __init__(self, headers):
+        super().__init__("HTTP 429")
+        self.retry_after = next((str(v).strip() for k, v in (headers or {}).items()
+                                 if k.lower() == "retry-after"), "")
+
+
+def _server_delay(value, retry):
+    from email.utils import parsedate_to_datetime
+    from math import ceil
+    if re.fullmatch(r"[0-9]{1,15}", value):
+        return max(1, int(value))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(1, ceil(date.timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return min(3600, 900 * 2 ** retry)
+
+
+def _server_wait(pkg, seconds):
+    from math import ceil
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = ceil(deadline - time.monotonic())
+        if remaining <= 0:
+            return True
+        minutes, secs = divmod(remaining, 60)
+        print(f"[{pkg}] HTTP 429 • batch paused • retry in {minutes}m {secs:02d}s • Q + Enter to stop", flush=True)
+        for _ in range(min(remaining, 60)):
+            # Read only this menu's input. A previous watchdog may have
+            # stopped with Q and left its global stop flag set.
+            try:
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    if sys.stdin.readline().strip().lower() in {"q", "quit", "stop", "exit"}:
+                        return False
+            except (OSError, ValueError, TypeError):
+                pass
+            time.sleep(1)
+
+
+def _server_batch(selected, process, checkpoint):
+    for pkg in selected:
+        attempt = {"retry": 0}
+        while True:
+            token = _server_attempt.set(attempt)
+            try:
+                process(pkg, attempt)
+                break
+            except _ServerRateLimit as exc:
+                wait = _server_delay(exc.retry_after, attempt["retry"])
+            finally:
+                _server_attempt.reset(token)
+            checkpoint()
+            if attempt["retry"] >= 3:
+                print(col(f"[{pkg}] HTTP 429 persists. Stop here and wait at least {wait}s before retrying.", RED))
+                return pkg
+            if not _server_wait(pkg, wait):
+                return pkg
+            attempt["retry"] += 1
+            print(f"[{pkg}] Resuming • checking account and existing servers again.")
+    return None
+
+
 def _roblox_json_request(url, cookie="", method="GET", payload=None, timeout=20, xsrf_token=""):
     """Return (json_data, error_text, response_headers) for a Roblox web API call."""
     headers = {
@@ -40842,6 +40912,9 @@ def _roblox_json_request(url, cookie="", method="GET", payload=None, timeout=20,
             data = json.loads(raw) if raw.strip() else {}
             return data, "", dict(resp.headers.items())
     except urllib.error.HTTPError as e:
+        if e.code == 429 and _server_attempt.get() is not None:
+            e.close()
+            raise _ServerRateLimit(e.headers)
         detail = roblox_http_error_text(e)
         return None, f"HTTP {e.code}" + (f" {detail}" if detail else ""), dict(e.headers.items())
     except Exception as e:
@@ -41005,6 +41078,7 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
     seen = set()
     all_items = []
     errors = []
+    owner_checked = False
     for endpoint in endpoints:
         url = endpoint
         pages = 0
@@ -41013,6 +41087,11 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             data, err, _ = _roblox_json_request(url, cookie=cookie, timeout=20)
             if err:
                 errors.append(err)
+                break
+            valid_page = isinstance(data, list) or (isinstance(data, dict) and any(
+                isinstance(data.get(key), list) for key in ("data", "privateServers", "vipServers", "servers")))
+            if not valid_page:
+                errors.append("invalid server list")
                 break
             for item in _private_server_items_from_response(data):
                 # Preserve provenance only for the authenticated owner's list.
@@ -41031,6 +41110,8 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             if isinstance(data, dict):
                 cursor = str(data.get("nextPageCursor") or data.get("nextCursor") or "").strip()
             if not cursor:
+                if "/my-private-servers?" in endpoint:
+                    owner_checked = True
                 break
             sep = "&" if "?" in endpoint else "?"
             url = endpoint + sep + urllib.parse.urlencode({"cursor": cursor})
@@ -41045,6 +41126,9 @@ def fetch_owned_private_servers(cookie, place_id, universe_id, user_id=None):
             item = _merge_private_server_item(item, fetch_private_server_metadata(cookie, item["id"]), prefer_extra=True)
         enriched.append(item)
     enriched.sort(key=lambda x: (not bool(x.get("active", True)), not bool(x.get("link_code") or x.get("access_code"))))
+    attempt = _server_attempt.get()
+    if attempt is not None:
+        attempt["owner_checked"] = owner_checked
     return enriched, "; ".join(dict.fromkeys(errors))
 
 
@@ -41137,7 +41221,7 @@ def create_private_server(cookie, universe_id, name="NOMO Hatcher", expected_pri
         timeout=25,
         xsrf_token=xsrf_token,
     )
-    if err:
+    if err and err.split()[:2] == ["HTTP", "403"]:
         # Roblox can rotate the token between the probe and purchase request.
         token2 = headers.get("x-csrf-token") or headers.get("X-CSRF-TOKEN")
         if token2 and token2 != xsrf_token:
@@ -41151,6 +41235,9 @@ def create_private_server(cookie, universe_id, name="NOMO Hatcher", expected_pri
             )
     if err or not data:
         return None, err or "empty create response"
+    attempt = _server_attempt.get()
+    if attempt is not None:
+        attempt["created"] = True
     item = _normalize_private_server_item(data)
     if item and item.get("id") and not (item.get("link_code") or item.get("access_code")):
         item = _merge_private_server_item(item, fetch_private_server_metadata(cookie, item["id"]), prefer_extra=True)
@@ -42330,7 +42417,8 @@ def auto_fetch_private_servers(
     changed = False
     results = []
 
-    for pkg in selected:
+    def process(pkg, attempt):
+        nonlocal changed
         print(col(f"\n[{pkg}]", CYAN))
         cookie, username, user_id, preflight_status, preflight_note = (
             private_server_cookie_preflight(pkg, cfg, cache)
@@ -42338,10 +42426,14 @@ def auto_fetch_private_servers(
         if not cookie:
             print(col(f"{preflight_note}; skipped.", RED))
             results.append((pkg, preflight_status))
-            continue
+            return
         print(col(f"Identity preflight: {preflight_note}", DIM))
         print(f"Account: {username} ({user_id})")
 
+        if attempt.setdefault("account", str(user_id)) != str(user_id):
+            print(col("Account changed during pause. Skipping this package.", RED))
+            results.append((pkg, "ACCOUNT CHANGED"))
+            return
         profile = _hatcher_profile_for_package(hcfg, cfg, pkg, username=username)
         previous_name = str(profile.get("hatcher_name") or "").strip()
         saved_owner_id = str(profile.get("private_server_owner_id") or "").strip()
@@ -42442,6 +42534,7 @@ def auto_fetch_private_servers(
                 YELLOW,
             ))
 
+        attempt["owner_checked"] = False
         servers, fetch_err = fetch_owned_private_servers(cookie, place_id, universe_id, user_id=user_id)
         wrong_place_servers = []
         correct_or_unknown_servers = []
@@ -42489,6 +42582,10 @@ def auto_fetch_private_servers(
         # create and hit the one-server limit. A local-only saved link is not
         # trusted here because packages can change accounts and then keep a
         # stale private link that returns Roblox 524 "no permission".
+        if not existing and attempt["retry"] and not attempt["owner_checked"]:
+            print(col("Ownership lookup incomplete after pause. Skipping creation.", RED))
+            results.append((pkg, "OWNERSHIP UNVERIFIED"))
+            return
         if not existing and saved_item:
             verified = None
             if saved_item.get("id"):
@@ -42555,6 +42652,10 @@ def auto_fetch_private_servers(
                 ))
 
         if not existing and create_missing:
+            if attempt.get("created"):
+                print(col("Creation already succeeded. Recheck the join link later.", YELLOW))
+                results.append((pkg, "CREATED • LINK PENDING"))
+                return
             server_name = f"NOMO {username}"[:50]
 
             # First try expectedPrice=0. This is safe: a paid purchase cannot go
@@ -42585,7 +42686,7 @@ def auto_fetch_private_servers(
                     if confirm != f"BUY {paid_price}":
                         print(col("Paid creation skipped.", YELLOW))
                         results.append((pkg, "PAID SKIPPED"))
-                        continue
+                        return
                     usable, create_err = create_private_server(
                         cookie,
                         universe_id,
@@ -42596,7 +42697,7 @@ def auto_fetch_private_servers(
             if not usable:
                 print(col(f"Create API rejected this account: {create_err}", RED))
                 results.append((pkg, "CREATE FAILED"))
-                continue
+                return
 
             usable = _refresh_created_private_server(
                 cookie,
@@ -42612,7 +42713,7 @@ def auto_fetch_private_servers(
             detail = fetch_err or "no owned or saved private server"
             print(col(f"No server found: {detail}", YELLOW))
             results.append((pkg, "NOT FOUND"))
-            continue
+            return
 
         usable = usable or existing
         actual_place_id = str(
@@ -42648,7 +42749,7 @@ def auto_fetch_private_servers(
                 RED,
             ))
             results.append((pkg, f"WRONG PLACE {actual_place_id}"))
-            continue
+            return
         usable, invite_note = _setup_owned_invite(cookie, usable, saved_item, user_id, place_id, created)
         profile["invite_setup_note"] = invite_note
         print(col(invite_note, CYAN))
@@ -42766,17 +42867,26 @@ def auto_fetch_private_servers(
             print(col("Existing server kept; Roblox returned no join code. No duplicate create was attempted.", YELLOW))
         results.append((pkg, f"{action} | {invite_note}"))
 
-    if changed:
-        save_hatcher_config(hcfg)
+    def checkpoint():
+        if changed:
+            save_hatcher_config(hcfg)
+
+    stopped = _server_batch(selected, process, checkpoint)
+    if stopped:
+        results.append((stopped, "RATE LIMITED • STOPPED"))
+        print(col(f"Server batch stopped at {stopped}. Later packages were left untouched.", YELLOW))
+    else:
+        checkpoint()
 
     print("\nResult:")
     for pkg, result in results:
         color = YELLOW if "FRIENDS FAILED" in result or "SKIPPED" in result or result == "NOT FOUND" else (GREEN if "SAVED" in result else RED)
         print(f"  {short_pkg(pkg):<10} {col(result, color)}")
-    print(col("\nDone. These links will be used on the next private-server rejoin; nothing was added to a loop.", GREEN if changed else YELLOW))
+    if not stopped:
+        print(col("\nDone. These links will be used on the next private-server rejoin; nothing was added to a loop.", GREEN if changed else YELLOW))
     if pause_at_end:
         pause()
-    return {"changed": changed, "results": results}
+    return {"changed": changed, "results": results, "stopped": stopped}
 
 
 # ============================================================
@@ -46932,7 +47042,7 @@ def run_private_server_fetch_shared(
     changed = bool(
         result.get("changed")
     )
-    ok = bool(ready) and not missing
+    ok = bool(ready) and not missing and not result.get("stopped")
 
     result.update({
         "ok": ok,
@@ -47315,7 +47425,7 @@ def setup_hatcher_private_servers_shared(
         or []
     )
 
-    ok = bool(ready) and not missing
+    ok = bool(ready) and not missing and not shared.get("stopped")
     if ok:
         message = (
             "Hatcher private-server setup ready for "
@@ -47837,7 +47947,7 @@ def new_redfinger_setup_wizard(cfg=None):
             or ""
         )
 
-        if backend_ok:
+        if backend_ok and not (server_result or {}).get("stopped"):
             print(
                 col(
                     "Force first Hatcher D1 report: YES (automatic)",
@@ -47899,7 +48009,7 @@ def new_redfinger_setup_wizard(cfg=None):
         bcfg["enabled"] = True
         save_booster_config(bcfg)
 
-        if backend_ok:
+        if backend_ok and not (server_result or {}).get("stopped"):
             print(
                 col(
                     "Force first Booster D1 report: YES (automatic)",
@@ -47958,6 +48068,11 @@ def new_redfinger_setup_wizard(cfg=None):
         hcfg["enabled"] = False
         hcfg["jsonbin_hatchers_enabled"] = False
         save_hatcher_config(hcfg)
+
+    if isinstance(server_result, dict) and server_result.get("stopped"):
+        print(col("Setup paused at private servers. Run setup again for unfinished packages.", YELLOW))
+        pause()
+        return
 
     if not ascension:
         clear()
