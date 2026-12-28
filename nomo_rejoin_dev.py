@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.247"
+__version__ = "V4.81.248"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -54754,6 +54754,99 @@ def noka_verification_detector_test_menu(cfg):
     pause()
 
 
+def _verification_report_rows(cfg, holds, mappings, schedule, stamp):
+    names = {t.get("package"): t.get("user_name") for t in cfg.get("tabs", []) if isinstance(t, dict)}
+    names.update({pkg: entry["user_name"] for pkg, entry in mappings.items()})
+    rows = []
+    def valid_name(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,20}", value) else "-"
+    def valid_pkg(value):
+        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", value)
+    for pkg, entry in holds.items():
+        if not valid_pkg(pkg) or not isinstance(entry, dict):
+            continue
+        expiry = entry.get("retry_at")
+        if type(expiry) in (int, float) and 0 < expiry <= stamp:
+            continue
+        reason = str(entry.get("reason", "")).lower().replace("_", " ")
+        if "account locked" in reason or reason == "account lock":
+            label = "Account locked"
+        elif "face lock" in reason:
+            label = "Face verification"
+        elif "captcha" in reason:
+            label = "CAPTCHA"
+        elif "challenge" in reason:
+            label = "Challenge"
+        elif reason in ("invalid", "manual login", "login required", "logged out"):
+            label = "Login required"
+        elif reason in ("account banned", "api user moderated"):
+            label = "Moderation"
+        else:
+            label = "Other hold"
+        ts = entry.get("timestamp")
+        when = "-"
+        if type(ts) in (int, float) and 0 < ts <= stamp:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+        rows.append((pkg, valid_name(names.get(pkg)), label, when))
+    listed = {row[0] for row in rows}
+    for key, record in schedule.items():
+        if not isinstance(record, dict) or record.get("status") != "No fresh data":
+            continue
+        pkg, _, account = key.partition("/")
+        if not valid_pkg(pkg) or pkg in listed or valid_name(account) == "-":
+            continue
+        name = valid_name(names.get(pkg))
+        if name != "-" and name.casefold() != account.casefold():
+            continue
+        rows.append((pkg, name if name != "-" else account, "Unverified timeout", "-"))
+    return sorted(rows)
+
+
+def verification_report_menu(cfg):
+    root = Path.home() / ".nomo"
+    clear()
+    banner("VERIFICATION REPORT", cfg)
+    holds, health = _load_captcha_holds()
+    if health.get("status") in ("corrupt", "recovered"):
+        print("Hold data may be incomplete. Check local storage.")
+    try:
+        mappings = _garden_mappings(root / "garden-accounts.json")
+    except (OSError, ValueError):
+        mappings = {}
+        print("Garden mappings unreadable. Showing configured names.")
+    schedule = {}
+    try:
+        data = json.loads((root / "garden-rotation.json").read_text())
+        if not isinstance(data, dict):
+            raise ValueError
+        schedule = data
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        print("Rotation data unreadable. Showing holds only.")
+    rows = _verification_report_rows(cfg, holds, mappings, schedule, time.time())
+    print("Saved records only. Names reflect current mappings. Timeouts do not confirm a lock.")
+    if not rows:
+        print("No saved active holds or rotation timeouts found.")
+        pause()
+        return
+    headers = ["Package", "Mapped account", "Saved status", "Hold time (local)"]
+    draw_table(headers, [[(v, WHITE) for v in row] for row in rows], [14, 20, 18, 17], cfg)
+    if input("1. Save local report (TXT)   Enter to return: ").strip() == "1":
+        import tempfile
+        try:
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
+                    prefix="verification-", suffix=".txt", delete=False) as out:
+                out.write("Saved records only. Timeouts do not confirm a lock.\n")
+                for row in [headers, *rows]:
+                    out.write("\t".join(row) + "\n")
+            print(f"Saved {len(rows)} records to {out.name}")
+        except OSError:
+            print("Could not save report. Check local storage.")
+        pause()
+
+
 def advanced_tools_menu(cfg):
     """Less-used tools moved out of the daily main menu."""
     while True:
@@ -54773,12 +54866,13 @@ def advanced_tools_menu(cfg):
             ("8", "APK download / install", CYAN, WHITE),
             ("9", "Verification detector (read only)", CYAN, WHITE),
             ("10", "Send Hatcher PS to webhook", CYAN, WHITE),
+            ("11", "Verification report (local)", CYAN, WHITE),
             ("0", "Back", RED, WHITE),
         ]
         draw_boxed_menu(rows, cfg)
 
         drain_stdin()
-        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "q", "b", "back"})
+        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "q", "b", "back"})
         if choice in {"0", "q", "b", "back", None}:
             return
 
@@ -54802,6 +54896,8 @@ def advanced_tools_menu(cfg):
             noka_verification_detector_test_menu(cfg)
         elif choice == "10":
             send_hatcher_private_servers_webhook(cfg)
+        elif choice == "11":
+            verification_report_menu(cfg)
 
 
 def main():
