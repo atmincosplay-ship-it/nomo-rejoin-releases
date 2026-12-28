@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.239"
+__version__ = "V4.81.240"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -33276,9 +33276,9 @@ def _exo_pet_identity_container(path, value):
     """Identify only account-specific pet membership / pet UUID values."""
     key = str(path[-1] if path else "").strip().lower()
 
-    # EXO serializes an empty toy selection as [] and selected toys as a map.
+    # EXO serializes an empty selection as [] and selected names as a map.
     # Keep UUID-bearing or unfamiliar lists protected by the team rule below.
-    if key == "pet_mut_xpteam_boosts" and isinstance(value, list) and all(
+    if key in {"pet_mut_xpteam_boosts", "pet_mutation_team_list", "pet_mut_xpteam_petlist"} and isinstance(value, list) and all(
         isinstance(item, str) and not _exo_is_uuid_string(item) for item in value
     ):
         return False
