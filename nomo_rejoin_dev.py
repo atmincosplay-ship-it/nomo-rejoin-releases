@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.242"
+__version__ = "V4.81.243"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9506,7 +9506,7 @@ def _rotation_ready(pkg, cfg, testing=False):
         except _RotationConflict as exc:
             reason = str(exc).removeprefix("Rotation halted. ")
         cfg.get("_rotation_idle", {}).pop(pkg, None)
-    print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry in 5m"), flush=True)
+    print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry scheduled"), flush=True)
     return None, ("Deferred", now() + 300)
 
 
@@ -10197,6 +10197,25 @@ def _run_garden_rotation(cfg, tabs, root, attempts=0):
         raise
 
 
+def _rotation_retry_record(previous, status, due):
+    """Back off repeated failures for one package/account pair only."""
+    record = {"due": due, "status": status}
+    if not due or status in ("Verified +10", "Cooldown", "Low funds", "Done", "Check account", "Stopped"):
+        return record
+    if status == "Deferred":
+        minutes = 5
+    elif status in ("EXO key missing", "NOMO loader missing", "Check private server", "EXO compile failed"):
+        minutes = 30
+    else:
+        minutes = 15
+    prior = previous.get("failures", 0)
+    if type(prior) is not int or prior < 0 or previous.get("status") != status:
+        prior = 0
+    minutes = min(60, minutes * 2 ** min(prior, 4))
+    record.update(failures=prior + 1, due=max(due, now() + minutes * 60))
+    return record
+
+
 def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     history = root / "garden-400.json"
     schedule = root / "garden-rotation.json"
@@ -10248,7 +10267,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             alerts.result(accounts[key])
         if not queue:
             return
-        print("Q + Enter to stop. Blocked launches retry in 5m. Low funds retry in 24h. Other failures retry in 15m.")
+        print("Q + Enter to stop. Retries start at 5–30m and double up to 1h. Low funds retry in 24h.")
         while queue and not _rejoin_only_poll_stop():
             alerts.summary(accounts)
             key = min(queue, key=lambda k: queue[k][0])
@@ -10298,13 +10317,18 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress if live or alerts.url else None)
             if status == "Stopped":
                 break
-            print(f"{tab['user_name']} • {status}", flush=True)
+            record = _rotation_retry_record(saved.get(key, {}), status, due)
+            due = record["due"]
+            message = f"{tab['user_name']} • {status}"
+            if "failures" in record:
+                message += f" ×{record['failures']} • retry in {_rotation_wait_text(due - now())}"
+            print(message, flush=True)
             _protected_json_atomic_write(history, completed)
-            saved[key] = {"due": due, "status": status}
+            saved[key] = record
             _protected_json_atomic_write(schedule, saved)
             row[3:] = [status, due]
             alerts.result(row)
-            recent = recent[-2:] + [f"{tab['user_name']} • {status}"]
+            recent = recent[-2:] + [message]
             if live and len(queue) == 1 and not due:
                 _rotation_dashboard(cfg, accounts, recent, "No more scheduled visits.")
             if due:

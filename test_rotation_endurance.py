@@ -100,3 +100,22 @@ class Endurance(TestCase):
                 r["garden_coins"] = 0
             app._run_garden_rotation({}, tabs, root)
             self.assertEqual(len(launches), count * 40 + 3)
+
+    @patch.object(app, "now", return_value=1000)
+    def test_per_account_retry_schedule(self, clock):
+        for reason, expected in (
+            ("Deferred", [5, 10, 20, 40, 60, 60]),
+            ("No fresh data", [15, 30, 60, 60]),
+            ("EXO key missing", [30, 60, 60]),
+            ("Check private server", [30, 60, 60]),
+        ):
+            record = {}
+            for count, minutes in enumerate(expected, 1):
+                record = app._rotation_retry_record(json.loads(json.dumps(record)), reason, 1300)
+                self.assertEqual(record["due"], 1000 + minutes * 60)
+                self.assertEqual(record["failures"], count)
+            self.assertEqual(app._rotation_retry_record(record, "Launch failed", 1900)["failures"], 1)
+            for status, due in (("Verified +10", 15000), ("Low funds", 87400),
+                                ("Cooldown", 1234), ("Done", 0), ("Check account", 0)):
+                self.assertEqual(app._rotation_retry_record(record, status, due),
+                                 dict(status=status, due=due))

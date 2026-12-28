@@ -115,7 +115,7 @@ class Rotation(unittest.TestCase):
             self.assertEqual(launch.call_args.args[0], "free.nokaC")
             stop.assert_not_called()
             saved = json.loads((Path(folder) / "garden-rotation.json").read_text())
-            self.assertEqual(saved["free.nokaB/bob"], {"status":"Deferred", "due":1300})
+            self.assertEqual(saved["free.nokaB/bob"], {"status":"Deferred", "due":1300, "failures":1})
             self.assertEqual([c.args[0] for c in wait.call_args_list], [5, 15, 30])
 
     def test_completion_and_cooldown_skip(self):
