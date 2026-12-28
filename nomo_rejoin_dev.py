@@ -2401,7 +2401,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.225"
+__version__ = "V4.81.226"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -33030,19 +33030,23 @@ def _exo_scrub_master_pet_identity(obj):
     result = copy.deepcopy(obj)
 
     def walk(node, path=()):
-        if not isinstance(node, dict):
-            return
-        for key in list(node.keys()):
-            value = node[key]
-            child = path + (str(key),)
-            if _exo_pet_identity_container(child, value):
-                if isinstance(value, list):
-                    node[key] = []
-                elif isinstance(value, str):
+        if isinstance(node, list):
+            for index, entry in enumerate(node):
+                if _exo_is_uuid_string(entry):
+                    node[index] = ""
+                else:
+                    walk(entry, path)
+        elif isinstance(node, dict):
+            for key, value in list(node.items()):
+                child = path + (str(key),)
+                if _exo_is_uuid_string(key):
+                    del node[key]
+                elif _exo_pet_identity_container(child, value):
+                    node[key] = [] if isinstance(value, list) else ""
+                elif _exo_is_uuid_string(value):
                     node[key] = ""
-                continue
-            if isinstance(value, dict):
-                walk(value, child)
+                else:
+                    walk(value, child)
 
     walk(result)
     return result
@@ -33153,29 +33157,39 @@ def _exo_identity_summary(identity):
     }
 
 
-def _exo_preflight_existing_file1(plan):
-    """Require exact current per-UID File1 before any offline stop or write."""
-    failures = []
-    snapshots = []
+def _exo_file1_source(target):
+    """Only a genuinely absent path is eligible for first-time setup."""
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "invalid", None
+    if target.is_symlink() or not target.is_file():
+        return "invalid", None
+    data = _exo_load_json_file(target)
+    return ("existing", data) if data is not None else ("invalid", None)
 
+
+def _exo_preflight_existing_file1(plan, *, cloud=False):
+    failures, snapshots = [], []
     for item in plan:
         target = Path(item["exo_dir"]) / f"{item['uid']}file1.json"
-        existing = _exo_load_json_file(target)
-        if existing is None:
-            failures.append(
-                f"{item['username']} UID={item['uid']}: missing/unreadable exact "
-                f"existing File1: {target}"
-            )
+        item.pop("_exo_create_file1", None)
+        status, existing = _exo_file1_source(target)
+        if status == "missing" and cloud and item.get("identity_source") == "live_cookie_api":
+            item["_exo_create_file1"] = True
+            existing = {}
+            print(f"{item['username']} • NEW File1 from cloud • empty pet teams")
+        elif existing is None:
+            reason = "missing, verify live account first" if status == "missing" else "damaged or unreadable"
+            failures.append(f"{item['username']} • File1 {reason} • {target}")
             continue
-
-        identity = _exo_collect_pet_identity(existing)
-        summary = _exo_identity_summary(identity)
+        summary = _exo_identity_summary(_exo_collect_pet_identity(existing))
         item["_exo_preflight_file1"] = str(target)
         item["_exo_preflight_identity_summary"] = summary
-
         snapshots.append((item, target, summary))
-
-    return (not failures), failures, snapshots
+    return not failures, failures, snapshots
 
 
 def _verify_exotic_install_plan(manifest, plan):
@@ -33500,6 +33514,7 @@ def install_exotic_master_plan(manifest, plan):
         return False, "Nothing to install.", []
 
     writes = {}
+    new_files = set()
 
     for item in plan:
         uid = str(item["uid"])
@@ -33507,11 +33522,16 @@ def install_exotic_master_plan(manifest, plan):
         item["preserved_identity_paths"] = {}
 
         exact_file1 = exo_dir / f"{uid}file1.json"
-        if _exo_load_json_file(exact_file1) is None:
-            return False, (
-                f"{item['username']} UID={uid}: exact existing File1 is missing/"
-                f"unreadable after offline prep: {exact_file1}; NOTHING WRITTEN"
-            ), []
+        status, file1 = _exo_file1_source(exact_file1)
+        create = item.get("_exo_create_file1", False)
+        if (status != ("missing" if create else "existing")
+                or (create and (item.get("_exo_preflight_file1") != str(exact_file1)
+                                or item.get("identity_source") != "live_cookie_api"))
+                or not isinstance(parsed.get(item["file1_name"]), dict)):
+            return False, f"{item['username']} • File1 changed or invalid. Rerun preview. Nothing written.", []
+
+        if create:
+            new_files.add(exact_file1)
 
         for master_name, suffix in (
             (item["file1_name"], "file1.json"),
@@ -33526,7 +33546,7 @@ def install_exotic_master_plan(manifest, plan):
                 return False, f"{master_name} missing/invalid.", []
 
             target = exo_dir / f"{uid}{suffix}"
-            existing_obj = _exo_load_json_file(target)
+            existing_obj = file1 if suffix == "file1.json" else _exo_load_json_file(target)
             try:
                 final_obj, preserved = _exo_build_identity_safe_master(master_obj, existing_obj)
             except ValueError as exc:
@@ -33578,7 +33598,16 @@ def install_exotic_master_plan(manifest, plan):
 
     written = 0
     for target, content in writes.values():
-        _exo_atomic_write_bytes(target, content)
+        try:
+            if target in new_files:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # A first game launch may have created this after preflight.
+                with target.open("xb") as output:
+                    output.write(content)
+            else:
+                _exo_atomic_write_bytes(target, content)
+        except OSError as exc:
+            return False, f"{target.name} • {type(exc).__name__} after {written} writes. Check files before retry.", backups
         written += 1
 
     preserved_total = sum(
@@ -34011,22 +34040,22 @@ def workspace_zip_tools_menu(cfg):
                     print(f"  {item['username']} ({item['uid']}) -> MARKET")
 
             preflight_ok, preflight_failures, preflight_rows = (
-                _exo_preflight_existing_file1(plan)
+                _exo_preflight_existing_file1(plan, cloud=choice == "10")
             )
             print("")
             print(col("PET-TEAM SOURCE PREFLIGHT:", BOLD))
             if not preflight_ok:
-                print(col(
-                    "FAIL — exact per-UID existing File1 is required; "
-                    "no clone will be stopped and no EXO file will be modified.",
-                    RED,
-                ))
                 for failure in preflight_failures:
-                    print(col("  " + failure, RED))
-                pause()
-                continue
+                    print(col("Skipped • " + failure, RED))
+                if choice != "10" or not preflight_rows:
+                    print("Install stopped before writing files.")
+                    pause()
+                    continue
+                plan = [row[0] for row in preflight_rows]
 
             for pf_item, pf_path, pf_summary in preflight_rows:
+                if pf_item.get("_exo_create_file1"):
+                    continue
                 print(
                     f"  {pf_item['username']} UID={pf_item['uid']} -> "
                     f"teams {pf_summary['nonempty_team_fields']}/"
@@ -47106,12 +47135,15 @@ def _ascension_install(cfg, selected, tabs):
             print(f"{pkg} • duplicate, mismatched or unverified account. Refresh usernames.")
             return False
         ids.add(uid)
-    ok, failures, _ = _exo_preflight_existing_file1(plan)
-    if not ok:
+    complete, failures, valid = _exo_preflight_existing_file1(plan, cloud=True)
+    if not complete:
         for failure in failures:
-            print(failure)
-        print("Open EXO on each affected account once to create its own File1, then retry.")
-        return False
+            print("Skipped • " + failure)
+        plan = [row[0] for row in valid]
+        ids = {str(item["uid"]) for item in plan}
+        if not plan:
+            return False
+    print(f"{len(plan)} selected for EXO install. Existing pet teams will be preserved.")
     if not _setup_yes_no("Stop selected clones, install Hatching settings and assign these UIDs locally?", default=False):
         return False
     ok, note, _ = _exo_stop_selected_for_offline_install(cfg, plan)
@@ -47139,7 +47171,7 @@ def _ascension_install(cfg, selected, tabs):
     groups["market"].difference_update(ids)
     _save_exo_uid_groups(groups)
     _dashboard_metadata(verified, rev)
-    return True
+    return complete
 
 
 def _ascension_sync_key(cfg, tabs):
@@ -47244,7 +47276,7 @@ def new_redfinger_setup_wizard(cfg=None):
     if ascension:
         role_label = "ASCENSION"
         print("Dedicated device setup disables reporting and enables only selected packages.")
-        print("Stop other rejoiners first. EXO must have created a personal File1 for each account.")
+        print("Stop other rejoiners first. Cloud setup creates missing EXO File1 files with empty teams.")
         if not _setup_yes_no("Continue with dedicated Ascension setup?", default=False):
             return
 

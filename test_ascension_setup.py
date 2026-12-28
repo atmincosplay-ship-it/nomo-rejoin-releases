@@ -127,3 +127,14 @@ class AscensionSetup(TestCase):
         self.assertEqual(server.call_args.kwargs["place_id_override"], "126884695634066")
         self.assertFalse(server.call_args.kwargs["sync_market_access"])
         finish.assert_called_once_with(cfg, selected, counters, True)
+
+    def test_damaged_file_skips_only_affected_uid(self):
+        def preview(plan, *, cloud):
+            self.assertTrue(cloud)
+            return False, ["pkg2 damaged"], [(item, None, {}) for item in plan if item["uid"] != "2"]
+        self.preview.side_effect = preview
+        app._verify_exotic_install_plan.side_effect = lambda _, plan: [(item, True, "") for item in plan]
+        self.assertFalse(self.run_install())
+        self.assertEqual(len(self.install.call_args.args[1]), 14)
+        self.assertNotIn("pkg2", [item["pkg"] for item in self.stop.call_args.args[1]])
+        self.assertEqual(self.save.call_args.args[0]["market"], {"2", "99"})
