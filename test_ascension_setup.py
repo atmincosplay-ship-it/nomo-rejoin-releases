@@ -203,3 +203,33 @@ class RotationWindow(TestCase):
                 self.assertTrue(apply())
                 self.assertEqual(status.call_count, 2)
                 stop.assert_not_called()
+
+class RotationChecks(TestCase):
+    def test_mixed_batch(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, tabs = {}, []
+            for i in range(15):
+                folder = Path(tmp) / str(i)
+                exo = folder / "exotichub99"
+                exo.mkdir(parents=True)
+                tabs.append(dict(package=f"clone{i}", user_id=str(i+1),
+                                 executor_storage="custom_global", workspace_path=str(folder),
+                                 autoexec_path=str(folder), _rotation_host="clone1",
+                                 _rotation_link="roblox://navigation/share_links?code=test&type=Server"))
+                if i:
+                    (folder / app.AUTOEXEC_PET_COUNTER_FILE).write_text(app.pet_counter_autoexec_source())
+                if i != 2:
+                    (folder / app.AUTOEXEC_MARKET_LOADER_FILE).write_text(app.MARKET_LOADER_AUTOEXEC_TEMPLATE)
+                if i != 3:
+                    (exo / f"{i+1}file1.json").write_text(
+                        {4: '{"fast_ascen":false}', 5: 'bad'}.get(i, '{"fast_ascen":true}'))
+            tabs[-1]["_rotation_link"] = ""
+            with patch("builtins.print") as output, patch.object(app, "force_stop_package") as stop:
+                self.assertEqual(app._rotation_setup_check(cfg, tabs), tabs[1:-1])
+                stop.assert_not_called()
+            self.assertEqual(list(cfg["_rotation_tabs"]), cfg["_rotation_selected"])
+            for msg in ("13/15 included • 4 with warnings", "Auto Ascend OFF", "EXO File1 invalid",
+                        "EXO File1 missing", "EXO AutoExec missing", "counter missing", "private route missing"):
+                self.assertIn(msg, str(output.call_args_list))

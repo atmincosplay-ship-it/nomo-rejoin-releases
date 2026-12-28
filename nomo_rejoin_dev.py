@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.241"
+__version__ = "V4.81.242"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9327,6 +9327,63 @@ def _rotation_private_plan(tabs, selected, profiles, cfg):
     return plan
 
 
+def _rotation_setup_check(cfg, selected):
+    """Inspect local files before shutdown. Never launch or edit during checks."""
+    ready = []
+    warnings = 0
+    print("ASCENSION • Checking saved private routes and local files")
+    for tab in selected:
+        pkg = tab["package"]
+        errors, notes = [], []
+        if not is_private_restock_route(tab.get("_rotation_link")):
+            errors.append("private route missing")
+        for filename, label, marker in (
+            (AUTOEXEC_PET_COUNTER_FILE, "counter", "garden_coins"),
+            (AUTOEXEC_MARKET_LOADER_FILE, "EXO AutoExec", "exotichub.app/auto.lua"),
+        ):
+            paths = autoexec_paths_for_tab(tab, "1", filename=filename)
+            try:
+                content = paths[0].read_text(encoding="utf-8-sig") if paths else ""
+            except (OSError, UnicodeError):
+                content = ""
+            if not content.strip():
+                (errors if filename == AUTOEXEC_PET_COUNTER_FILE else notes).append(
+                    label + " missing, empty or unreadable")
+            elif marker not in content:
+                notes.append(label + " unrecognized")
+
+        root = _executor_workspace_root_for_tab(tab)
+        uid = str(tab.get("user_id") or tab.get("roblox_user_id") or "")
+        if not uid:
+            state, err = read_state(tab)
+            uid = _rotation_identity(tab, state) if not err else ""
+        if not root or not re.fullmatch(r"[1-9][0-9]*", uid):
+            notes.append("EXO workspace or UID unknown")
+        else:
+            status, data = _exo_file1_source(root / "exotichub99" / f"{uid}file1.json")
+            if data is None:
+                notes.append("EXO File1 " + status)
+            else:
+                flag = data.get("auto_ascend", data.get("fast_ascen"))
+                if flag is not True:
+                    notes.append("Auto Ascend OFF" if flag is False else "Auto Ascend unknown")
+        if not errors:
+            ready.append(tab)
+            warnings += bool(notes)
+        label = "SKIP" if errors else "WARN" if notes else "OK"
+        print(f"{pkg} • {label} • PRIVATE via {tab.get('_rotation_host', '?')} • "
+              + (" • ".join(errors + notes) or "counter, AutoExec, EXO File1 and Auto Ascend"))
+    print(f"{len(ready)}/{len(selected)} included • {warnings} with warnings")
+    if warnings:
+        print("Check EXO settings in 17 → 10. Warnings allow Pandora or custom loaders.")
+    if len(ready) < len(selected):
+        print("Skipped packages left untouched. Check counter installation and private routes.")
+    cfg["_rotation_idle"] = {}
+    cfg["_rotation_selected"] = [t["package"] for t in ready]
+    cfg["_rotation_tabs"] = {t["package"]: t for t in ready}
+    return ready
+
+
 def _rotation_background(pkg, cfg, replacement):
     """Accept a stable taskless replacement only after the account counter goes quiet."""
     def blocked(reason):
@@ -9843,8 +9900,8 @@ def _resume_run():
                            _rotation_idle={})
                 selected = _rotation_private_plan(tabs, selected, list(hatcher_profiles(
                     load_hatcher_config(), enabled_only=False)), cfg)
-                cfg["_rotation_tabs"] = {t["package"]: t for t in selected}
-                if checkpoint.exists():
+                selected = _rotation_setup_check(cfg, selected)
+                if selected and checkpoint.exists():
                     _run_garden_rotation(cfg, selected, root, attempts + 1)
         return True
 
@@ -9930,11 +9987,11 @@ def garden_rotation_menu(cfg):
                 return
             profiles = list(hatcher_profiles(load_hatcher_config(), enabled_only=False))
             selected = _rotation_private_plan(tabs, selected, profiles, cfg)
-            cfg["_rotation_tabs"] = {tab["package"]: tab for tab in selected}
-            cfg["_rotation_idle"] = {}
-            for tab in selected:
-                label = "PRIVATE via " + tab["_rotation_host"]
-                print(f"{tab['package']} • requested route {label}")
+            selected = _rotation_setup_check(cfg, selected)
+            if not selected:
+                print("No eligible accounts. No apps closed.")
+                pause()
+                return
             print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
             if mode == "t":
                 _test_garden_rotation(cfg, selected)

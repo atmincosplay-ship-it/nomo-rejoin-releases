@@ -58,7 +58,10 @@ with app._rejoin_controller('market'), app._resume_session(
 
     def test_ascension_subset(self):
         app._resume_command("on")
-        tabs = self.cfg["tabs"] + [dict(package="b", user_name="two")]
+        (self.home / app.AUTOEXEC_PET_COUNTER_FILE).write_text(app.pet_counter_autoexec_source())
+        tabs = self.cfg["tabs"] + [dict(package="b", user_name="two", user_id="2",
+            autoexec_path=str(self.home), _rotation_host="b",
+            _rotation_link="roblox://navigation/share_links?code=test&type=Server")]
         self.path.write_text(json.dumps(dict(mode="ascension", attempts=0,
             accounts=app._resume_accounts({}, "ascension", tabs[1:]))))
         with patch.object(app, "garden_tracker_tabs", return_value=tabs), patch.object(
