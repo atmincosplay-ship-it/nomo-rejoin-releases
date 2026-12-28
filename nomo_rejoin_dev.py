@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.255 — Advanced 13: recent package-scoped verification log diagnostic (read only).
 # V4.81.254 — Advanced 12: manual experimental experience playability diagnostic.
 # V4.81.253 — Option 7: refresh stale cached sessions on entry; persist HTTP 429 cooldown.
 # V4.81.252 — Option 7: I selects every displayed package except Valid.
@@ -2408,7 +2409,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.254"
+__version__ = "V4.81.255"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -55520,6 +55521,133 @@ def game_eligibility_test_menu(cfg):
     pause()
 
 
+def _verification_log_process_snapshot(cfg, packages):
+    """Resolve exact package and subprocess PIDs with one Android query."""
+    code, out = shell_timeout("ps -A -o PID,NAME 2>/dev/null", cfg,
+                              capture=True, timeout=6)
+    if code != 0 or not str(out or "").strip():
+        return None
+    found = {pkg: set() for pkg in packages}
+    for line in out.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
+            continue
+        pid, name = int(fields[0]), fields[1].strip()
+        if pid <= 0:
+            continue
+        for pkg in packages:
+            if _process_name_matches_package(name, pkg):
+                found[pkg].add(pid)
+                break
+    return found
+
+
+def _verification_log_evidence(output, pid, stamp, seconds):
+    """Return fixed categories and timestamps, never raw message text or headers."""
+    matches = {}
+    lines = 0
+    for line in str(output or "").splitlines():
+        # logcat -v epoch: timestamp PID TID priority TAG: message
+        item = re.match(r"^\s*(\d{9,12}(?:\.\d+)?)\s+(\d+)\s+\d+\s+[VDIWEFAS]\s+[^:]*:\s*(.*)$", line)
+        if not item or int(item.group(2)) != pid:
+            continue
+        ts = float(item.group(1))
+        if not stamp - seconds <= ts <= stamp + 2:
+            continue
+        lines += 1
+        message = item.group(3).lower()
+        if re.search(r"\bpress[ -]+and[ -]+hold\b|\bhold the button to confirm\b", message):
+            label = "Press/Hold mention"
+        elif re.search(r"\b(?:captcha|human verification|verify you are human)\b.{0,40}\b(?:required|requested|challenge)\b|\b(?:captcha|required)\s+challenge\b|\bchallenge(?:type|_type| type)?\s*[=:]\s*[\"']?captcha\b", message):
+            label = "CAPTCHA challenge mention"
+        elif re.search(r"\b(?:captcha|arkose|human verification|verify you are human|start puzzle)\b", message):
+            label = "Verification-related mention"
+        else:
+            continue
+        count, latest = matches.get(label, (0, 0.0))
+        matches[label] = (count + 1, max(latest, ts))
+    return lines, matches
+
+
+def verification_client_log_test_menu(cfg):
+    """Manual log-only check; no screen reading, game operations, or network."""
+    selected = choose_packages_common(cfg, "SELECT ACCOUNTS FOR LOG TEST",
+                                       multi=True, installed_only=True, include_discovered=True)
+    if not selected:
+        return
+    clear()
+    banner("VERIFICATION CLIENT LOG TEST", cfg)
+    print(col("Read-only Android logs; no screenshot, API, or verification action.", DIM))
+    print(col("Only recent keyword categories and timestamps are shown. No raw messages.", DIM))
+    raw = clean_terminal_input(input("Look back in seconds [300; 0 = back]: "))
+    if raw == "0":
+        return
+    try:
+        seconds = int(raw or "300")
+        if not 30 <= seconds <= 900:
+            raise ValueError
+    except ValueError:
+        print(col("Use 30–900 seconds.", YELLOW))
+        pause()
+        return
+    before = _verification_log_process_snapshot(cfg, selected)
+    if before is None:
+        print(col("Android process query unavailable.", YELLOW))
+        pause()
+        return
+    entries = {e["package"]: e for e in package_registry_entries(cfg) if e.get("installed")}
+    results = {}
+    print(col("Reading recent selected-package log buffers...", DIM))
+    for pkg in selected:
+        pids = before.get(pkg, set())
+        total = 0
+        failures = 0
+        categories = {}
+        for pid in sorted(pids):
+            # PID is a positive integer from the exact-name Android process snapshot.
+            code, output = shell_timeout(
+                f"logcat -d -b main -b system -v epoch --pid={pid} -t 2000",
+                cfg, capture=True, timeout=10,
+            )
+            if code != 0:
+                failures += 1
+                continue
+            lines, matches = _verification_log_evidence(output, pid, time.time(), seconds)
+            total += lines
+            for label, (count, latest) in matches.items():
+                old_count, old_latest = categories.get(label, (0, 0.0))
+                categories[label] = (old_count + count, max(old_latest, latest))
+        results[pkg] = (pids, total, failures, categories)
+
+    after = _verification_log_process_snapshot(cfg, selected)
+    print("")
+    for pkg in selected:
+        username = (entries.get(pkg) or {}).get("username", pkg)
+        pids, total, failures, categories = results[pkg]
+        print(f"{short_pkg(pkg)} / {username}")
+        if after is None or after.get(pkg, set()) != pids:
+            print(col("  Process changed or query failed; result inconclusive.", YELLOW))
+            continue
+        if not pids:
+            print(col("  No running process; not checked.", DIM))
+            continue
+        if not categories:
+            reason = ("Log read unavailable" if failures == len(pids) else
+                      "No recent log lines" if not total else "No verification-related log evidence")
+            print(col(f"  {reason} ({total} recent lines).", YELLOW))
+        else:
+            for label, (count, latest) in sorted(categories.items()):
+                when = datetime.fromtimestamp(latest).strftime("%H:%M:%S")
+                print(col(f"  {label}: {count} mention(s), last {when}", YELLOW))
+            print(col(f"  Inspected {total} recent log lines.", DIM))
+        if failures:
+            print(col(f"  {failures} process log read(s) failed; partial observation.", YELLOW))
+    print("")
+    print(col("Log mentions are historical evidence, not confirmation of a current challenge.", DIM))
+    print(col("No evidence does not mean the account is challenge-free.", DIM))
+    pause()
+
+
 def advanced_tools_menu(cfg):
     """Less-used tools moved out of the daily main menu."""
     while True:
@@ -55541,12 +55669,13 @@ def advanced_tools_menu(cfg):
             ("10", "Send Hatcher PS to webhook", CYAN, WHITE),
             ("11", "Verification report (local)", CYAN, WHITE),
             ("12", "Game eligibility test (API)", CYAN, WHITE),
+            ("13", "Verification log test (read only)", CYAN, WHITE),
             ("0", "Back", RED, WHITE),
         ]
         draw_boxed_menu(rows, cfg)
 
         drain_stdin()
-        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "q", "b", "back"})
+        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "q", "b", "back"})
         if choice in {"0", "q", "b", "back", None}:
             return
 
@@ -55574,6 +55703,8 @@ def advanced_tools_menu(cfg):
             verification_report_menu(cfg)
         elif choice == "12":
             game_eligibility_test_menu(cfg)
+        elif choice == "13":
+            verification_client_log_test_menu(cfg)
 
 
 def main():
