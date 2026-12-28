@@ -2403,7 +2403,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.244"
+__version__ = "V4.81.245"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10009,6 +10009,31 @@ def _rotation_history(root, selected):
             return
 
 
+def _rotation_action(cfg, count):
+    actions = [
+        ("1", "Start rotation (Enter)", ""),
+        ("2", "Test once now", "t"),
+        ("3", "Compare process IDs", "d"),
+        ("4", "Restore window", "w"),
+        ("5", "Change Garden account", "m"),
+        ("6", "Discord notifications", "n"),
+        ("7", "Activity history", "h"),
+        ("0", "Back", "0"),
+    ]
+    print(f"\nASCENSION ROTATION • {count} selected")
+    draw_boxed_menu([(number, label, CYAN, GREEN if number == "1" else WHITE)
+                     for number, label, _ in actions], cfg)
+    choices = {number: key for number, _, key in actions}
+    choices.update({key: key for _, _, key in actions})
+    while True:
+        raw = input("Choose [1]: ").strip().lower()
+        if raw in choices:
+            return choices[raw]
+        if raw in ("q", "back"):
+            return "0"
+        print("Choose a number from 0 to 7.")
+
+
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
     import fcntl
@@ -10023,7 +10048,7 @@ def garden_rotation_menu(cfg):
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=[t["package"] for t in selected])
-    mode = input("Enter normal rotation | T test once now | D compare PIDs | W restore window | M change Garden account | N Discord | H history | 0 back: ").strip().lower()
+    mode = _rotation_action(cfg, len(selected))
     if mode == "h":
         return _rotation_history(Path.home() / ".nomo", selected)
     if mode == "d":
@@ -10142,17 +10167,34 @@ def _rotation_eta(coins, status, due, stamp):
 def _rotation_dashboard(cfg, accounts, recent, headline):
     stamp = now()
     rows = []
-    done = 0
+    done = verified = failed = pending = cooldown = low = total = reported = 0
     for pkg, name, coins, status, due in accounts.values():
-        done += status == "Done"
+        if status == "Done":
+            done += 1
+        elif status == "Verified +10":
+            verified += 1
+        elif status == "Cooldown":
+            cooldown += 1
+        elif status in ("Check", "Checking", "Awaiting ascension"):
+            pending += 1
+        elif status == "Low funds":
+            low += 1
+        else:
+            failed += 1
         known = type(coins) is int and coins >= 0
+        if known:
+            total += coins
+            reported += 1
         left, runs, eta = _rotation_eta(coins, status, due, stamp)
         wait = _rotation_wait_text(due - stamp) if due else ("Now" if status == "Check" else "-")
         color = GREEN if status in ("Done", "Verified +10") else CYAN if status == "Cooldown" else YELLOW
         rows.append([(pkg, CYAN), (name, WHITE), (str(coins) if known else "-", WHITE),
                      (left, WHITE), (status, color), (wait, CYAN), (runs, WHITE), (eta, GREEN)])
     print("\033[H\033[2J", end="")
-    print(f"ASCENSION ROTATION   |   {done}/{len(rows)} reached 400   |   Last reported coins")
+    count = len(rows)
+    balance = f"{total:,}" if reported else "-"
+    print(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
+    print(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
     import shutil
     headers = ["Package", "Account", "Coins", "Left", "Status", "Wait", "Runs", "ETA 400"]
     widths = [12, 20, 5, 4, 20, 7, 4, 8]
