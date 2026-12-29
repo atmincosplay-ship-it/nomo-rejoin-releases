@@ -3005,18 +3005,13 @@ DEFAULT_CONFIG = {
     "executor_storage_mode": "auto",
     "delta_global_lock_package_mapping": True,
 
-    # Preserve all existing executor AutoExec files by default. Older NOMO
-    # setup builds renamed some legacy files to .disabled_v4582.bak; that
-    # cleanup is now opt-in so Pandora/Exo/custom loaders are never touched.
+    # Preserve all existing executor AutoExec files by default.
     "setup_cleanup_legacy_autoexec_enabled": False,
 
-    # Device-wide Delta key manager. One accepted FREE_ key is shared by every
-    # Delta clone on the same Redfinger. Renewal can only begin after Delta
-    # exposes the expired-key panel, so NOMO never attempts an early refresh.
+    # Device-wide Delta key manager.
     "delta_key_manager_enabled": True,
 
-    # Exotic shared key: exactly one device enables writer mode; all other
-    # Hatcher devices are lightweight readers. Roblox uses local files only.
+    # Exotic shared key settings.
     "exotic_key_manager_enabled": True,
     "exotic_key_reader_enabled": True,
     "exotic_key_writer_enabled": False,
@@ -3053,46 +3048,38 @@ DEFAULT_CONFIG = {
     "delta_key_restart_after_apply": True,
     "delta_key_restart_delay_seconds": 8,
 
-    # Keep the live hatcher watchdog fast. These optional network syncs can be
-    # run from the setup menus, but should not block Option 1/table startup.
+    # Keep the live hatcher watchdog fast.
     "hatcher_watch_optional_startup_sync": False,
     "hatcher_watch_optional_periodic_sync": False,
     "delta_key_client_name": "platoboost webclient",
     "delta_key_client_version": "5.3.2",
 
     # Dedicated low-load place used only to initialize Delta after expiry.
-    # The panel/template + fresh package-UID VIEW intent remain the real proof;
-    # simply landing on Roblox Home never counts as a successful renewal.
     "delta_key_bootstrap_place_ids": [123974602339071],
     "delta_key_bootstrap_use_saved_route_fallback": False,
     "delta_key_bootstrap_load_wait_seconds": 60,
 
-    # Cold App-Cloner launches can initialize at Roblox Home and ignore the
-    # first VIEW intent. Pre-warm once, exact-PID stop, then deliver the
-    # bootstrap link twice.
+    # Cold App-Cloner launches pre-warm.
     "delta_key_cold_start_prewarm_enabled": True,
     "delta_key_cold_start_prewarm_seconds": 10,
     "delta_key_cold_start_second_deeplink_seconds": 8,
 
-    # Ticket delivery. A blank dedicated URL falls back to the existing
-    # login_challenge_webhook_url / cookie_webhook_url.
+    # Ticket delivery.
     "delta_key_ticket_webhook_enabled": True,
     "delta_key_webhook_url": "https://discord.com/api/webhooks/1520291358223634522/2xoV1O0qPdg8QOFxVpBfFQiAyDGpVHpOhhJ5m70E86HdgeyXKWsGyiINK_CUSHJqkUpU",
     "delta_key_device_name": "",
     "delta_key_webhook_retry_seconds": 60,
 
-    # One Redfinger/device has one Delta key. Use one fixed source clone.
+    # One Redfinger/device has one Delta key.
     "delta_key_single_clone_only": True,
     "delta_key_worker_package": "",
     "delta_key_restart_scope": "source_only",
 
-    # A pending ticket is regenerated only when the API explicitly rejects it
-    # or it has remained pending for this long.
+    # Pending ticket regeneration settings.
     "delta_key_ticket_max_age_seconds": 21600,
     "delta_key_invalid_ticket_retry_seconds": 30,
 
-    # Expiry-armed visual detector. It is completely idle while expires_at is
-    # still in the future. At expiry it scans one alive saved rectangle only.
+    # Expiry-armed visual detector for Delta.
     "delta_key_auto_monitor_enabled": True,
     "delta_key_visual_detector_enabled": True,
     "delta_key_visual_crop_x1": 0.70,
@@ -3105,7 +3092,6 @@ DEFAULT_CONFIG = {
     "delta_key_visual_confirmations": 2,
     "delta_key_visual_scan_seconds": 5,
     "delta_key_auto_tick_seconds": 5,
-    # Adaptive valid-key status polling: quiet while healthy, fast near expiry/error.
     "delta_key_validity_refresh_seconds": 300,
     "delta_key_validity_near_expiry_seconds": 60,
     "delta_key_validity_near_expiry_window_seconds": 7200,
@@ -3114,19 +3100,15 @@ DEFAULT_CONFIG = {
     "delta_key_expired_retry_seconds": 600,
     "delta_key_bootstrap_template_from_manual_success": True,
 
-    # Optional token for private GitHub release assets. Public release assets do
-    # not need this. GoFile tokens are requested interactively and not saved.
+    # Optional token for private GitHub release assets.
     "github_download_token": "",
 
-    # install_only    = always pm install -r
-    # uninstall_first = remove detected exact package first, then install
-    # ask_each        = legacy key; ask once for the whole selected APK batch
+    # APK install mode: install_only | uninstall_first | ask_each
     "apk_install_mode": "ask_each",
 
-    "cookie_webhook_url": "",   # stored locally, never hardcoded
+    "cookie_webhook_url": "",
 
-    # Fresh Delta/App-Cloner packages show a one-time OK dialog before WebView
-    # creates the Cookies database. These taps run only in the missing-DB path.
+    # First-launch OK dialog settings for Delta/App-Cloner cookies DB.
     "cookie_first_launch_ok_enabled": True,
     "cookie_first_launch_ok_x": 868,
     "cookie_first_launch_ok_y": 403,
@@ -3135,37 +3117,28 @@ DEFAULT_CONFIG = {
     "cookie_first_launch_ok_interval_seconds": 0.25,
     "cookie_first_launch_db_wait_seconds": 35,
 
+    # Login challenge detection.
+    # UI/visual Press & Hold detector is disabled; provider probe handles challenges.
     "login_challenge_detection_enabled": True,
     "login_challenge_api_detection_enabled": True,
     "login_challenge_ui_detection_enabled": False,
-    # On these cloned Android clients, this native Join Error 529 screen is
-    # commonly the wrapper shown for CAPTCHA or face verification.
     "join_error_529_auth_challenge_enabled": True,
-    # V4.81.54: uiautomator can hide Join Error text. The visual fallback is only
-    # promoted to auth/529 when this exact package already has face-lock/auth context.
     "join_error_529_visual_fallback_enabled": True,
     "join_error_visual_scan_seconds": 10,
     "join_error_visual_confirmations_required": 1,
     "noka_peer_auth_hard_suppression_enabled": True,
     "noka_peer_auth_recent_seconds": 900,
-    # V4.81.53: before any destructive hard recovery, re-check the selected clone's
-    # current auth/account-lock UI inside its saved Option 16 rectangle.
     "preopen_auth_ui_guard_enabled": True,
     "login_challenge_skip_blocked_packages": True,
     "login_challenge_webhook_url": "",
     "login_challenge_alert_cooldown_seconds": 1800,
 
-    # V4.12: package-scoped Android UI text can reveal a live Roblox verification
-    # overlay even while the Lua heartbeat remains fresh behind it. This signal
-    # overrides Online/Ingame, but never falls back to unscoped text automatically.
+    # Package-scoped UI captcha override settings.
     "captcha_ui_override_enabled": True,
     "captcha_ui_retry_seconds": 600,
     "captcha_ui_require_package_scope": True,
 
-    # V4.29: screenshot CAPTCHA fallback for Redfinger builds whose Roblox
-    # verification WebView is invisible to uiautomator. It uses the clone's
-    # saved Option 16 package rectangle, runs only while Loading, and shares the same
-    # raw screenshot used by face-lock detection.
+    # Screenshot/visual captcha fallback settings (retained for compatibility).
     "captcha_visual_detection_enabled": True,
     "captcha_visual_loading_only": True,
     "captcha_visual_screenshot_only": True,
@@ -3175,20 +3148,14 @@ DEFAULT_CONFIG = {
     "captcha_visual_min_green_ratio": 0.004,
     "captcha_visual_strict_min_white_ratio": 0.85,
     "captcha_visual_strict_center_green_ratio": 0.10,
-    # Generic one-time floating layout mapping. Both CAPTCHA and face-lock
-    # detectors read these exact package rectangles; runtime rejoin never moves them.
+    "captcha_visual_press_hold_min_white_ratio": 0.58,
     "visual_layout_template": "auto",
     "visual_layout_cells": {},
     "visual_layout_screen": [],
     "visual_layout_applied_at": 0,
 
-    # V4.27: Account Locked / suspicious-activity popup detection. This does not
-    # depend on Android accessibility text. One raw screencap is split by the
-    # saved Option 16 package bounds, then a strict light-modal + blue-button
-    # signature must appear twice before the package is isolated.
+    # Face Lock visual detection + manual hold + ZeroPoint auto-submit (Option 9 > 3)
     "face_lock_visual_detection_enabled": True,
-    # Performance guard: only screenshot while a package is actually Loading
-    # (alive with no clean/fresh state). Online packages are never scanned.
     "face_lock_visual_loading_only": True,
     "face_lock_visual_scan_seconds": 15,
     "face_lock_visual_confirmations_required": 2,
@@ -3196,12 +3163,18 @@ DEFAULT_CONFIG = {
     "face_lock_visual_min_blue_ratio": 0.035,
     "face_lock_visual_min_left_gray_ratio": 0.10,
     "face_lock_auto_hold": True,
-    # Package-local Roblox auth recheck used to detect an unlock performed
-    # outside Redfinger. 60s is fast enough without hammering the moderation API.
     "face_lock_auto_recheck_seconds": 60,
     "face_lock_external_unlock_probe_enabled": True,
 
-    # Shared values used by the built-in layout manager and visual detector.
+    "face_lock_auto_mode": "auto",              # off | notify | auto
+    "face_lock_auto_interval_seconds": 120,
+    "face_lock_auto_min_balance": 1.00,
+    "face_lock_auto_cooldown_seconds": 21600,
+    "face_lock_auto_priority": False,
+    "face_lock_auto_batch_max": 50,
+    "face_lock_auto_poll_enabled": True,
+
+    # Shared layout manager values.
     "layout_gap": 8,
     "layout_top": 60,
     "layout_right_safe": 55,
@@ -3210,31 +3183,12 @@ DEFAULT_CONFIG = {
     "layout_termux_width": 540,
     "layout_termux_height": 280,
 
-    # CAPTCHA solver. A bare host uses /api/captcha/solve; a URL that already
-    # contains a path is used exactly as entered. Automatic jobs start only after
-    # a real challenge is detected and run outside the dashboard/main loop.
-    # Face Lock auto-submit to ZeroPoint (Option 9 > 3)
-    "face_lock_auto_mode": "auto",          # off | notify | auto
-    "face_lock_auto_interval_seconds": 120,
-    "face_lock_auto_min_balance": 1.00,
-    "face_lock_auto_cooldown_seconds": 21600,
-    "face_lock_auto_priority": False,
-    "face_lock_auto_batch_max": 50,
-    "face_lock_auto_poll_enabled": True,
-    "face_lock_auto_config_version": 1,
+    # CAPTCHA solver / BlockSolve (Option 9 > 2)
     "solver_enabled": True,
-    # V4.14: one provider submission immediately before every actual NOMO open.
-    # The unique queue generation prevents duplicate submissions during the same
-    # rejoin attempt. Healthy packages skipped at startup never reach this gate.
     "solver_once_per_rejoin": True,
-    # Ask the provider before real queued opens, then trust a recent NO_CAPTCHA
-    # answer instead of submitting again on every retry.
     "solver_preflight_every_open": True,
     "solver_no_captcha_trust_seconds": 3600,
     "solver_no_captcha_max_trusted_rejoins": 3,
-    # If the provider itself errors/times out, retry the provider later instead
-    # of opening Roblox anyway. Opening anyway is what can make Noka move other
-    # clone windows around or drop a sibling clone.
     "solver_preflight_open_on_failure": False,
     "solver_preflight_server_busy_retry_seconds": 600,
     "solver_provider": "auto",
@@ -3242,56 +3196,34 @@ DEFAULT_CONFIG = {
     "solver_api_key": "",
     "solver_place_id": "126884695634066",
     "solver_timeout_seconds": 180,
-    # Provider submissions are expensive and the provider explicitly forbids
-    # repeatedly sending solved/NO_CAPTCHA cookies. Keep at least 10 minutes.
     "solver_retry_cooldown_seconds": 600,
     "solver_min_resubmit_seconds": 600,
     "solver_probe_after_seconds": 180,
-    # If the package stays stale/no-state, re-run the provider/UI probe after
-    # this cooldown. V3.82 accidentally made the startup probe a one-shot that
-    # could also be skipped forever when opened_at was 0.
-    # V3.84: retained for compatibility, but automatic provider checks are now
-    # once per actual open/rejoin generation instead of periodic stale-state scans.
     "solver_probe_repeat_seconds": 600,
     "solver_probe_once_per_open": True,
     "solver_require_cookie_precheck": True,
     "solver_probe_stale_state_enabled": False,
-    # Native Roblox CAPTCHA text is often invisible to Lua/uiautomator. Once a
-    # package has produced no state for solver_probe_after_seconds, allow the
-    # configured provider to make the authoritative check once for that open.
+    # Provider auto-probe: call BlockSolve after solver_probe_after_seconds even if login API says valid.
     "solver_provider_probe_on_no_state": True,
     "solver_provider_challenge_only": False,
     "solver_maintenance_retry_seconds": 600,
-    "solver_auto_probe_config_version": 2,
     "solver_rejoin_on_success": False,
-    # Ascension rotation solver probe
+    "solver_rejoin_on_no_captcha": False,
+    "manual_hold_after_solver_rejoin_timeout": True,
+    "manual_auth_retry_seconds": 3600,
+    "solver_failure_retry_seconds": 600,
+
+    # Option 24 Ascension rotation solver wait / probe (5 minutes like stuck rejoin)
     "rotation_fresh_timeout_seconds": 300,
     "rotation_solver_probe_after_seconds": 300,
     "rotation_solver_after_solve_reopen": True,
-    # Solver retries are package-local now. Do not reopen Roblox just because the
-    # provider returned NO_CAPTCHA/CAPTCHA_SUCCESS after the package is already up.
-    "solver_rejoin_on_no_captcha": False,
-    # After CAPTCHA_SUCCESS, allow one clean rejoin. If that rejoin
-    # still produces no fresh state, isolate only that package instead of
-    # entering another solver/homepage hard-retry loop.
-    "manual_hold_after_solver_rejoin_timeout": True,
-    # Manual/auth holds should pause a package, not strand it forever. Solver
-    # service errors retry sooner; invalid/challenged account states retry later
-    # without repeatedly reopening the clone.
-    "manual_auth_retry_seconds": 3600,
-    "solver_failure_retry_seconds": 600,
 
     "active_rejoin_mode": "market",
     "market_mode_enabled": True,
     "hatcher_mode_enabled": False,
     "booster_mode_enabled": False,
-    # Setup-role marker. LOCAL uses the Hatcher keep-alive/server-link engine
-    # while disabling all backend registration and reporting.
     "local_rejoin_only": False,
 
-    # Hatcher safety: when HATCHER mode is enabled, disable scheduled hop /
-    # teleport-loop features that belong to Market mode. Soft open stays enabled
-    # because it is needed for stale/public-server recovery without force-stopping.
     "hatcher_disable_scheduled_hop_on_enable": True,
     "hatcher_disable_soft_hop_fallback_on_enable": True,
     "hatcher_disable_clear_cache_soft_hop_on_enable": True,
@@ -3302,47 +3234,24 @@ DEFAULT_CONFIG = {
     "min_seconds_between_reopen": 60,
 
     "alive_old_state_hard_seconds": 180,
-    # V4.81.67: actual Trade World/Market session stuck recovery. This is
-    # intentionally separate from Market AutoExec loader self-heal.
     "market_combined_stuck_recovery_enabled": True,
     "market_combined_stuck_recovery_seconds": 300,
     "market_combined_stuck_clear_cache": True,
     "market_combined_stuck_cooldown_seconds": 900,
-    # V4.81.100: an unsuccessful cache restart may retry after 5m. A genuinely
-    # healthy fresh Market state clears the incident entirely, so this only
-    # matters while the clone remains unhealthy.
     "market_combined_failed_retry_seconds": 300,
     "market_strong_heal_runtime_max_age_seconds": 120,
-    # V3.79: how long a clone that is ALIVE at hatcher startup may sit without a
-    # readable state file before the table stops showing "waiting" and surfaces
-    # an actionable "check Lua/username" note. Short so it never looks stuck.
+
     "hatcher_startup_grace_seconds": 75,
-    # If a Hatcher clone is alive but still has no readable/fresh state after
-    # this long, exact-PID restart that clone once. This catches fresh installs
-    # where Roblox opened but AutoExec/counter never started.
     "hatcher_alive_no_state_hard_seconds": 90,
     "hatcher_alive_no_state_hard_cooldown_seconds": 300,
-    # When NOMO is started while Roblox clones are already opening, their old
-    # state files remain visible until AutoExec reaches the game. Do not treat
-    # those old files as proof that the live clone is stuck.
     "hatcher_startup_stale_grace_seconds": 240,
-    # V3.79: automatically resolve each package's real username from its cookie
-    # (Roblox API) -> fallback state file, so the table always matches the
-    # account actually logged in. Makes the manual "get username" step optional.
     "auto_resolve_usernames_enabled": True,
     "username_resolve_interval_seconds": 600,
-    # Legacy max-age ceiling for shared non-combined paths. V4.81.67 Market
-    # uses timestamp validity instead: real old ts is recoverable; ts=0/999999s
-    # sentinel is ignored. Keep this key for compatibility with other paths.
     "alive_old_state_max_valid_seconds": 86400,
 
     "open_all_on_start": True,
     "open_only_closed_on_start": True,
     "smart_open_queue": True,
-    # Safety for clone builds where pidof/ps can miss a running Roblox process.
-    # If state.json is fresh, Start Rejoin treats the clone as already open.
-    # If Android says a clone is alive but state is stale/missing, reopen only
-    # that affected package instead of trusting the stale process.
     "start_skip_if_state_fresh_enabled": True,
     "start_skip_fresh_state_seconds": 45,
     "start_reopen_alive_without_fresh_state": True,
@@ -3350,96 +3259,39 @@ DEFAULT_CONFIG = {
     "wait_fresh_after_open": True,
     "open_wait_fresh_seconds": 300,
     "open_wait_check_seconds": 5,
-    # Redfinger/App Cloner can take well over 20 seconds before the new Roblox
-    # process becomes visible in ps. Never hard-retry during this startup window.
     "open_process_start_grace_seconds": 180,
-    # Once the PID has been observed, require a sustained disappearance before
-    # declaring that package dead. Brief process transitions are ignored.
     "open_process_dead_confirm_seconds": 45,
     "post_open_grace_seconds": 360,
 
-    # Homepage / cold-start recovery:
-    # Some Android clone builds accept the roblox:// intent, open Roblox, but stay
-    # on the Roblox home page without creating a fresh state.json. Wait long enough
-    # for slow Redfinger loading, then queue ONE hard force-stop relaunch.
     "homepage_stuck_hard_fallback_enabled": True,
-
-    # Ditch soft rejoin entirely: every open is a hard kill+open. Soft landed on
-    # the homepage and triggered a hard fallback anyway, so this removes the
-    # wasted attempt + timeout. `kill` is isolated so hard never cascades.
     "disable_soft_rejoin": True,
-
-    # V4.23: Noka/App Cloner owns its floating task. Re-sending a VIEW intent
-    # to an already-open clone can create duplicate/overlapping floating windows.
-    # Automatic recovery therefore performs one exact-PID target restart.
     "alive_recovery_soft_first": False,
     "alive_recovery_soft_timeout_seconds": 90,
     "alive_recovery_hard_fallback": False,
-    # App Cloner/Noka can leave a small stale launcher task after manual close.
-    # If we send a game deep link into that shell, Roblox may land on Home.
-    # For selected-package hard opens, materialize that task once, exact-PID stop
-    # it, then send the intended deep link.
     "prewarm_closed_clone_before_hard_open": True,
-    # V4.81.21: a manually-X-closed Noka window may leave only the floating
-    # clone shell/service alive. If there is no live ActivityRecord, materialize
-    # the target launcher once before the normal exact-PID hard stop.
     "prewarm_shell_only_clone_before_hard_open": True,
     "prewarm_closed_clone_wait_seconds": 2,
-    # V4.81.23: after a bubble-only hard bootstrap, Roblox can materialize at Home
-    # before consuming the original VIEW deep link. Send the same Hatcher link once
-    # more in-place after a short delay if no fresh state has appeared.
     "bubble_rescue_second_intent_enabled": False,
     "bubble_rescue_second_intent_delay_seconds": 6,
     "bubble_rescue_route_nudge_first_seconds": 15,
     "bubble_rescue_route_nudge_second_seconds": 45,
 
-    # Pool-wide stagger: minimum seconds between any two hard opens across ALL
-    # clones. Spaces out restarts so reloads don't overlap (memory spikes) and
-    # a multi-clone recovery doesn't look like a mass restart. 0 = disabled.
     "open_stagger_seconds": 20,
-
-    # V3.79: LAST-SECOND HEALTH RECHECK before any hard kill+open.
-    # A queued item can sit for minutes while an earlier package finishes its
-    # loading/fresh-wait. By then that clone may have healed itself. Without this
-    # gate, ONE stuck clone timing out drags every other queued package into a
-    # force-stop, which looks like a mass restart of the whole pool.
     "recheck_before_hard_open": True,
-    # Items younger than this skip the recheck (front-of-queue retries for the
-    # clone we just killed must fire immediately, not get cancelled).
     "recheck_min_queue_age_seconds": 20,
-
-    # V3.79: Only ONE package may be inside a kill / open / wait-for-fresh cycle
-    # at any moment. Everything else waits its turn in the queue.
     "single_flight_open": True,
-    # Safety release for the single-flight lock if a cycle dies without cleanup.
     "single_flight_max_seconds": 420,
 
-    # Show a live activity log panel below the status table (every rejoiner
-    # action). Also written to activity.log. Set false to hide the panel.
     "show_activity_log": True,
     "activity_log_lines": 6,
     "homepage_stuck_fallback_seconds": 240,
     "homepage_stuck_max_hard_retries": 1,
     "join_failures_before_hard_rejoin": 3,
 
-    # Queue/runtime self-heal:
-    # If Termux is stopped during an open/wait cycle, runtime.json may keep a
-    # stale queued/cooldown/loading note and block the next run until manually
-    # deleting runtime.json. This clears only temporary queue/cooldown fields
-    # after a short safety window; it does NOT delete config.json.
     "queue_stuck_self_heal_enabled": True,
     "queue_stuck_reset_seconds": 360,
-
-    # Auto-delete legacy/orphan state files (old naming) once a fresh
-    # <username>_state.json is confirmed. Off by default; safe when on
-    # (only deletes stale, non-current-format files).
     "auto_delete_orphan_state": False,
     "orphan_state_stale_seconds": 3600,
-
-    # Stronger watchdog for the exact case where the screen stays Queued for a
-    # long time and manual recovery is `rm -f runtime.json && nomo`. This does a
-    # safer in-script reset of temporary runtime/open-queue state after a long
-    # stuck period. It does NOT touch config.json.
     "runtime_stuck_reset_enabled": True,
     "runtime_stuck_reset_seconds": 420,
     "runtime_stuck_reset_min_tabs": 1,
@@ -3458,35 +3310,21 @@ DEFAULT_CONFIG = {
     "alive_old_state_rejoin_after_seconds": 60,
     "force_rejoin_if_stale_seconds": 180,
 
-    # Disconnect popup / Error 288 recovery:
-    # Roblox can stay alive on the Android side while the in-game Lua state writer
-    # stops updating because a Disconnected popup is covering the client.
-    # Default is soft rejoin first; option 6 is still the manual hard force-stop.
+    # Disconnect popup / Error 288 recovery.
     "disconnect_popup_rejoin_enabled": True,
     "disconnect_popup_stale_seconds": 180,
     "force_stop_alive_on_disconnect_popup": False,
 
-    # V3.88: Python-side fallback for Roblox native Error 288 / disconnect
-    # dialogs that some executors do not expose to Lua. One uiautomator dump is
-    # cached and shared across every package in the dashboard cycle. Detection is
-    # package-scoped only, so text from one clone can never mark all clones.
+    # Android-side disconnect UI fallback.
     "android_disconnect_ui_detection_enabled": True,
     "android_ui_snapshot_cache_seconds": 25,
     "android_ui_snapshot_timeout_seconds": 15,
-    # Require the same package-scoped native popup in two dashboard snapshots.
-    # This blocks transient/stale accessibility dumps from restarting a healthy clone.
     "android_disconnect_confirmations_required": 2,
     "android_disconnect_confirmation_window_seconds": 30,
-    # Direct Lua flags are trusted only from Counter v2.5+ or when they carry a
-    # recent observation timestamp. Older counters could latch disconnected=true.
     "disconnect_observation_max_age_seconds": 45,
-    # Verify that sibling clone PIDs remain alive after stopping one target.
     "verify_sibling_pids_on_stop": True,
 
-    # Direct Lua UI popup detection. If the state writer sees Roblox's
-    # Disconnected/Kicked/Error dialog, it writes disconnected=true.
-    # This catches cases where ts/pet_count still update, so stale detection
-    # would never trigger. Default = soft rejoin first.
+    # Lua-side disconnect UI popup detection.
     "disconnect_ui_rejoin_enabled": True,
     "disconnect_ui_retry_seconds": 20,
     "disconnect_ui_hard_after_seconds": 180,
@@ -3494,8 +3332,6 @@ DEFAULT_CONFIG = {
     "disconnect_ui_api_precheck_enabled": True,
     "disconnect_ui_api_precheck_cooldown_seconds": 120,
     "api_precheck_before_rejoin_enabled": True,
-    # V4.81.55: authenticated website routing can reveal moderated/restricted
-    # sessions that still return 200 from /v1/users/authenticated.
     "api_precheck_not_approved_enabled": True,
     "api_precheck_not_approved_timeout_seconds": 12,
     "api_precheck_block_retry_seconds": 600,
@@ -3503,65 +3339,43 @@ DEFAULT_CONFIG = {
     "manual_auth_open_package_enabled": True,
     "manual_auth_open_cooldown_seconds": 600,
     "minimized_window_detection_enabled": True,
-    "minimized_window_reopen_enabled": False,  # status-only; dumpsys is not package-safe enough
+    "minimized_window_reopen_enabled": False,
     "minimized_window_reopen_mode": "soft",
-    # Hatcher popup/session-expired handling:
-    # If the Roblox-side state writer directly sees a kicked/disconnected/session-expired
-    # popup while hatcher mode is active, hard force-stop + reopen the hatcher server.
-    # Soft intent often cannot recover from PandoraHub session-expired popups.
+
+    # Hatcher popup/session-expired handling.
     "hatcher_disconnect_ui_hard_force": True,
     "hatcher_disconnect_ui_retry_seconds": 15,
-    # Compatibility key from V4.34. Exact-PID hard recovery is enabled again;
-    # broad Android package-stop commands remain forbidden.
     "hatcher_never_force_stop_alive_automatic": False,
     "hatcher_safe_disconnect_hold_seconds": 300,
-    # One continuous popup incident gets one soft attempt + one hard fallback.
-    # If both fail, isolate only that package before allowing a new generation.
     "disconnect_ui_incident_cooldown_seconds": 300,
     "disconnect_recovery_wait_seconds": 60,
 
-    # V3.75: Hatcher-only hard recovery for the real Redfinger/Roblox case where
-    # Android still reports Roblox alive, but the state file is very old or missing
-    # because Roblox is stuck on Connection Failed / disconnected modal / home page.
-    # This does NOT use generic popup text, so it avoids V3.70/V3.72 false rejoins.
+    # Hatcher alive old-state hard recovery.
     "hatcher_alive_old_state_hard_force_enabled": True,
     "hatcher_alive_old_state_hard_force_seconds": 300,
     "hatcher_alive_old_state_max_valid_seconds": 86400,
     "hatcher_alive_old_state_after_open_grace_seconds": 180,
     "hatcher_alive_old_state_hard_force_cooldown_seconds": 900,
 
-    # V4.81.65: one true 5-minute Hatcher stuck incident uses the proven
-    # combined recovery: fresh owned PS join code + target cache + exact PID open.
-    # These are intentionally independent from the normal per-open cache toggle.
+    # Hatcher combined stuck recovery.
     "hatcher_combined_stuck_recovery_enabled": True,
     "hatcher_combined_stuck_refresh_private_link": True,
     "hatcher_combined_stuck_clear_cache": True,
 
-    # V4.81.108 surgical Hatcher policy. Enabled by start_hatcher_safe_rejoiner()
-    # so unrelated menus/modes keep their existing behavior.
+    # Surgical Hatcher policy.
     "hatcher_surgical_stable_policy": False,
     "hatcher_background_solver_probe_enabled": True,
     "hatcher_post_open_5m_recovery_enabled": True,
-    # V4.81.110: require continuous missing ActivityRecord before treating a
-    # live PID as a genuinely lost/closed clone task.
     "hatcher_activity_lost_confirm_seconds": 60,
-    # V4.81.136: even with a live ActivityRecord, hours-old telemetry must not
-    # suppress recovery forever. Current verification/manual-auth still wins.
     "hatcher_live_activity_stale_recovery_seconds": 300,
     "hatcher_live_activity_stale_recovery_cooldown_seconds": 900,
-    # White Security panel + large blue Press-and-hold visual fallback.
-    "captcha_visual_press_hold_min_white_ratio": 0.58,
-
-    # V4.81.66: ordinary automatic Hatcher opens are verified by the normal
-    # watchdog instead of blocking the whole UI/main loop in wait_until_fresh_after_open().
     "hatcher_background_fresh_wait_enabled": True,
     "hatcher_background_fresh_timeout_seconds": 300,
 
     "market_link": DEFAULT_MARKET_LINK,
     "restock_link": DEFAULT_RESTOCK_LINK,
 
-    # Shared hatcher backend. backend_provider = jsonbin or cloudflare.
-    # Keep jsonbin_hatchers_enabled as the shared on/off key for backward compatibility.
+    # Shared hatcher backend.
     "backend_provider": "jsonbin",
     "jsonbin_hatchers_enabled": False,
     "jsonbin_bin_id": "",
@@ -3575,15 +3389,14 @@ DEFAULT_CONFIG = {
     "jsonbin_force_refresh_on_restock_route": True,
     "jsonbin_stale_seconds": 7200,
     "jsonbin_min_hatcher_pets": 100,
-    "jsonbin_no_hatcher_action": "stay_market",  # stay_market / fallback_restock
-    "jsonbin_fallback_restock": False,  # old compatibility key
+    "jsonbin_no_hatcher_action": "stay_market",
+    "jsonbin_fallback_restock": False,
 
-    # Market-side Booster pool. Manual only in V4.58.11.
+    # Market-side Booster pool.
     "market_booster_pool_enabled": True,
     "market_booster_stale_seconds": 7200,
     "market_booster_require_matches": True,
     "market_booster_top_pets": 3,
-    # 0 = stay in the selected Booster until manually returned to Market.
     "market_booster_manual_hold_seconds": 0,
     "market_booster_manual_route_wait_seconds": 90,
     "market_booster_second_intent_enabled": True,
@@ -3597,9 +3410,6 @@ DEFAULT_CONFIG = {
     "soft_hop_enabled": True,
     "soft_hop_fallback_hard": False,
     "soft_hop_wait_fresh_seconds": 240,
-    # V4.81.45: Option 6 on an already-alive Noka clone stays route-only for
-    # sibling safety. If package-scoped Roblox Home is continuously visible,
-    # do not burn the full 4-minute route wait before trying the next route.
     "option6_alive_noka_home_confirm_seconds": 45,
     "option6_alive_noka_route_retry_limit": 3,
     "scheduled_hop_enabled": False,
@@ -3614,15 +3424,11 @@ DEFAULT_CONFIG = {
     "clear_cache_on_hard_open": True,
     "clear_cache_on_soft_hop": False,
     "clear_cache_min_interval_seconds": 1800,
-    # Separate one-shot cleanup. This runs once before Option 1 starts and does
-    # not make every later hard reopen clear cache.
     "clear_cache_before_rejoin_start": True,
     "clear_cache_before_option6_restart": True,
     "clear_cache_during_auto_setup": True,
 
-    # Optional local file hook. Useful when config.zip must be expanded into clone
-    # workspaces before Roblox/executor loads. Guarded command skips if config.zip
-    # does not exist. Cooldown prevents heavy unzip/copy spam.
+    # Optional workspace sync hook.
     "workspace_sync_enabled": False,
     "workspace_sync_market_only": True,
     "workspace_sync_command": DEFAULT_WORKSPACE_SYNC_COMMAND,
@@ -3632,8 +3438,6 @@ DEFAULT_CONFIG = {
     "workspace_sync_interval_seconds": 10800,
     "workspace_sync_timeout_seconds": 90,
 
-    # Safety: never force-stop an app that Android still reports alive.
-    # Route changes/stale recovery become soft-open instead; hard force-stop is only for dead packages.
     "no_force_stop_alive": True,
     "alive_open_mode": "soft",
 
@@ -5292,6 +5096,8 @@ def load_config():
         save_json(CONFIG_FILE, cfg)
 
     set_color_enabled(cfg)
+    cfg = ensure_solver_auto_config(cfg)
+    cfg = ensure_face_lock_auto_config(cfg)
     return cfg
 
 
@@ -9578,6 +9384,7 @@ def _ascension_timeout_status(tab, started, job):
 
 def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=None):
     global _STOP_REQUESTED
+    cfg = ensure_solver_auto_config(cfg)
     pkg = tab["package"]
     if len(cfg.get("_rotation_tabs", {})) > 1 and _is_noka_clone_package(pkg):
         _, placed, detail = _ascension_layout(cfg, [pkg], runtime=True)[0]
@@ -9618,6 +9425,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
         solver_probe_started = False
         solver_reopened = False
         solver_maint_logged = False
+        last_wait_log = 0
 
         rt = load_runtime()
         rt_tab = get_runtime_tab(rt, pkg)
@@ -9640,11 +9448,22 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
             elapsed = now() - started
 
             if not fresh:
+                # Show real wait progress instead of misleading 60s
+                if elapsed - last_wait_log >= 30 and not solver_probe_started:
+                    last_wait_log = elapsed
+                    stage = (
+                        f"BlockSolve probe runs at {probe_after}s"
+                        if elapsed < probe_after
+                        else "BlockSolve probe due"
+                    )
+                    print(f"{pkg} • waiting fresh state {int(elapsed)}/{fresh_timeout}s ({stage})", flush=True)
+                    rt_tab["note"] = f"waiting fresh {int(elapsed)}/{fresh_timeout}s"
+
                 if not waiting and not wake_checked and elapsed >= 45 and not solver_probe_started:
                     wake_checked = True
                     _wake_session(tab, cfg, "hatcher", {})
 
-                # Same BlockSolve probe as Hatcher, once per open, after probe_after seconds
+                # Same BlockSolve probe as Hatcher, once per open, at 300s
                 if (
                     not solver_probe_started
                     and elapsed >= probe_after
@@ -9660,7 +9479,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                         reason="ascension rotation no fresh state (5m)",
                     )
                     solver_probe_started = True
-                    print(f"{pkg} • BlockSolve probe: {probe_note}", flush=True)
+                    print(f"{pkg} • BlockSolve probe at {int(elapsed)}s: {probe_note}", flush=True)
                     if started_probe or solver_job_running(pkg):
                         deadline = max(deadline, time.monotonic() + solver_timeout + 60)
 
@@ -9686,11 +9505,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                         if is_maint:
                             if not solver_maint_logged:
                                 solver_maint_logged = True
-                                print(f"{pkg} • BlockSolve maintenance/unavailable; keeping clone open until 5m wait ends", flush=True)
+                                print(f"{pkg} • BlockSolve maintenance/unavailable; keeping clone open until {fresh_timeout}s wait ends", flush=True)
                             if elapsed >= fresh_timeout:
                                 wait_sec = max(60, int(cfg.get("solver_maintenance_retry_seconds", 600) or 600))
                                 return "Solver maintenance", now() + wait_sec
-                            # keep waiting until the 5m window finishes
                         else:
                             solved = bool(
                                 job.get("ok")
@@ -9718,7 +9536,6 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                                     solver_maint_logged = False
                                     continue
                             elif no_chal:
-                                # Provider says no challenge; game may still be loading Lua.
                                 pass
                             else:
                                 err_msg = resp.get("error") if isinstance(resp, dict) else str(resp)
@@ -9727,13 +9544,12 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                                     return "Check account", 0
 
                 if time.monotonic() >= deadline and not solver_job_running(pkg):
-                    # If probe hasn't fired yet but we've reached the 5m boundary, fire it before giving up
                     if not solver_probe_started and elapsed >= probe_after:
                         continue
                     break
                 continue
 
-            # Fresh state arrived; cancel timeout logic
+            # Fresh state arrived
             actual = _rotation_identity(tab, state)
             if not actual or (uid and actual != uid):
                 return "Check account", 0
@@ -10352,7 +10168,10 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
     print(headline)
     for entry in recent[-3:]:
         print(entry)
-    print("Wait includes the 60s cooldown buffer. Q + Enter to stop.", flush=True)
+    print(
+    "Wait column includes the 60s post-ascension shopping buffer | "
+    "Stuck/no-fresh wait before BlockSolve probe: 300s (5m). Q + Enter to stop."
+)
 
 
 def _rotation_hook_valid(url):
@@ -47189,59 +47008,59 @@ def _solver_show_balance_if_present(resp):
         if type(v) in (int, float):
             print(col(f"Remaining balance ({k}): {v:.2f}", CYAN))
             break
-SOLVER_AUTO_PROBE_CONFIG_VERSION = 5
 
 def ensure_solver_auto_config(cfg):
-    """V4.81.259: auto-probe defaults + migration for existing config.json."""
+    """Versionless, idempotent solver/rotation config normalizer.
+
+    Runs every load/menu/open. Fills missing keys and clamps safety minimums.
+    No version counter needs to be bumped when defaults change.
+    """
     if not isinstance(cfg, dict):
         return cfg
 
-    current = int(cfg.get("solver_auto_probe_config_version", 0) or 0)
     changed = False
 
-    if current < 5:
-        cfg["solver_enabled"] = cfg.get("solver_enabled", True)
-        cfg["login_challenge_detection_enabled"] = True
-        cfg["login_challenge_api_detection_enabled"] = True
-        cfg["login_challenge_ui_detection_enabled"] = False
-        cfg["solver_provider_challenge_only"] = False
-        cfg["solver_provider_probe_on_no_state"] = True
-        cfg["solver_probe_once_per_open"] = True
-        cfg["solver_require_cookie_precheck"] = True
+    def set_default(key, value):
+        nonlocal changed
+        if key not in cfg or cfg.get(key) is None:
+            cfg[key] = value
+            changed = True
 
+    # BlockSolve auto-probe policy (no UI/visual detector required)
+    set_default("solver_enabled", True)
+    set_default("login_challenge_detection_enabled", True)
+    set_default("login_challenge_api_detection_enabled", True)
+    if cfg.get("allow_ui_challenge_detection", False) is not True:
+        if cfg.get("login_challenge_ui_detection_enabled") is not False:
+            cfg["login_challenge_ui_detection_enabled"] = False
+            changed = True
+
+    for k, v in (
+        ("solver_provider_probe_on_no_state", True),
+        ("solver_provider_challenge_only", False),
+        ("solver_probe_once_per_open", True),
+        ("solver_require_cookie_precheck", True),
+    ):
+        if cfg.get(k) is not v:
+            cfg[k] = v
+            changed = True
+
+    def clamp_int(key, default, minimum):
+        nonlocal changed
         try:
-            probe_after = int(cfg.get("solver_probe_after_seconds", 180) or 180)
+            cur = int(cfg.get(key, default) or default)
         except Exception:
-            probe_after = 180
-        if probe_after < 120:
-            cfg["solver_probe_after_seconds"] = 180
+            cur = default
+        val = max(minimum, cur)
+        if cfg.get(key) != val:
+            cfg[key] = val
+            changed = True
 
-        # Option 24 Ascension rotation: wait 5 minutes like stuck rejoin
-        try:
-            rot_probe = int(cfg.get("rotation_solver_probe_after_seconds", 300) or 300)
-        except Exception:
-            rot_probe = 300
-        if rot_probe < 300:
-            cfg["rotation_solver_probe_after_seconds"] = 300
-
-        try:
-            rot_timeout = int(cfg.get("rotation_fresh_timeout_seconds", 300) or 300)
-        except Exception:
-            rot_timeout = 300
-        if rot_timeout < 300:
-            cfg["rotation_fresh_timeout_seconds"] = 300
-
-        cfg["rotation_solver_after_solve_reopen"] = cfg.get("rotation_solver_after_solve_reopen", True)
-
-        try:
-            maint = int(cfg.get("solver_maintenance_retry_seconds", 0) or 0)
-        except Exception:
-            maint = 0
-        if maint < 60:
-            cfg["solver_maintenance_retry_seconds"] = 600
-
-        cfg["solver_auto_probe_config_version"] = 5
-        changed = True
+    clamp_int("solver_probe_after_seconds", 180, 120)
+    clamp_int("solver_maintenance_retry_seconds", 600, 60)
+    clamp_int("rotation_fresh_timeout_seconds", 300, 300)
+    clamp_int("rotation_solver_probe_after_seconds", 300, 300)
+    set_default("rotation_solver_after_solve_reopen", True)
 
     if changed:
         try:
@@ -56090,210 +55909,36 @@ def verification_client_log_test_menu(cfg):
     pause()
 
 
-FACE_LOCK_AUTO_CONFIG_VERSION = 1
-_FACE_LOCK_AUTO_LAST_CYCLE = 0
 
 def ensure_face_lock_auto_config(cfg):
+    """Versionless, idempotent Face Lock auto-submit config normalizer."""
     if not isinstance(cfg, dict):
         return cfg
-    current = int(cfg.get("face_lock_auto_config_version", 0) or 0)
     changed = False
-    if current < 1:
-        cfg.setdefault("face_lock_auto_mode", "auto")
-        cfg.setdefault("face_lock_auto_interval_seconds", 120)
-        cfg.setdefault("face_lock_auto_min_balance", 1.00)
-        cfg.setdefault("face_lock_auto_cooldown_seconds", 21600)
-        cfg.setdefault("face_lock_auto_priority", False)
-        cfg.setdefault("face_lock_auto_batch_max", 50)
-        cfg.setdefault("face_lock_auto_poll_enabled", True)
-        cfg["face_lock_auto_config_version"] = 1
-        changed = True
+    defaults = {
+        "face_lock_auto_mode": "auto",
+        "face_lock_auto_interval_seconds": 120,
+        "face_lock_auto_min_balance": 1.00,
+        "face_lock_auto_cooldown_seconds": 21600,
+        "face_lock_auto_priority": False,
+        "face_lock_auto_batch_max": 50,
+        "face_lock_auto_poll_enabled": True,
+    }
+    for k, v in defaults.items():
+        if k not in cfg or cfg.get(k) is None:
+            cfg[k] = v
+            changed = True
+    try:
+        cfg["face_lock_auto_interval_seconds"] = max(30, int(cfg.get("face_lock_auto_interval_seconds", 120) or 120))
+        cfg["face_lock_auto_cooldown_seconds"] = max(60, int(cfg.get("face_lock_auto_cooldown_seconds", 21600) or 21600))
+    except Exception:
+        pass
     if changed:
         try:
             save_config(cfg)
         except Exception:
             pass
     return cfg
-
-
-def _face_lock_apply_success_results(cfg, job_id):
-    """Parse successful.txt and clear Face Lock flags for matched accounts."""
-    try:
-        path = Path(BASE_DIR) / "face_lock_results" / str(job_id) / "successful.txt"
-        if not path.exists():
-            return 0
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return 0
-
-    usernames = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # Match either username alone or username:password:cookie formats
-        user = line.split(":", 1)[0].strip()
-        if user and not user.startswith("_|"):
-            usernames.add(user.casefold())
-
-    if not usernames:
-        return 0
-
-    rt = load_runtime()
-    cleared = 0
-    for tab in cfg.get("tabs", []):
-        pkg = str(tab.get("package") or "")
-        if not pkg:
-            continue
-        uname = str(tab.get("user_name") or tab.get("username") or "").strip()
-        if not uname or uname.casefold() not in usernames:
-            continue
-        rt_tab = get_runtime_tab(rt, pkg)
-        rt_tab["face_lock_detected"] = False
-        rt_tab["face_lock_detected_at"] = 0
-        rt_tab["face_lock_auto_submitted_at"] = 0
-        rt_tab["face_lock_auto_job_id"] = ""
-        rt_tab["note"] = "auto face unlock succeeded"
-        try:
-            clear_manual_login_block(rt_tab)
-        except Exception:
-            pass
-        try:
-            clear_hold(pkg)
-        except Exception:
-            pass
-        cleared += 1
-    if cleared:
-        try:
-            save_runtime(rt)
-        except Exception:
-            pass
-    return cleared
-
-
-def _face_lock_poll_thread(cfg, job_id, pre_balance=None, pre_effective=None):
-    try:
-        _face_lock_poll_job(cfg, job_id, pre_balance=pre_balance, pre_effective=pre_effective)
-        _face_lock_apply_success_results(cfg, job_id)
-    except Exception:
-        pass
-
-
-def face_lock_auto_cycle(cfg, rt=None):
-    """Option B: watchdog-driven Face Lock auto-submit to ZeroPoint."""
-    global _FACE_LOCK_AUTO_LAST_CYCLE
-    cfg = ensure_face_lock_auto_config(cfg)
-    mode = str(cfg.get("face_lock_auto_mode", "auto") or "auto").lower()
-    if mode == "off":
-        return False
-
-    interval = max(30, int(cfg.get("face_lock_auto_interval_seconds", 120) or 120))
-    current = now()
-    if current - _FACE_LOCK_AUTO_LAST_CYCLE < interval:
-        return False
-    _FACE_LOCK_AUTO_LAST_CYCLE = current
-
-    key = str(cfg.get("face_lock_api_key", "") or "").strip()
-    if not key:
-        return False
-    if not str(cfg.get("face_lock_endpoint", "") or "").strip():
-        cfg["face_lock_endpoint"] = "https://zeropoint.to/api/faceunlock-api"
-
-    # Do not submit if another job is active.
-    ok, code, active = _face_lock_call(cfg, "GET", "/active", timeout=15)
-    if not ok:
-        return False
-    jobs = active.get("jobs", []) if isinstance(active, dict) else []
-    if jobs:
-        if cfg.get("face_lock_auto_poll_enabled", True):
-            job_id = str(jobs[0].get("job_id") or "")
-            if job_id and not rt.get(f"_face_lock_polling_{job_id}"):
-                rt[f"_face_lock_polling_{job_id}"] = True
-                threading.Thread(
-                    target=_face_lock_poll_thread,
-                    args=(cfg, job_id),
-                    daemon=True,
-                    name=f"face-lock-auto-poll-{job_id[:8]}",
-                ).start()
-        return False
-
-    if not rt:
-        rt = load_runtime()
-    holds, _ = _protected_json_parse_dict(_CAPTCHA_HOLD_FILE)
-    holds = holds or {}
-    cooldown = max(60, int(cfg.get("face_lock_auto_cooldown_seconds", 21600) or 21600))
-    max_batch = max(1, int(cfg.get("face_lock_auto_batch_max", 50) or 50))
-
-    candidates = []
-    entries = package_registry_entries(cfg) if "package_registry_entries" in globals() else cfg.get("tabs", [])
-    for entry in entries:
-        pkg = str(entry.get("package") or "")
-        if not pkg:
-            continue
-        rt_tab = get_runtime_tab(rt, pkg)
-        status, ts = _option7_saved_status(rt_tab, holds.get(pkg), current)
-        if status != "Face Lock":
-            continue
-        if not _authoritative_face_lock_runtime(rt_tab):
-            continue
-        last_sub = int(rt_tab.get("face_lock_auto_submitted_at", 0) or 0)
-        if last_sub and current - last_sub < cooldown:
-            continue
-        cookie, source, note = solver_cookie_for_package(pkg, cfg)
-        if not cookie or "_|WARNING" not in str(cookie):
-            continue
-        candidates.append((pkg, cookie, rt_tab))
-        if len(candidates) >= max_batch:
-            break
-
-    if not candidates:
-        return False
-
-    if mode == "notify":
-        print(col(f"[FACE LOCK AUTO] would submit {len(candidates)} account(s): "
-                  + ", ".join(p for p, _, _ in candidates), CYAN))
-        return False
-
-    # Balance guard
-    ok_b, _, bal = _face_lock_call(cfg, "GET", "/balance", timeout=15)
-    if not ok_b or not isinstance(bal, dict):
-        return False
-    effective = bal.get("effective")
-    min_bal = float(cfg.get("face_lock_auto_min_balance", 1.00) or 1.00)
-    if type(effective) not in (int, float) or float(effective) < min_bal:
-        print(col(f"[FACE LOCK AUTO] skipped: effective balance ${effective} < ${min_bal:.2f}", YELLOW))
-        return False
-
-    accounts_str = "\n".join(c for _, c, _ in candidates)
-    prio = bool(cfg.get("face_lock_auto_priority", False))
-    ok_s, code_s, data = _face_lock_call(
-        cfg, "POST", "/submit",
-        body={"accounts": accounts_str, "priority": prio},
-        timeout=60,
-    )
-    if not ok_s:
-        _face_lock_report_submit_error(code_s, data)
-        return False
-    job_id = str(data.get("job_id", "")) if isinstance(data, dict) else ""
-    if not job_id:
-        return False
-
-    print(col(f"[FACE LOCK AUTO] submitted {len(candidates)} account(s) -> job {job_id}", GREEN))
-    for pkg, _, rt_tab in candidates:
-        rt_tab["face_lock_auto_submitted_at"] = current
-        rt_tab["face_lock_auto_job_id"] = job_id
-        rt_tab["note"] = f"auto face unlock submitted ({job_id[:8]})"
-    save_runtime(rt)
-
-    if cfg.get("face_lock_auto_poll_enabled", True):
-        pre_eff = float(effective) if type(effective) in (int, float) else None
-        threading.Thread(
-            target=_face_lock_poll_thread,
-            args=(cfg, job_id, None, pre_eff),
-            daemon=True,
-            name=f"face-lock-auto-poll-{job_id[:8]}",
-        ).start()
-    return True
 
 # ===== ZeroPoint FaceUnlock helpers (V4.81.258) =====
 def _face_lock_endpoint(cfg):
