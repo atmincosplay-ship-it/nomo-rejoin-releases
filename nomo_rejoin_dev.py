@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.266"
+__version__ = "V4.81.268"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -9290,7 +9290,7 @@ def _rotation_setup_check(cfg, selected):
 def _rotation_background(pkg, cfg, replacement):
     """Accept a stable taskless replacement only after the account counter goes quiet."""
     def blocked(reason):
-        print(f"{pkg} background check blocked • {reason}", flush=True)
+        _rotation_activity(f"{pkg} background check blocked • {reason}", flush=True)
         return False
 
     tab = cfg.get("_rotation_tabs", {}).get(pkg)
@@ -9320,7 +9320,7 @@ def _rotation_background(pkg, cfg, replacement):
         stamp = current
         if delay >= 5 and now() - int(state["ts"]) >= 30:
             cfg.setdefault("_rotation_idle", {})[pkg] = (ids, current)
-            print(f"{pkg} background PID {sorted(ids)} • no task, window or new heartbeat. Left running.")
+            _rotation_activity(f"{pkg} background PID {sorted(ids)} • no task, window or new heartbeat. Left running.")
             return True
     return blocked("counter still recent")
 
@@ -9363,7 +9363,7 @@ def _rotation_preflight(pkg, cfg):
         return f"{pkg} process changed during check"
     if pkg in idle and ids == idle[pkg][0] and _rotation_idle_matches(pkg, cfg, ids, tasks):
         return ""
-    print(f"{pkg} late PID {sorted(ids)}. Checking for a background process...", flush=True)
+    _rotation_activity(f"{pkg} late PID {sorted(ids)}. Checking for a background process...", flush=True)
     if _rotation_background(pkg, cfg, ids):
         return ""
     return f"{pkg} PID {sorted(ids)} could not be confirmed idle"
@@ -9382,15 +9382,15 @@ def _rotation_check_peers(cfg, targets, before=None):
             if _rotation_idle_matches(peer, cfg, pids, tasks):
                 continue
         except _RotationConflict:
-            print(f"{peer} background state changed; skipping peer check during rotation.", flush=True)
+            _rotation_activity(f"{peer} background state changed; skipping peer check during rotation.", flush=True)
             continue
         if pids is None or (pids and tasks is None):
-            print(f"Cannot verify PIDs or tasks for {peer}; skipping peer check during rotation.", flush=True)
+            _rotation_activity(f"Cannot verify PIDs or tasks for {peer}; skipping peer check during rotation.", flush=True)
             continue
         for target in targets:
             target_ids, target_tasks = snapshot.get(target, (None, None))
             if pids and (target_ids is None or target_tasks is None):
-                print(f"Cannot verify isolation of {target} from {peer}; skipping isolation check.", flush=True)
+                _rotation_activity(f"Cannot verify isolation of {target} from {peer}; skipping isolation check.", flush=True)
                 continue
             if pids and (pids & (target_ids or set()) or tasks & (target_tasks or set())):
                 raise _RotationConflict(f"Rotation halted. {target} shares a PID or task with {peer}.")
@@ -9399,7 +9399,7 @@ def _rotation_check_peers(cfg, targets, before=None):
         for label, old, current in zip(("PID", "task"), pair, peers.get(peer, (set(), set()))):
             missing = old - current
             if missing:
-                print(
+                _rotation_activity(
                     f"{peer} lost {label} {sorted(missing)} during rotation; continuing without halt.",
                     flush=True,
                 )
@@ -9413,7 +9413,7 @@ def _rotation_ready(pkg, cfg, testing=False):
     """Retry read-only checks only. A failed launch must never be replayed here."""
     for delay in (0, 5, 15, 30):
         if delay:
-            print(f"{pkg} blocked • {reason} • rechecking in {delay}s", flush=True)
+            _rotation_activity(f"{pkg} blocked • {reason} • rechecking in {delay}s", flush=True)
             if not _rejoin_only_sleep(delay):
                 return None, ("Stopped", 0)
         try:
@@ -9423,7 +9423,7 @@ def _rotation_ready(pkg, cfg, testing=False):
         except _RotationConflict as exc:
             reason = str(exc).removeprefix("Rotation halted. ")
         cfg.get("_rotation_idle", {}).pop(pkg, None)
-    print(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry scheduled"), flush=True)
+    _rotation_activity(f"Deferred {pkg} • {reason} • " + ("skipping test visit" if testing else "retry scheduled"), flush=True)
     return None, ("Deferred", now() + _ROTATION_RETRY_SECONDS)
 
 
@@ -9476,7 +9476,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
     if len(cfg.get("_rotation_tabs", {})) > 1 and _is_noka_clone_package(pkg):
         _, placed, detail = _ascension_layout(cfg, [pkg], runtime=True)[0]
         if not placed:
-            print(f"{pkg} layout skipped • {detail}", flush=True)
+            _rotation_activity(f"{pkg} layout skipped • {detail}", flush=True)
     peers, outcome = _rotation_ready(pkg, cfg, testing)
     if outcome:
         return outcome
@@ -9490,7 +9490,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
         raise ValueError(f"{pkg} requires a private Garden link. Public joins disabled.")
     host = tab.get("_rotation_host", pkg)
     route = f"PRIVATE via {host}"
-    print(f"Opening {pkg} • {tab['user_name']} • {route} request • waiting for a fresh garden report", flush=True)
+    _rotation_activity(f"Opening {pkg} • {tab['user_name']} • {route} request • waiting for a fresh garden report", flush=True)
     cfg.get("_rotation_idle", {}).pop(pkg, None)
 
     fresh_timeout = max(300, int(cfg.get("rotation_fresh_timeout_seconds", 300) or 300))
@@ -9502,7 +9502,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
         ok, note = open_roblox(pkg, link, cfg, soft=True, require_stop=False,
                                reason="ascension rotation")
         if not ok:
-            print("Launch failed", note)
+            _rotation_activity("Launch failed", note)
             return "Launch failed", now() + _ROTATION_RETRY_SECONDS
 
         deadline = time.monotonic() + fresh_timeout
@@ -9543,7 +9543,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                         if elapsed < probe_after
                         else "BlockSolve probe due"
                     )
-                    print(f"{pkg} • waiting fresh state {int(elapsed)}/{fresh_timeout}s ({stage})", flush=True)
+                    _rotation_activity(f"{pkg} • waiting fresh state {int(elapsed)}/{fresh_timeout}s ({stage})", flush=True)
                     rt_tab["note"] = f"waiting fresh {int(elapsed)}/{fresh_timeout}s"
                     # ===== WAITING DASHBOARD REFRESH (V4.81.266) =====
                     if display_note is not None:
@@ -9570,7 +9570,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                         reason="ascension rotation no fresh state (5m)",
                     )
                     solver_probe_started = True
-                    print(f"{pkg} • BlockSolve probe at {int(elapsed)}s: {probe_note}", flush=True)
+                    _rotation_activity(f"{pkg} • BlockSolve probe at {int(elapsed)}s: {probe_note}", flush=True)
                     if started_probe or solver_job_running(pkg):
                         deadline = max(deadline, time.monotonic() + solver_timeout + 60)
 
@@ -9596,7 +9596,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                         if is_maint:
                             if not solver_maint_logged:
                                 solver_maint_logged = True
-                                print(f"{pkg} • BlockSolve maintenance/unavailable; keeping clone open until {fresh_timeout}s wait ends", flush=True)
+                                _rotation_activity(f"{pkg} • BlockSolve maintenance/unavailable; keeping clone open until {fresh_timeout}s wait ends", flush=True)
                             if elapsed >= fresh_timeout:
                                 wait_sec = max(60, int(cfg.get("solver_maintenance_retry_seconds", 600) or 600))
                                 return "Solver maintenance", now() + wait_sec
@@ -9612,13 +9612,13 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                             if solved:
                                 if reopen_after_solve and not solver_reopened:
                                     solver_reopened = True
-                                    print(f"{pkg} • BlockSolve solved challenge; reopening for fresh garden report", flush=True)
+                                    _rotation_activity(f"{pkg} • BlockSolve solved challenge; reopening for fresh garden report", flush=True)
                                     ok2, note2 = open_roblox(
                                         pkg, link, cfg, soft=True, require_stop=False,
                                         reason="ascension rotation post-solver",
                                     )
                                     if not ok2:
-                                        print("Launch failed", note2)
+                                        _rotation_activity("Launch failed", note2)
                                         return "Launch failed", now() + _ROTATION_RETRY_SECONDS
                                     deadline = time.monotonic() + fresh_timeout
                                     started = now()
@@ -9630,7 +9630,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                                 pass
                             else:
                                 err_msg = resp.get("error") if isinstance(resp, dict) else str(resp)
-                                print(f"{pkg} • BlockSolve result: {status or 'FAILED'} {err_msg or ''}", flush=True)
+                                _rotation_activity(f"{pkg} • BlockSolve result: {status or 'FAILED'} {err_msg or ''}", flush=True)
                                 if "COOKIE_FLAGGED" in status or "INVALID" in status:
                                     return "Check account", 0
 
@@ -9666,7 +9666,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 progress(state, result)
             if result:
                 if _rotation_verified(state, baseline):
-                    print(f"{pkg} ascended (+10). Waiting 60s for shopping. Q + Enter to stop.", flush=True)
+                    _rotation_activity(f"{pkg} ascended (+10). Waiting 60s for shopping. Q + Enter to stop.", flush=True)
                     if not _rotation_shopping(progress, state, result):
                         _STOP_REQUESTED = True
                 return result
@@ -9675,7 +9675,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 waiting = True
                 waiting_job = state["job_id"]
                 deadline = time.monotonic() + 90
-                print("Waiting for EXO / Pandora ascension", flush=True)
+                _rotation_activity("Waiting for EXO / Pandora ascension", flush=True)
 
             if time.monotonic() >= deadline:
                 break
@@ -9688,7 +9688,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
             else:
                 _rotation_check_peers(cfg, {pkg}, peers)
         except Exception as cleanup_exc:
-            print(f"{pkg} cleanup warning (rotation continues): {cleanup_exc}", flush=True)
+            _rotation_activity(f"{pkg} cleanup warning (rotation continues): {cleanup_exc}", flush=True)
 
 
 def _restore_peer_tasks(cfg, peers):
@@ -9700,7 +9700,7 @@ def _restore_peer_tasks(cfg, peers):
                 result = _rotation_restore_window(cfg, peer, expected=identity)
         except Exception as exc:
             result = "Restore unavailable (" + type(exc).__name__ + ")"
-        print(f"Restore {peer} • {result}", flush=True)
+        _rotation_activity(f"Restore {peer} • {result}", flush=True)
 
 
 def _rotation_close(pkg, cfg, peers=None):
@@ -9717,7 +9717,7 @@ def _rotation_close(pkg, cfg, peers=None):
         _rotation_check_peers(cfg, {pkg}, peers)
         if not ok:
             if rotation_stop.get("replacement"):
-                print(f"{pkg} replacement PID detected. Checking for an active session...", flush=True)
+                _rotation_activity(f"{pkg} replacement PID detected. Checking for an active session...", flush=True)
                 if _rotation_background(pkg, cfg, rotation_stop["replacement"]):
                     _rotation_check_peers(cfg, {pkg}, peers)
                     return
@@ -9731,12 +9731,12 @@ def _rotation_close(pkg, cfg, peers=None):
         _rotation_check_peers(cfg, {pkg}, peers)
         if status == "DEAD":
             if any(ids for ids, _ in peers.values()):
-                print(f"{pkg} closed. Other clone PIDs and tasks verified.", flush=True)
+                _rotation_activity(f"{pkg} closed. Other clone PIDs and tasks verified.", flush=True)
             return
         if status != "ALIVE":
             raise ValueError(f"Rotation halted. {pkg} status {status}. {detail}")
         if not attempt:
-            print(f"{pkg} still running. Checking original PIDs before retry.", flush=True)
+            _rotation_activity(f"{pkg} still running. Checking original PIDs before retry.", flush=True)
     raise ValueError(f"Rotation halted. {pkg} still running after two stops. Check other rejoiners.")
 
 
@@ -10192,7 +10192,7 @@ def _rotation_prepare(cfg, tabs):
         elif status != "DEAD":
             raise ValueError(f"Cannot verify {pkg}. Check process access. {note}")
     for pkg in running:
-        print(f"Closing {pkg}...", flush=True)
+        _rotation_activity(f"Closing {pkg}...", flush=True)
         _rotation_close(pkg, cfg)
         _rotation_check_peers(cfg, selected, baseline)
     # Earlier packages may restart while later ones are closing.
@@ -10231,10 +10231,86 @@ def _rotation_eta(coins, status, due, stamp):
     return str(left), str(runs), eta
 
 
+# ===== OPTION 24 BOUNDED ACTIVITY (V4.81.267) =====
+_ROTATION_ACTIVITY_SINK = ContextVar("nomo_rotation_activity_sink", default=None)
+
+
+@contextmanager
+def _rotation_activity_scope(sink):
+    token = _ROTATION_ACTIVITY_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _ROTATION_ACTIVITY_SINK.reset(token)
+
+
+def _rotation_activity(*parts, flush=False):
+    """Route only rotation diagnostics into the screen panel; never replace stdout."""
+    sink = _ROTATION_ACTIVITY_SINK.get()
+    if sink is None:
+        print(*parts, flush=flush)
+        return
+    try:
+        message = " ".join(str(part) for part in parts)
+        message = " ".join(clean_terminal_input(message).split())
+        sink(message)
+    except Exception:
+        # A display error must not change package lifecycle behavior.
+        print(*parts, flush=flush)
+
+
+def _rotation_activity_line_limit(cfg, screen_lines):
+    if not cfg.get("show_activity_log", True):
+        return 0
+    return min(max(0, _int_cfg(cfg.get("activity_log_lines"), 6)),
+               max(0, int(screen_lines) - 14), 20)
+
+
+# ===== OPTION 24 ACTIVITY COLORS (V4.81.268) =====
+def _rotation_activity_color(message):
+    """Use the shared Option 1 palette, with specific rotation outcomes."""
+    note = str(message or "").strip().lower()
+    if not note:
+        return DIM
+    if any(term in note for term in ("cannot verify", "no unique task", "unavailable",
+                                     "maintenance", "skipped", "skipping", "deferred",
+                                     "retry", "low funds", "no fresh data", "warning",
+                                     "blocked", "still running", "cooldown")):
+        return YELLOW
+    if any(term in note for term in ("launch failed", "visit error", "rotation halted",
+                                     "failed", "invalid", "error", "lost pid", "lost task")):
+        return RED
+    if any(term in note for term in ("ascended (+10)", "verified", "closed.", "completed",
+                                     "report ok", "successfully", "focused or displayed")):
+        return GREEN
+    if any(term in note for term in ("closing ", "opening ", "checking ", "waiting ",
+                                     "preparing ", "probe at ", "restore ")):
+        return CYAN
+    if "done" in note:
+        return GREEN
+    return note_color(note)
+
+
+def _rotation_status_color(status):
+    """Map table statuses to the same palette as the activity list."""
+    value = str(status or "").strip().lower()
+    if value in {"done", "verified +10"}:
+        return GREEN
+    if value in {"check", "checking", "awaiting ascension"}:
+        return CYAN
+    if value in {"cooldown", "low funds", "deferred", "stopped", "no fresh data"}:
+        return YELLOW
+    if value in {"check account", "launch failed", "failed"}:
+        return RED
+    return _rotation_activity_color(value)
+# ===== END OPTION 24 ACTIVITY COLORS (V4.81.268) =====
+
+
 _ROTATION_DASH_LAST = {"msg": "", "ts": 0}
+# ===== END OPTION 24 BOUNDED ACTIVITY (V4.81.267) =====
 
 
-def _rotation_dashboard(cfg, accounts, recent, headline):
+def _rotation_dashboard(cfg, accounts, activity_entries, headline):
     mode = str((cfg or {}).get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
     if mode == "off":
         return
@@ -10261,7 +10337,7 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
             reported += 1
         left, runs, eta = _rotation_eta(coins, status, due, stamp)
         wait = _rotation_wait_text(due - stamp) if due else ("Now" if status == "Check" else "-")
-        color = GREEN if status in ("Done", "Verified +10") else CYAN if status == "Cooldown" else YELLOW
+        color = _rotation_status_color(status)
         rows.append([(pkg, CYAN), (name, WHITE), (str(coins) if known else "-", WHITE),
                      (left, WHITE), (status, color), (wait, CYAN), (runs, WHITE), (eta, GREEN)])
 
@@ -10294,19 +10370,34 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         rows = [row[1:] for row in rows]
 
     term_lines = shutil.get_terminal_size((110, 24)).lines
-    max_rows = max(3, term_lines - 11)
+    # Reserve vertical space for Option 1-style recent activity.
+    activity_limit = _rotation_activity_line_limit(cfg, term_lines)
+    # On small windows, reserve up to six account rows before adding activity.
+    activity_limit = min(activity_limit, max(0, term_lines - 12 - min(len(rows), 6)))
+    max_rows = max(1, term_lines - 11 - (activity_limit + 1 if activity_limit else 0))
+    # Prefer the currently checked account if the terminal is too short.
+    indexes = list(range(len(rows)))
     if len(rows) > max_rows:
-        shown = rows[:max_rows - 1] + [[("-", WHITE)] * len(headers)] + rows[-1:]
-    else:
-        shown = rows
-
-    draw_table(headers, shown, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
+        indexes = indexes[:max_rows]
+        active_index = next((i for i, row in enumerate(accounts.values())
+                             if row[3] == "Checking"), None)
+        if active_index is not None and active_index not in indexes:
+            indexes[-1] = active_index
+    shown = [rows[i] for i in indexes]
+    package_names = [v[0] for v in accounts.values()]
+    draw_table(headers, shown, widths, cfg,
+               identities=[{"package": package_names[i]} for i in indexes])
     print(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
     print(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
     print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
-    print(headline)
-    for entry in recent[-3:]:
-        print(entry)
+    if len(shown) < count:
+        print(f"Showing {len(shown)}/{count} accounts (terminal height)")
+    print(col(headline, _rotation_activity_color(headline)))
+    if activity_limit and activity_entries:
+        print(col("  Activity:", BOLD))
+        text_width = max(10, term_width(cfg) - 12)
+        for ts, entry in activity_entries[-activity_limit:]:
+            print(f"  {col(ts, DIM)} {col(cut(entry, text_width), _rotation_activity_color(entry))}")
 
     if cfg.get("solver_enabled", False) and cfg.get("login_challenge_detection_enabled", False):
         solver_note = f"Stuck/no-fresh wait before solver probe: {cfg.get('rotation_solver_probe_after_seconds', 300)}s"
@@ -10438,7 +10529,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     retry_limit = now() + _ROTATION_RETRY_SECONDS
     shortened = set()
     queue, rows = {}, []
-    accounts, recent = {}, []
+    accounts, activity_entries = {}, []
     reached = []
     live = sys.stdout.isatty()
 
@@ -10472,7 +10563,14 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             return
         last_dash_at = t
         last_dash_msg = message
-        _rotation_dashboard(cfg, accounts, recent, message)
+        _rotation_dashboard(cfg, accounts, activity_entries, message)
+
+    def record_activity(message):
+        # Keep a bounded in-memory history; do not persist new raw diagnostics.
+        activity_entries.append((_ts(), message))
+        if len(activity_entries) > _ACTIVITY_MAX:
+            del activity_entries[:-_ACTIVITY_MAX]
+        draw_dashboard(last_dash_msg or "Preparing selected packages")
 
     for tab in tabs:
         pkg = tab["package"]
@@ -10515,7 +10613,9 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         if not attempts and not _setup_yes_no("Close unfinished packages and start rotation?", default=True):
             return
 
-    with _resume_session(cfg, "ascension", active, attempts):
+    with _resume_session(cfg, "ascension", active, attempts), _rotation_activity_scope(
+        record_activity if dash_mode == "screen" and live else None
+    ):
         cfg["_rotation_selected"] = [t["package"] for t in active]
         _protected_json_atomic_write(history, completed)
         for key in reached:
@@ -10527,8 +10627,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             for key in shortened:
                 saved[key]["due"] = retry_limit
             _protected_json_atomic_write(schedule, saved)
+        if dash_mode == "screen":
+            draw_dashboard("Preparing selected packages", force=True)
         _rotation_prepare(cfg, active)
-        print("Q + Enter to stop. Failed visits retry in 5m. Low funds retry in 24h.")
+        _rotation_activity("Q + Enter to stop. Failed visits retry in 5m. Low funds retry in 24h.")
         if dash_mode == "screen":
             draw_dashboard("Rotation started", force=True)
 
@@ -10601,7 +10703,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             except Exception as exc:
                 status = "Deferred"
                 due = now() + _ROTATION_RETRY_SECONDS
-                print(f"{tab['user_name']} • visit error: {exc} • retry scheduled", flush=True)
+                _rotation_activity(f"{tab['user_name']} • visit error: {exc} • retry scheduled", flush=True)
                 _rotation_log(root, [*row[:3], "Deferred • " + type(exc).__name__, due])
 
             if status == "Stopped":
@@ -10612,14 +10714,13 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             message = f"{tab['user_name']} • {status}"
             if "failures" in record:
                 message += f" ×{record['failures']} • retry in {_rotation_wait_text(due - now())}"
-            print(message, flush=True)
+            _rotation_activity(message, flush=True)
             _protected_json_atomic_write(history, completed)
             saved[key] = record
             _protected_json_atomic_write(schedule, saved)
             row[3:] = [status, due]
             _rotation_log(root, row, record.get("failures", 0))
             alerts.result(row)
-            recent = recent[-2:] + [message]
             if dash_mode == "screen":
                 draw_dashboard(message, force=True)
 
