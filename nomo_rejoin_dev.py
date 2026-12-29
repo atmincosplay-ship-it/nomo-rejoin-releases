@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.263"
+__version__ = "V4.81.264"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3265,7 +3265,8 @@ DEFAULT_CONFIG = {
     "solver_auto_probe_config_version": 2,
     "solver_rejoin_on_success": False,
     # Ascension rotation solver probe
-    "rotation_solver_probe_after_seconds": 40,
+    "rotation_fresh_timeout_seconds": 300,
+    "rotation_solver_probe_after_seconds": 300,
     "rotation_solver_after_solve_reopen": True,
     # Solver retries are package-local now. Do not reopen Roblox just because the
     # provider returned NO_CAPTCHA/CAPTCHA_SUCCESS after the package is already up.
@@ -9597,18 +9598,26 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
     route = f"PRIVATE via {host}"
     print(f"Opening {pkg} • {tab['user_name']} • {route} request • waiting for a fresh garden report", flush=True)
     cfg.get("_rotation_idle", {}).pop(pkg, None)
+
+    fresh_timeout = max(300, int(cfg.get("rotation_fresh_timeout_seconds", 300) or 300))
+    probe_after = max(300, int(cfg.get("rotation_solver_probe_after_seconds", 300) or 300))
+    solver_timeout = max(60, int(cfg.get("solver_timeout_seconds", 180) or 180))
+    reopen_after_solve = bool(cfg.get("rotation_solver_after_solve_reopen", True))
+
     try:
         ok, note = open_roblox(pkg, link, cfg, soft=True, require_stop=False,
                                reason="ascension rotation")
         if not ok:
             print("Launch failed", note)
             return "Launch failed", now() + _ROTATION_RETRY_SECONDS
-        deadline = time.monotonic() + 120
+
+        deadline = time.monotonic() + fresh_timeout
         waiting = False
         wake_checked = False
         waiting_job = ""
         solver_probe_started = False
         solver_reopened = False
+        solver_maint_logged = False
 
         rt = load_runtime()
         rt_tab = get_runtime_tab(rt, pkg)
@@ -9616,12 +9625,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
             rt_tab["last_open"] = started
             save_runtime(rt)
 
-        probe_after = max(20, int(cfg.get("rotation_solver_probe_after_seconds", 40) or 40))
-        reopen_after_solve = bool(cfg.get("rotation_solver_after_solve_reopen", True))
-
-        while time.monotonic() < deadline:
+        while True:
             if not _rejoin_only_sleep(5):
                 return "Stopped", 0
+
             state, err = read_state(tab)
             fresh = bool(
                 not err
@@ -9629,12 +9636,15 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 and state.get("ts", 0) > started
                 and 0 <= state.get("age", -1) <= 30
             )
+
+            elapsed = now() - started
+
             if not fresh:
-                elapsed = now() - started
                 if not waiting and not wake_checked and elapsed >= 45 and not solver_probe_started:
                     wake_checked = True
                     _wake_session(tab, cfg, "hatcher", {})
 
+                # Same BlockSolve probe as Hatcher, once per open, after probe_after seconds
                 if (
                     not solver_probe_started
                     and elapsed >= probe_after
@@ -9647,10 +9657,12 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                     started_probe, probe_note = start_challenge_probe_job(
                         tab, cfg, rt, rt_tab,
                         probe_token=int(started),
-                        reason="ascension rotation no fresh state",
+                        reason="ascension rotation no fresh state (5m)",
                     )
                     solver_probe_started = True
                     print(f"{pkg} • BlockSolve probe: {probe_note}", flush=True)
+                    if started_probe or solver_job_running(pkg):
+                        deadline = max(deadline, time.monotonic() + solver_timeout + 60)
 
                 if solver_job_running(pkg):
                     if time.monotonic() + 10 >= deadline:
@@ -9672,40 +9684,56 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                             )
                         )
                         if is_maint:
-                            wait_sec = max(60, int(cfg.get("solver_maintenance_retry_seconds", 600) or 600))
-                            print(f"{pkg} • BlockSolve maintenance/unavailable; retry later", flush=True)
-                            return "Solver maintenance", now() + wait_sec
-
-                        solved = bool(
-                            job.get("ok")
-                            or status in ("CAPTCHA_SUCCESS", "SUCCESS", "SOLVED", "CLEAR", "CLEAN")
-                        )
-                        no_chal = bool(
-                            job.get("no_challenge")
-                            or status in ("NO_CAPTCHA", "NO_CHALLENGE", "NOT_REQUIRED")
-                        )
-                        if solved or no_chal:
-                            if solved and reopen_after_solve and not solver_reopened:
-                                solver_reopened = True
-                                print(f"{pkg} • BlockSolve solved challenge; reopening for fresh garden report", flush=True)
-                                ok2, note2 = open_roblox(
-                                    pkg, link, cfg, soft=True, require_stop=False,
-                                    reason="ascension rotation post-solver",
-                                )
-                                if not ok2:
-                                    print("Launch failed", note2)
-                                    return "Launch failed", now() + _ROTATION_RETRY_SECONDS
-                                deadline = time.monotonic() + 120
-                                started = now()
-                                solver_probe_started = False
-                                continue
+                            if not solver_maint_logged:
+                                solver_maint_logged = True
+                                print(f"{pkg} • BlockSolve maintenance/unavailable; keeping clone open until 5m wait ends", flush=True)
+                            if elapsed >= fresh_timeout:
+                                wait_sec = max(60, int(cfg.get("solver_maintenance_retry_seconds", 600) or 600))
+                                return "Solver maintenance", now() + wait_sec
+                            # keep waiting until the 5m window finishes
                         else:
-                            err_msg = resp.get("error") if isinstance(resp, dict) else str(resp)
-                            print(f"{pkg} • BlockSolve result: {status or 'FAILED'} {err_msg or ''}", flush=True)
-                            if "COOKIE_FLAGGED" in status or "INVALID" in status:
-                                return "Check account", 0
+                            solved = bool(
+                                job.get("ok")
+                                or status in ("CAPTCHA_SUCCESS", "SUCCESS", "SOLVED", "CLEAR", "CLEAN")
+                            )
+                            no_chal = bool(
+                                job.get("no_challenge")
+                                or status in ("NO_CAPTCHA", "NO_CHALLENGE", "NOT_REQUIRED")
+                            )
+                            if solved:
+                                if reopen_after_solve and not solver_reopened:
+                                    solver_reopened = True
+                                    print(f"{pkg} • BlockSolve solved challenge; reopening for fresh garden report", flush=True)
+                                    ok2, note2 = open_roblox(
+                                        pkg, link, cfg, soft=True, require_stop=False,
+                                        reason="ascension rotation post-solver",
+                                    )
+                                    if not ok2:
+                                        print("Launch failed", note2)
+                                        return "Launch failed", now() + _ROTATION_RETRY_SECONDS
+                                    deadline = time.monotonic() + fresh_timeout
+                                    started = now()
+                                    solver_probe_started = False
+                                    solver_reopened = True
+                                    solver_maint_logged = False
+                                    continue
+                            elif no_chal:
+                                # Provider says no challenge; game may still be loading Lua.
+                                pass
+                            else:
+                                err_msg = resp.get("error") if isinstance(resp, dict) else str(resp)
+                                print(f"{pkg} • BlockSolve result: {status or 'FAILED'} {err_msg or ''}", flush=True)
+                                if "COOKIE_FLAGGED" in status or "INVALID" in status:
+                                    return "Check account", 0
+
+                if time.monotonic() >= deadline and not solver_job_running(pkg):
+                    # If probe hasn't fired yet but we've reached the 5m boundary, fire it before giving up
+                    if not solver_probe_started and elapsed >= probe_after:
+                        continue
+                    break
                 continue
 
+            # Fresh state arrived; cancel timeout logic
             actual = _rotation_identity(tab, state)
             if not actual or (uid and actual != uid):
                 return "Check account", 0
@@ -9733,7 +9761,6 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 if _rotation_verified(state, baseline):
                     print(f"{pkg} ascended (+10). Waiting 60s for shopping. Q + Enter to stop.", flush=True)
                     if not _rotation_shopping(progress, state, result):
-                        # Save the successful visit before exiting the rotation.
                         _STOP_REQUESTED = True
                 return result
             if not waiting and garden_cooldown(state) == "Clear" and ascension_progress(state)[0] != "-" and type(state.get("garden_coins")) is int:
@@ -9742,6 +9769,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 waiting_job = state["job_id"]
                 deadline = time.monotonic() + 90
                 print("Waiting for EXO / Pandora ascension", flush=True)
+
+            if time.monotonic() >= deadline:
+                break
+
         return (_ascension_timeout_status(tab, started, waiting_job) if waiting else "No fresh data"), now() + _ROTATION_RETRY_SECONDS
     finally:
         if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
@@ -47158,7 +47189,7 @@ def _solver_show_balance_if_present(resp):
         if type(v) in (int, float):
             print(col(f"Remaining balance ({k}): {v:.2f}", CYAN))
             break
-SOLVER_AUTO_PROBE_CONFIG_VERSION = 3
+SOLVER_AUTO_PROBE_CONFIG_VERSION = 5
 
 def ensure_solver_auto_config(cfg):
     """V4.81.259: auto-probe defaults + migration for existing config.json."""
@@ -47168,8 +47199,7 @@ def ensure_solver_auto_config(cfg):
     current = int(cfg.get("solver_auto_probe_config_version", 0) or 0)
     changed = False
 
-    if current < 3:
-        # Auto-solve on join-time challenge (CAPTCHA / Press & Hold) without UI detection
+    if current < 5:
         cfg["solver_enabled"] = cfg.get("solver_enabled", True)
         cfg["login_challenge_detection_enabled"] = True
         cfg["login_challenge_api_detection_enabled"] = True
@@ -47179,14 +47209,29 @@ def ensure_solver_auto_config(cfg):
         cfg["solver_probe_once_per_open"] = True
         cfg["solver_require_cookie_precheck"] = True
 
-        # Redfinger with 3 clones loading at once needs time before probing.
-        # Fix v2's 45s default back to 180s.
         try:
             probe_after = int(cfg.get("solver_probe_after_seconds", 180) or 180)
         except Exception:
             probe_after = 180
         if probe_after < 120:
             cfg["solver_probe_after_seconds"] = 180
+
+        # Option 24 Ascension rotation: wait 5 minutes like stuck rejoin
+        try:
+            rot_probe = int(cfg.get("rotation_solver_probe_after_seconds", 300) or 300)
+        except Exception:
+            rot_probe = 300
+        if rot_probe < 300:
+            cfg["rotation_solver_probe_after_seconds"] = 300
+
+        try:
+            rot_timeout = int(cfg.get("rotation_fresh_timeout_seconds", 300) or 300)
+        except Exception:
+            rot_timeout = 300
+        if rot_timeout < 300:
+            cfg["rotation_fresh_timeout_seconds"] = 300
+
+        cfg["rotation_solver_after_solve_reopen"] = cfg.get("rotation_solver_after_solve_reopen", True)
 
         try:
             maint = int(cfg.get("solver_maintenance_retry_seconds", 0) or 0)
@@ -47195,7 +47240,7 @@ def ensure_solver_auto_config(cfg):
         if maint < 60:
             cfg["solver_maintenance_retry_seconds"] = 600
 
-        cfg["solver_auto_probe_config_version"] = 3
+        cfg["solver_auto_probe_config_version"] = 5
         changed = True
 
     if changed:
@@ -47204,6 +47249,8 @@ def ensure_solver_auto_config(cfg):
         except Exception:
             pass
     return cfg
+    
+    
 def solver_menu(cfg):
     cfg = ensure_solver_auto_config(cfg)
     while True:
