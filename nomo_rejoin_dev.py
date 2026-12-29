@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.273"
+__version__ = "V4.81.274"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10328,7 +10328,13 @@ def _rotation_eta(coins, status, due, stamp, target=1100):
     eta = "-"
     if status in ("Cooldown", "Verified +10", "Awaiting ascension"):
         seconds = max(0, due - stamp) + (runs - 1) * (4 * 3600 + 60)
-        eta = _rotation_wait_text(seconds)
+        # ===== OPTION 24 ETA DAYS (V4.81.274) =====
+        if seconds >= 86400:
+            days, hours = divmod(int(seconds) // 3600, 24)
+            eta = f"{days}d {hours:02d}h"
+        else:
+            eta = _rotation_wait_text(seconds)
+        # ===== END V4.81.274 =====
     return str(left), str(runs), eta
 
 
@@ -10510,10 +10516,13 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
     width = max(1, columns - 1)
     frame = []
     headers = ["Package", "Account", metric, "Left", "Status", "Wait", "Runs", f"ETA {target}"]
-    widths = [12, 20, 7, 4, 18, 7, 4, 8]
+    # ===== OPTION 24 ETA COLUMN WIDTH (V4.81.274) =====
+    eta_width = max(8, len(headers[-1]), max((len(row[-1][0]) for row in rows), default=0))
+    widths = [12, 20, 7, 4, 18, 7, 4, eta_width]
     if width < 105:
         headers = headers[1:]
-        widths = [18, 7, 4, 12, 7, 4, 8]
+        widths = [18, 7, 4, 12, 7, 4, eta_width]
+    # ===== END V4.81.274 =====
         rows = [row[1:] for row in rows]
     if width < 62:
         # Compact display on narrow floating windows.
