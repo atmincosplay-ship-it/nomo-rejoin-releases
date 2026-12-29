@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.268"
+__version__ = "V4.81.269"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3760,9 +3760,9 @@ def _account_conflicts(accounts):
     return {key: sorted(pkgs) for key, pkgs in groups.items() if len(pkgs) > 1}
 
 
-def _show_conflicts(conflicts):
+def _show_conflicts(conflicts, *, emit=print):
     for (kind, value), packages in conflicts.items():
-        print(col(f"Duplicate {kind} {value} • " + ", ".join(packages), RED))
+        emit(col(f"Duplicate {kind} {value} • " + ", ".join(packages), RED))
 
 
 def _role_accounts(cfg, mode, selected=None):
@@ -3803,7 +3803,7 @@ def _table_conflicts(headers, rows, identities):
     return [a.get("package") for a in accounts], _account_conflicts(accounts)
 
 
-def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
+def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None, emit=print):
     """headers: list[str]; rows: list of list[(text, color, right?)]; widths: list[int]."""
     def hline(l, m, r):
         segs = ["─" * (wd + 2) for wd in widths]
@@ -3811,10 +3811,10 @@ def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
 
     bar = col("│", border)
 
-    print(hline("┌", "┬", "┐"))
+    emit(hline("┌", "┬", "┐"))
     hcells = [" " + pad(h, wd, BOLD) + " " for h, wd in zip(headers, widths)]
-    print(bar + bar.join(hcells) + bar)
-    print(hline("├", "┼", "┤"))
+    emit(bar + bar.join(hcells) + bar)
+    emit(hline("├", "┼", "┤"))
 
     rows = list(rows)
     packages, conflicts = _table_conflicts(headers, rows, identities)
@@ -3826,10 +3826,10 @@ def draw_table(headers, rows, widths, cfg, border=CYAN, *, identities=None):
             txt, cl = cell[0], cell[1]
             right = cell[2] if len(cell) > 2 else False
             cells.append(" " + pad(txt, wd, RED if duplicate else cl, right=right) + " ")
-        print(bar + bar.join(cells) + bar)
+        emit(bar + bar.join(cells) + bar)
 
-    print(hline("└", "┴", "┘"))
-    _show_conflicts(conflicts)
+    emit(hline("└", "┴", "┘"))
+    _show_conflicts(conflicts, emit=emit)
 
 
 # ============================================================
@@ -10306,6 +10306,44 @@ def _rotation_status_color(status):
 # ===== END OPTION 24 ACTIVITY COLORS (V4.81.268) =====
 
 
+# ===== OPTION 24 TERMINAL FRAME HELPERS (V4.81.269) =====
+def _rotation_terminal_size():
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+        if size.columns > 0 and size.lines > 0:
+            return size.columns, size.lines
+    except (OSError, ValueError, AttributeError):
+        pass
+    size = shutil.get_terminal_size((110, 24))
+    return max(1, size.columns), max(1, size.lines)
+
+
+def _rotation_clip_frame_line(line, width):
+    """Clip visible text without splitting ANSI color sequences."""
+    value = str(line)
+    pieces = []
+    left = max(0, width)
+    start = 0
+    for match in _ANSI_RE.finditer(value):
+        text = value[start:match.start()]
+        pieces.append(text[:left])
+        left -= min(left, len(text))
+        if not left:
+            return "".join(pieces) + (RESET if _COLOR_ON else "")
+        pieces.append(match.group())
+        start = match.end()
+    pieces.append(value[start:start + left])
+    return "".join(pieces) + (RESET if _COLOR_ON else "")
+
+
+def _rotation_write_frame(frame, width, height):
+    """One clear-and-write, no extra newline that would scroll the screen."""
+    lines = [_rotation_clip_frame_line(line, width) for line in frame[:max(1, height)]]
+    sys.stdout.write("\x1b[H\x1b[2J\x1b[H" + "\r\n".join(lines))
+    sys.stdout.flush()
+# ===== END OPTION 24 TERMINAL FRAME HELPERS (V4.81.269) =====
+
+
 _ROTATION_DASH_LAST = {"msg": "", "ts": 0}
 # ===== END OPTION 24 BOUNDED ACTIVITY (V4.81.267) =====
 
@@ -10360,25 +10398,42 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
     _ROTATION_DASH_LAST["ts"] = stamp
     _ROTATION_DASH_LAST["msg"] = str(headline or "")
 
-    print("\033[H\033[2J", end="")
-    import shutil
+    # ===== OPTION 24 SINGLE FRAME REDRAW (V4.81.269) =====
+    columns, term_lines = _rotation_terminal_size()
+    width = max(1, columns - 1)
+    frame = []
     headers = ["Package", "Account", "Coins", "Left", "Status", "Wait", "Runs", "ETA 400"]
     widths = [12, 20, 5, 4, 20, 7, 4, 8]
-    if shutil.get_terminal_size((110, 24)).columns < 105:
+    if width < 105:
         headers = headers[1:]
         widths = [18, 5, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
+    if width < 62:
+        # Compact display on narrow floating windows.
+        keep = (0, 1, 3, 4)
+        headers = [headers[i] for i in keep]
+        widths = [12, 5, 12, 7]
+        rows = [[row[i] for i in keep] for row in rows]
+    while sum(widths) + 3 * len(widths) + 1 > width and max(widths) > 1:
+        index = max(range(len(widths)), key=lambda i: widths[i])
+        widths[index] -= 1
 
-    term_lines = shutil.get_terminal_size((110, 24)).lines
-    # Reserve vertical space for Option 1-style recent activity.
-    activity_limit = _rotation_activity_line_limit(cfg, term_lines)
-    # On small windows, reserve up to six account rows before adding activity.
-    activity_limit = min(activity_limit, max(0, term_lines - 12 - min(len(rows), 6)))
-    max_rows = max(1, term_lines - 11 - (activity_limit + 1 if activity_limit else 0))
-    # Prefer the currently checked account if the terminal is too short.
-    indexes = list(range(len(rows)))
-    if len(rows) > max_rows:
-        indexes = indexes[:max_rows]
+    # Four table border/header lines, summaries and stop instructions.
+    # Leave room for the account and activity panels, even on short displays.
+    footer = [
+        f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)",
+        f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}",
+        col(cut(str(headline), width), _rotation_activity_color(headline)),
+    ]
+    stop_line = col("Q + Enter to stop | ETA assumes 4h + 1m per cycle", DIM)
+    available = max(1, term_lines - 4 - len(footer) - 2)
+    activity_limit = min(
+        _rotation_activity_line_limit(cfg, term_lines), len(activity_entries),
+        max(0, available - min(count, 6) - 1),
+    )
+    max_rows = max(1, available - (activity_limit + 1 if activity_limit else 0))
+    indexes = list(range(min(count, max_rows)))
+    if count > max_rows and indexes:
         active_index = next((i for i, row in enumerate(accounts.values())
                              if row[3] == "Checking"), None)
         if active_index is not None and active_index not in indexes:
@@ -10386,28 +10441,23 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
     shown = [rows[i] for i in indexes]
     package_names = [v[0] for v in accounts.values()]
     draw_table(headers, shown, widths, cfg,
-               identities=[{"package": package_names[i]} for i in indexes])
-    print(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
-    print(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
-    print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
+               identities=[{"package": package_names[i]} for i in indexes],
+               emit=frame.append)
+    # Account conflict notices can add unexpected lines. Reserve space for
+    # the footer and activity rather than allowing the frame to overflow.
     if len(shown) < count:
-        print(f"Showing {len(shown)}/{count} accounts (terminal height)")
-    print(col(headline, _rotation_activity_color(headline)))
+        footer.insert(0, f"Showing {len(shown)}/{count} accounts (terminal height)")
+    frame.extend(footer)
     if activity_limit and activity_entries:
-        print(col("  Activity:", BOLD))
-        text_width = max(10, term_width(cfg) - 12)
+        frame.append(col("  Activity:", BOLD))
+        text_width = max(1, width - 11)
         for ts, entry in activity_entries[-activity_limit:]:
-            print(f"  {col(ts, DIM)} {col(cut(entry, text_width), _rotation_activity_color(entry))}")
-
-    if cfg.get("solver_enabled", False) and cfg.get("login_challenge_detection_enabled", False):
-        solver_note = f"Stuck/no-fresh wait before solver probe: {cfg.get('rotation_solver_probe_after_seconds', 300)}s"
-    else:
-        solver_note = "Solver/probe disabled (no external cookie submission)"
-    print(
-        "Wait column includes the 60s post-ascension shopping buffer | "
-        f"{solver_note}. Q + Enter to stop."
-    )
-
+            frame.append(f"  {col(ts, DIM)} {col(cut(entry, text_width), _rotation_activity_color(entry))}")
+    if len(frame) < term_lines:
+        frame.append(stop_line)
+    # A terminal may be resized mid-render; compose and flush a single frame.
+    _rotation_write_frame(frame, width, term_lines)
+    # ===== END OPTION 24 SINGLE FRAME REDRAW (V4.81.269) =====
 
 def _rotation_hook_valid(url):
     return bool(re.fullmatch(r"https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_.-]+", url))
