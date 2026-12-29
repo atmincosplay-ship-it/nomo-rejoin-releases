@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# V4.81.257 — Advanced 3: replace saved account table with read-only provider diagnostics.
+# V4.81.256 — Advanced 3: dedicated manual Face Lock status menu; shift old 3–13 to 4–14.
 # V4.81.255 — Advanced 13: recent package-scoped verification log diagnostic (read only).
 # V4.81.254 — Advanced 12: manual experimental experience playability diagnostic.
 # V4.81.253 — Option 7: refresh stale cached sessions on entry; persist HTTP 429 cooldown.
@@ -2409,7 +2411,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.255"
+__version__ = "V4.81.257"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -55648,6 +55650,93 @@ def verification_client_log_test_menu(cfg):
     pause()
 
 
+def _face_lock_provider_balance(api_key, timeout=10):
+    """One explicit, read-only provider balance GET. No account data or redirects."""
+    import math
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    if not api_key:
+        return "API key not configured", {}
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,512}", api_key):
+        return "Unexpected API key format", {}
+    try:
+        request = urllib.request.Request(
+            "https://zeropoint.to/api/faceunlock-api/balance",
+            headers={"X-API-Key": api_key, "Accept": "application/json"},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(65537)
+            if response.getcode() != 200 or len(raw) > 65536:
+                return "Unexpected provider response", {}
+            data = json.loads(raw)
+        if not isinstance(data, dict):
+            return "Unexpected provider response", {}
+        balances = {}
+        for field in ("balance", "pending", "reserved", "effective"):
+            val = data.get(field)
+            if type(val) in (int, float) and abs(val) < 1e15 and math.isfinite(val):
+                balances[field] = val
+        if "effective" not in balances:
+            return "Unexpected provider response", {}
+        return "Balance endpoint reachable (HTTP 200)", balances
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        labels = {401: "Invalid API key", 403: "API key disabled or forbidden",
+                  429: "Rate limited", 503: "Service unavailable / maintenance"}
+        return f"HTTP {code}: {labels.get(code, 'Provider request failed')}", {}
+    except (TimeoutError, OSError, urllib.error.URLError):
+        return "Provider connection unavailable or timed out", {}
+    except (ValueError, TypeError, OverflowError):
+        return "Unexpected provider response", {}
+
+
+def face_lock_menu(cfg):
+    """Provider diagnostics only; the key is kept only inside this menu."""
+    api_key = ""
+    last_status = "Not checked"
+    checked_at = ""
+    balances = {}
+    while True:
+        clear()
+        banner("FACE LOCK", cfg)
+        print("Provider: ZeroPoint")
+        print("Endpoint: https://zeropoint.to/api/faceunlock-api")
+        print(f"API key: {'Configured for this menu' if api_key else 'Not configured'}")
+        print(f"Last check: {checked_at or '-'}")
+        print(f"Status: {last_status}")
+        for field in ("balance", "pending", "reserved", "effective"):
+            if field in balances:
+                print(f"{field.title()}: ${balances[field]:,.2f}")
+        print(col("Balance endpoint status only; worker availability is not confirmed.", DIM))
+        print("")
+        print("1. Set / clear API key (not saved)")
+        print("2. Check balance / provider response")
+        print("0. Back")
+        drain_stdin()
+        choice = input("\nChoose: ").strip().lower()
+        if choice in {"0", "q", "b", "back"}:
+            return
+        if choice == "1":
+            api_key = getpass.getpass("Provider API key (blank to clear): ").strip()
+            last_status, checked_at, balances = "Not checked", "", {}
+        elif choice == "2":
+            if not api_key:
+                print(col("Set the provider API key first.", YELLOW))
+                pause()
+                continue
+            last_status, balances = _face_lock_provider_balance(api_key)
+            checked_at = datetime.now().strftime("%d/%m %H:%M:%S")
+        else:
+            print(col("Invalid choice.", YELLOW))
+            pause()
+
+
 def advanced_tools_menu(cfg):
     """Less-used tools moved out of the daily main menu."""
     while True:
@@ -55659,23 +55748,24 @@ def advanced_tools_menu(cfg):
         rows = [
             ("1", "Recovery tools", CYAN, WHITE),
             ("2", "Captcha Solver", CYAN, WHITE),
-            ("3", "Export diagnostics ZIP", CYAN, WHITE),
-            ("4", "Send full diagnostics to webhook", CYAN, WHITE),
-            ("5", "Manual Clear Cache", CYAN, WHITE),
-            ("6", "Layout / visual CAPTCHA", CYAN, WHITE),
-            ("7", "Workspace ZIP tools", CYAN, WHITE),
-            ("8", "APK download / install", CYAN, WHITE),
-            ("9", "Verification detector (read only)", CYAN, WHITE),
-            ("10", "Send Hatcher PS to webhook", CYAN, WHITE),
-            ("11", "Verification report (local)", CYAN, WHITE),
-            ("12", "Game eligibility test (API)", CYAN, WHITE),
-            ("13", "Verification log test (read only)", CYAN, WHITE),
+            ("3", "Face Lock", CYAN, WHITE),
+            ("4", "Export diagnostics ZIP", CYAN, WHITE),
+            ("5", "Send full diagnostics to webhook", CYAN, WHITE),
+            ("6", "Manual Clear Cache", CYAN, WHITE),
+            ("7", "Layout / visual CAPTCHA", CYAN, WHITE),
+            ("8", "Workspace ZIP tools", CYAN, WHITE),
+            ("9", "APK download / install", CYAN, WHITE),
+            ("10", "Verification detector (read only)", CYAN, WHITE),
+            ("11", "Send Hatcher PS to webhook", CYAN, WHITE),
+            ("12", "Verification report (local)", CYAN, WHITE),
+            ("13", "Game eligibility test (API)", CYAN, WHITE),
+            ("14", "Verification log test (read only)", CYAN, WHITE),
             ("0", "Back", RED, WHITE),
         ]
         draw_boxed_menu(rows, cfg)
 
         drain_stdin()
-        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "q", "b", "back"})
+        choice = read_menu_choice("\nAdvanced: ", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "q", "b", "back"})
         if choice in {"0", "q", "b", "back", None}:
             return
 
@@ -55684,26 +55774,28 @@ def advanced_tools_menu(cfg):
         elif choice == "2":
             solver_menu(cfg)
         elif choice == "3":
-            export_diagnostics_zip(cfg)
+            face_lock_menu(cfg)
         elif choice == "4":
-            send_manual_diagnostics_webhook(cfg)
+            export_diagnostics_zip(cfg)
         elif choice == "5":
-            manual_cache_cleanup_menu(cfg)
+            send_manual_diagnostics_webhook(cfg)
         elif choice == "6":
-            layout_visual_menu(cfg)
+            manual_cache_cleanup_menu(cfg)
         elif choice == "7":
-            workspace_zip_tools_menu(cfg)
+            layout_visual_menu(cfg)
         elif choice == "8":
-            apk_download_install_menu(cfg)
+            workspace_zip_tools_menu(cfg)
         elif choice == "9":
-            noka_verification_detector_test_menu(cfg)
+            apk_download_install_menu(cfg)
         elif choice == "10":
-            send_hatcher_private_servers_webhook(cfg)
+            noka_verification_detector_test_menu(cfg)
         elif choice == "11":
-            verification_report_menu(cfg)
+            send_hatcher_private_servers_webhook(cfg)
         elif choice == "12":
-            game_eligibility_test_menu(cfg)
+            verification_report_menu(cfg)
         elif choice == "13":
+            game_eligibility_test_menu(cfg)
+        elif choice == "14":
             verification_client_log_test_menu(cfg)
 
 
