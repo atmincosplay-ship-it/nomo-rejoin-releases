@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.265"
+__version__ = "V4.81.266"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3215,9 +3215,9 @@ DEFAULT_CONFIG = {
 
     # Option 24 dashboard output:
     # "log"    = no repeated live tables; prints concise one-line events (scrollable)
-    # "screen" = live dashboard, throttled (needs fixed _rotation_dashboard redraw)
+    # "screen" = live dashboard, throttled
     # "off"    = no periodic dashboard output
-    "rotation_dashboard_mode": "log",           # log | screen | off
+    "rotation_dashboard_mode": "screen",        # log | screen | off
     "rotation_dashboard_interval_seconds": 15,
 
     # Option 24 Ascension rotation solver wait / probe (5 minutes like stuck rejoin)
@@ -4346,6 +4346,15 @@ def apply_update_migrations(cfg):
         if cfg.get(key) != value:
             cfg[key] = value
             changed = True
+
+    # ===== OPTION 24 DASHBOARD DEFAULT MIGRATION (V4.81.266) =====
+    # Restore the old table once; after that respect the saved user choice.
+    if not cfg.get("_nomo_rotation_dashboard_v266_migrated"):
+        mode = str(cfg.get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
+        if mode not in {"screen", "off"}:
+            set_cfg("rotation_dashboard_mode", "screen")
+        set_cfg("_nomo_rotation_dashboard_v266_migrated", True)
+    # ===== END OPTION 24 DASHBOARD DEFAULT MIGRATION (V4.81.266) =====
 
     if _int_cfg(cfg.get("ui_width"), 62) < 100:
         set_cfg("ui_width", 110)
@@ -9460,7 +9469,7 @@ def _ascension_timeout_status(tab, started, job):
     return "EXO unverified"
 
 
-def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=None):
+def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=None, display_note=None):
     global _STOP_REQUESTED
     cfg = ensure_solver_auto_config(cfg)
     pkg = tab["package"]
@@ -9536,6 +9545,10 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                     )
                     print(f"{pkg} • waiting fresh state {int(elapsed)}/{fresh_timeout}s ({stage})", flush=True)
                     rt_tab["note"] = f"waiting fresh {int(elapsed)}/{fresh_timeout}s"
+                    # ===== WAITING DASHBOARD REFRESH (V4.81.266) =====
+                    if display_note is not None:
+                        display_note(f"{tab['user_name']} • Waiting fresh state {int(elapsed)}/{fresh_timeout}s")
+                    # ===== END WAITING DASHBOARD REFRESH (V4.81.266) =====
 
                 if not waiting and not wake_checked and elapsed >= 45 and not solver_probe_started:
                     wake_checked = True
@@ -10051,30 +10064,42 @@ def _rotation_history(root, selected):
             return
 
 
+# ===== OPTION 24 DASHBOARD MENU (V4.81.266) =====
 def _rotation_action(cfg, count):
-    actions = [
-        ("1", "Start rotation (Enter)", ""),
-        ("2", "Test once now", "t"),
-        ("3", "Compare process IDs", "d"),
-        ("4", "Restore window", "w"),
-        ("5", "Change Garden account", "m"),
-        ("6", "Discord notifications", "n"),
-        ("7", "Activity history", "h"),
-        ("0", "Back", "0"),
-    ]
-    print(f"\nASCENSION ROTATION • {count} selected")
-    draw_boxed_menu([(number, label, CYAN, GREEN if number == "1" else WHITE)
-                     for number, label, _ in actions], cfg)
-    choices = {number: key for number, _, key in actions}
-    choices.update({key: key for _, _, key in actions})
     while True:
+        display = str(cfg.get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
+        if display not in {"screen", "log", "off"}:
+            display = "screen"
+        actions = [
+            ("1", "Start rotation (Enter)", ""),
+            ("2", "Test once now", "t"),
+            ("3", "Compare process IDs", "d"),
+            ("4", "Restore window", "w"),
+            ("5", "Change Garden account", "m"),
+            ("6", "Discord notifications", "n"),
+            ("7", "Activity history", "h"),
+            ("8", f"Dashboard display: {display.upper()} (switch)", "v"),
+            ("0", "Back", "0"),
+        ]
+        print(f"\nASCENSION ROTATION • {count} selected")
+        draw_boxed_menu([(number, label, CYAN, GREEN if number == "1" else WHITE)
+                         for number, label, _ in actions], cfg)
+        choices = {number: key for number, _, key in actions}
+        choices.update({key: key for _, _, key in actions})
         raw = input("Choose [1]: ").strip().lower()
+        if raw in ("8", "v"):
+            selected = {"screen": "log", "log": "off", "off": "screen"}[display]
+            stored = load_config()
+            stored["rotation_dashboard_mode"] = selected
+            save_config(stored)
+            cfg["rotation_dashboard_mode"] = selected
+            continue
         if raw in choices:
             return choices[raw]
         if raw in ("q", "back"):
             return "0"
-        print("Choose a number from 0 to 7.")
-
+        print("Choose a number from 0 to 8.")
+# ===== END OPTION 24 DASHBOARD MENU (V4.81.266) =====
 
 def garden_rotation_menu(cfg):
     global _STOP_REQUESTED
@@ -10210,7 +10235,7 @@ _ROTATION_DASH_LAST = {"msg": "", "ts": 0}
 
 
 def _rotation_dashboard(cfg, accounts, recent, headline):
-    mode = str((cfg or {}).get("rotation_dashboard_mode", "log") or "log").strip().lower()
+    mode = str((cfg or {}).get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
     if mode == "off":
         return
 
@@ -10417,12 +10442,13 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     reached = []
     live = sys.stdout.isatty()
 
-    dash_mode = str(cfg.get("rotation_dashboard_mode", "log") or "log").strip().lower()
+    dash_mode = str(cfg.get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
     if dash_mode not in {"log", "screen", "off"}:
-        dash_mode = "log"
+        dash_mode = "screen"
     dash_interval = max(5, int(cfg.get("rotation_dashboard_interval_seconds", 15) or 15))
     last_dash_at = 0
     last_dash_msg = ""
+    _ROTATION_DASH_LAST.update({"msg": "", "ts": 0})
 
     def _ts():
         return time.strftime("%H:%M:%S")
@@ -10568,7 +10594,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             if live:
                 show_active(f"Checking {row[1]} • private request")
             try:
-                status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress)
+                status, due = _rotation_visit(
+                    tab, cfg, completed, previous, progress=progress,
+                    display_note=show_active if dash_mode == "screen" else None,
+                )
             except Exception as exc:
                 status = "Deferred"
                 due = now() + _ROTATION_RETRY_SECONDS
@@ -10591,6 +10620,8 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             _rotation_log(root, row, record.get("failures", 0))
             alerts.result(row)
             recent = recent[-2:] + [message]
+            if dash_mode == "screen":
+                draw_dashboard(message, force=True)
 
             if status == "Done":
                 cfg["_rotation_selected"].remove(tab["package"])
