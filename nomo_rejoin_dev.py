@@ -3114,7 +3114,7 @@ DEFAULT_CONFIG = {
     # Login challenge detection.
     # UI/visual Press & Hold detector is disabled; provider probe handles challenges.
     "login_challenge_detection_enabled": False,
-    "login_challenge_api_detection_enabled": True,
+    "login_challenge_api_detection_enabled": False,
     "login_challenge_ui_detection_enabled": False,
     "join_error_529_auth_challenge_enabled": True,
     "join_error_529_visual_fallback_enabled": True,
@@ -9294,7 +9294,13 @@ def _rotation_check_peers(cfg, targets, before=None):
     snapshot = _rotation_snapshot(cfg)
     peers = {}
     for peer, (pids, tasks) in snapshot.items():
-        if peer in targets or _rotation_idle_matches(peer, cfg, pids, tasks):
+        if peer in targets:
+            continue
+        try:
+            if _rotation_idle_matches(peer, cfg, pids, tasks):
+                continue
+        except _RotationConflict:
+            print(f"{peer} background state changed; skipping peer check during rotation.", flush=True)
             continue
         if pids is None or (pids and tasks is None):
             print(f"Cannot verify PIDs or tasks for {peer}; skipping peer check during rotation.", flush=True)
@@ -9312,8 +9318,7 @@ def _rotation_check_peers(cfg, targets, before=None):
             missing = old - current
             if missing:
                 print(
-                    f"{peer} lost {label} {sorted(missing)} during rotation; "
-                    "continuing without halt.",
+                    f"{peer} lost {label} {sorted(missing)} during rotation; continuing without halt.",
                     flush=True,
                 )
     return peers
@@ -47152,11 +47157,7 @@ def _solver_show_balance_if_present(resp):
             break
 
 def ensure_solver_auto_config(cfg):
-    """Versionless, idempotent solver/rotation config normalizer.
-
-    Runs every load/menu/open. Fills missing keys and clamps safety minimums.
-    No version counter needs to be bumped when defaults change.
-    """
+    """Versionless, idempotent solver/rotation config normalizer (safe defaults)."""
     if not isinstance(cfg, dict):
         return cfg
 
@@ -47168,24 +47169,15 @@ def ensure_solver_auto_config(cfg):
             cfg[key] = value
             changed = True
 
-    # BlockSolve auto-probe policy (no UI/visual detector required)
-    set_default("solver_enabled", True)
-    set_default("login_challenge_detection_enabled", True)
-    set_default("login_challenge_api_detection_enabled", True)
-    if cfg.get("allow_ui_challenge_detection", False) is not True:
-        if cfg.get("login_challenge_ui_detection_enabled") is not False:
-            cfg["login_challenge_ui_detection_enabled"] = False
-            changed = True
-
-    for k, v in (
-        ("solver_provider_probe_on_no_state", True),
-        ("solver_provider_challenge_only", False),
-        ("solver_probe_once_per_open", True),
-        ("solver_require_cookie_precheck", True),
-    ):
-        if cfg.get(k) is not v:
-            cfg[k] = v
-            changed = True
+    # Safe defaults: no blind probes, no auto solver
+    set_default("solver_enabled", False)
+    set_default("login_challenge_detection_enabled", False)
+    set_default("login_challenge_api_detection_enabled", False)
+    set_default("login_challenge_ui_detection_enabled", False)
+    set_default("solver_provider_probe_on_no_state", False)
+    set_default("solver_provider_challenge_only", True)
+    set_default("solver_probe_once_per_open", True)
+    set_default("solver_require_cookie_precheck", True)
 
     def clamp_int(key, default, minimum):
         nonlocal changed
@@ -56058,7 +56050,7 @@ def ensure_face_lock_auto_config(cfg):
         return cfg
     changed = False
     defaults = {
-        "face_lock_auto_mode": "auto",
+        "face_lock_auto_mode": "off",
         "face_lock_auto_interval_seconds": 120,
         "face_lock_auto_min_balance": 1.00,
         "face_lock_auto_cooldown_seconds": 21600,
