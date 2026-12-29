@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.261"
+__version__ = "V4.81.262"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3255,6 +3255,9 @@ DEFAULT_CONFIG = {
     "solver_maintenance_retry_seconds": 600,
     "solver_auto_probe_config_version": 2,
     "solver_rejoin_on_success": False,
+    # Ascension rotation solver probe
+    "rotation_solver_probe_after_seconds": 40,
+    "rotation_solver_after_solve_reopen": True,
     # Solver retries are package-local now. Do not reopen Roblox just because the
     # provider returned NO_CAPTCHA/CAPTCHA_SUCCESS after the package is already up.
     "solver_rejoin_on_no_captcha": False,
@@ -9594,15 +9597,106 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
         deadline = time.monotonic() + 120
         waiting = False
         wake_checked = False
+        waiting_job = ""
+        solver_probe_started = False
+        solver_reopened = False
+
+        rt = load_runtime()
+        rt_tab = get_runtime_tab(rt, pkg)
+        if not rt_tab.get("last_open"):
+            rt_tab["last_open"] = started
+            save_runtime(rt)
+
+        probe_after = max(20, int(cfg.get("rotation_solver_probe_after_seconds", 40) or 40))
+        reopen_after_solve = bool(cfg.get("rotation_solver_after_solve_reopen", True))
+
         while time.monotonic() < deadline:
             if not _rejoin_only_sleep(5):
                 return "Stopped", 0
             state, err = read_state(tab)
-            if err or not state or state["ts"] <= started or not 0 <= state["age"] <= 30:
-                if not waiting and not wake_checked and now() - started >= 45:
+            fresh = bool(
+                not err
+                and state
+                and state.get("ts", 0) > started
+                and 0 <= state.get("age", -1) <= 30
+            )
+            if not fresh:
+                elapsed = now() - started
+                if not waiting and not wake_checked and elapsed >= 45 and not solver_probe_started:
                     wake_checked = True
                     _wake_session(tab, cfg, "hatcher", {})
+
+                if (
+                    not solver_probe_started
+                    and elapsed >= probe_after
+                    and not solver_job_running(pkg)
+                ):
+                    with _SOLVER_LOCK:
+                        existing_job = _SOLVER_JOBS.get(pkg)
+                        if existing_job and existing_job.get("done"):
+                            _SOLVER_JOBS.pop(pkg, None)
+                    started_probe, probe_note = start_challenge_probe_job(
+                        tab, cfg, rt, rt_tab,
+                        probe_token=int(started),
+                        reason="ascension rotation no fresh state",
+                    )
+                    solver_probe_started = True
+                    print(f"{pkg} • BlockSolve probe: {probe_note}", flush=True)
+
+                if solver_job_running(pkg):
+                    if time.monotonic() + 10 >= deadline:
+                        deadline = time.monotonic() + 45
+                    continue
+
+                if solver_probe_started:
+                    job = _SOLVER_JOBS.get(pkg)
+                    if job and job.get("done"):
+                        resp = job.get("response") or {}
+                        status = str(solver_response_status(resp) or "").upper()
+                        is_maint = bool(
+                            isinstance(resp, dict)
+                            and (
+                                resp.get("maintenance")
+                                or "MAINTENANCE" in status
+                                or "SERVER_BUSY" in status
+                                or "UNAVAILABLE" in status
+                            )
+                        )
+                        if is_maint:
+                            wait_sec = max(60, int(cfg.get("solver_maintenance_retry_seconds", 600) or 600))
+                            print(f"{pkg} • BlockSolve maintenance/unavailable; retry later", flush=True)
+                            return "Solver maintenance", now() + wait_sec
+
+                        solved = bool(
+                            job.get("ok")
+                            or status in ("CAPTCHA_SUCCESS", "SUCCESS", "SOLVED", "CLEAR", "CLEAN")
+                        )
+                        no_chal = bool(
+                            job.get("no_challenge")
+                            or status in ("NO_CAPTCHA", "NO_CHALLENGE", "NOT_REQUIRED")
+                        )
+                        if solved or no_chal:
+                            if solved and reopen_after_solve and not solver_reopened:
+                                solver_reopened = True
+                                print(f"{pkg} • BlockSolve solved challenge; reopening for fresh garden report", flush=True)
+                                ok2, note2 = open_roblox(
+                                    pkg, link, cfg, soft=True, require_stop=False,
+                                    reason="ascension rotation post-solver",
+                                )
+                                if not ok2:
+                                    print("Launch failed", note2)
+                                    return "Launch failed", now() + _ROTATION_RETRY_SECONDS
+                                deadline = time.monotonic() + 120
+                                started = now()
+                                solver_probe_started = False
+                                continue
+                        else:
+                            err_msg = resp.get("error") if isinstance(resp, dict) else str(resp)
+                            print(f"{pkg} • BlockSolve result: {status or 'FAILED'} {err_msg or ''}", flush=True)
+                            if "COOKIE_FLAGGED" in status or "INVALID" in status:
+                                return "Check account", 0
                 continue
+
             actual = _rotation_identity(tab, state)
             if not actual or (uid and actual != uid):
                 return "Check account", 0
