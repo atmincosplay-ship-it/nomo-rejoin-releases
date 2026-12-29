@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.264"
+__version__ = "V4.81.265"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -5217,12 +5217,15 @@ def shell_timeout(cmd, cfg, capture=True, timeout=None):
         return 124, out or f"timeout after {timeout}s"
 
 
-# ===== RESET TERMINAL (V4.81.264 TEST) =====
-def reset_terminal(*, restore_emulator=False):
-    """Restore the tty; optionally clear terminal input-reporting modes."""
+# ===== SHARED TERMINAL CLEANUP (V4.81.265) =====
+def _restore_terminal_state(*, restore_emulator=True):
+    """Restore the terminal only from the foreground interactive thread."""
+    if threading.current_thread() is not threading.main_thread():
+        return
     try:
-        os.system("stty sane 2>/dev/null")
-    except Exception:
+        if sys.stdin.isatty():
+            os.system("stty sane 2>/dev/null")
+    except (OSError, ValueError, AttributeError):
         pass
     if restore_emulator:
         try:
@@ -5233,9 +5236,16 @@ def reset_terminal(*, restore_emulator=False):
                     "\x1b[?2004l"
                 )
                 sys.stdout.flush()
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             pass
-# ===== END RESET TERMINAL (V4.81.264 TEST) =====
+
+
+def reset_terminal(*, restore_emulator=True):
+    """Clean up terminal state at existing menu and exit boundaries."""
+    if globals().get("_MENU_INPUT_ACTIVE", False):
+        return
+    _restore_terminal_state(restore_emulator=restore_emulator)
+
 
 import builtins
 
@@ -5244,13 +5254,17 @@ _MENU_INPUT_ACTIVE = False
 
 
 def input(prompt=""):
-    """Wrap builtin input so background stop-polls never touch stdin while typing/pasting."""
+    """Restore terminal modes before prompts without polling or draining input."""
     global _MENU_INPUT_ACTIVE
+    previous = _MENU_INPUT_ACTIVE
     _MENU_INPUT_ACTIVE = True
     try:
+        if not previous:
+            _restore_terminal_state()
         return _BUILTIN_INPUT(prompt)
     finally:
-        _MENU_INPUT_ACTIVE = False
+        _MENU_INPUT_ACTIVE = previous
+# ===== END SHARED TERMINAL CLEANUP (V4.81.265) =====
 
 
 def _poll_stdin_stop():
@@ -57017,7 +57031,7 @@ def main():
             time.sleep(1)
             continue
 
-# ===== OPTION 24 CLEANUP (V4.81.264 TEST) =====
+        # ===== OPTION 24 TERMINAL CLEANUP (V4.81.265) =====
         if choice == "24":
             reset_terminal(restore_emulator=True)
             try:
@@ -57028,7 +57042,7 @@ def main():
                 reset_terminal(restore_emulator=True)
             pause()
             continue
-# ===== END OPTION 24 CLEANUP (V4.81.264 TEST) =====
+        # ===== END OPTION 24 TERMINAL CLEANUP (V4.81.265) =====
 
         if choice == "23":
             try:
