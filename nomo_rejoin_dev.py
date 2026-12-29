@@ -3113,7 +3113,7 @@ DEFAULT_CONFIG = {
 
     # Login challenge detection.
     # UI/visual Press & Hold detector is disabled; provider probe handles challenges.
-    "login_challenge_detection_enabled": True,
+    "login_challenge_detection_enabled": False,
     "login_challenge_api_detection_enabled": True,
     "login_challenge_ui_detection_enabled": False,
     "join_error_529_auth_challenge_enabled": True,
@@ -3198,7 +3198,7 @@ DEFAULT_CONFIG = {
     "solver_require_cookie_precheck": True,
     "solver_probe_stale_state_enabled": False,
     # Provider auto-probe: call BlockSolve after solver_probe_after_seconds even if login API says valid.
-    "solver_provider_probe_on_no_state": True,
+    "solver_provider_probe_on_no_state": False,
     "solver_provider_challenge_only": True,
     "solver_maintenance_retry_seconds": 600,
     "solver_rejoin_on_success": False,
