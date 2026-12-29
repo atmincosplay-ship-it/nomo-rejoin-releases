@@ -3160,7 +3160,7 @@ DEFAULT_CONFIG = {
     "face_lock_auto_recheck_seconds": 60,
     "face_lock_external_unlock_probe_enabled": True,
 
-    "face_lock_auto_mode": "auto",              # off | notify | auto
+    "face_lock_auto_mode": "off",              # off | notify | auto
     "face_lock_auto_interval_seconds": 120,
     "face_lock_auto_min_balance": 1.00,
     "face_lock_auto_cooldown_seconds": 21600,
@@ -3178,7 +3178,7 @@ DEFAULT_CONFIG = {
     "layout_termux_height": 280,
 
     # CAPTCHA solver / BlockSolve (Option 9 > 2)
-    "solver_enabled": True,
+    "solver_enabled": False,
     "solver_once_per_rejoin": True,
     "solver_preflight_every_open": True,
     "solver_no_captcha_trust_seconds": 3600,
@@ -3199,7 +3199,7 @@ DEFAULT_CONFIG = {
     "solver_probe_stale_state_enabled": False,
     # Provider auto-probe: call BlockSolve after solver_probe_after_seconds even if login API says valid.
     "solver_provider_probe_on_no_state": True,
-    "solver_provider_challenge_only": False,
+    "solver_provider_challenge_only": True,
     "solver_maintenance_retry_seconds": 600,
     "solver_rejoin_on_success": False,
     "solver_rejoin_on_no_captcha": False,
