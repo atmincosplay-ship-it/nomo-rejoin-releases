@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.270"
+__version__ = "V4.81.273"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3219,6 +3219,9 @@ DEFAULT_CONFIG = {
     # "off"    = no periodic dashboard output
     "rotation_dashboard_mode": "screen",        # log | screen | off
     "rotation_dashboard_interval_seconds": 15,
+    # Pet inventory (900) and egg capacity (200) from the Ascension shop.
+    "garden_coin_target": 1100,
+    "garden_coin_progress_mode": "earned",  # earned | balance
 
     # Option 24 Ascension rotation solver wait / probe (5 minutes like stuck rejoin)
     "rotation_fresh_timeout_seconds": 300,
@@ -8941,7 +8944,7 @@ MAIN_MENU_ITEMS = [
     ("20", "Executor paths"),
     ("21", "Doctor"),
     ("22", "Cloud only - EXO + Market uploads (no rejoin)"),
-    ("23", "Garden Coin tracker (400 target)"),
+    ("23", "Garden Coin tracker"),
     ("24", "Ascension rotation (one package at a time)"),
     ("0",  "Exit"),
 ]
@@ -8955,23 +8958,89 @@ MARKET_MENU_ITEMS = [
 ]
 
 
-def garden_coin_row(tab, state, completed):
+# ===== ASCENSION CONFIGURABLE COIN GOAL (V4.81.273) =====
+def _garden_goal(cfg=None):
+    cfg = cfg or {}
+    target = _int_cfg(cfg.get("garden_coin_target"), 1100)
+    if not 1 <= target <= 1000000:
+        target = 1100
+    mode = str(cfg.get("garden_coin_progress_mode") or "earned").strip().lower()
+    if mode not in {"earned", "balance"}:
+        mode = "earned"
+    return target, mode
+
+
+def _garden_progress(state, mode):
+    """Use reported lifetime ascensions, or the reported wallet balance."""
+    state = state or {}
+    value = state.get("total_rebirths" if mode == "earned" else "garden_coins")
+    if type(value) is not int or value < 0:
+        return None
+    return value * 10 if mode == "earned" else value
+
+
+def _garden_completion_path(root, cfg):
+    # Keep old garden-400.json untouched. Completion must match both goal and
+    # measurement basis; old lower-target flags cannot complete a higher goal.
+    target, mode = _garden_goal(cfg)
+    return root / f"garden-goal-{mode}-{target}.json"
+
+
+def _garden_goal_menu(cfg):
+    target, mode = _garden_goal(cfg)
+    clear()
+    banner("ASCENSION COIN TARGET", cfg)
+    print("Hatcher full upgrades: 900 pet + 200 egg = 1,100 coins.")
+    print("Earned = total ascensions × 10; balance = unspent coins.")
+    print("Earned does not prove that specific shop upgrades were purchased.")
+    choice = input(f"Progress mode [1 earned / 2 balance / Enter {mode}] (0 back): ").strip().lower()
+    if choice == "0":
+        return False
+    if choice in ("1", "earned"):
+        mode = "earned"
+    elif choice in ("2", "balance"):
+        mode = "balance"
+    elif choice:
+        print("Invalid mode. Settings unchanged.")
+        pause()
+        return False
+    entered = input(f"Coin target [{target}] (0 back): ").strip()
+    if entered == "0":
+        return False
+    if entered:
+        if not entered.isascii() or not entered.isdecimal() or len(entered) > 7 or not 1 <= int(entered) <= 1000000:
+            print("Invalid target. Settings unchanged.")
+            pause()
+            return False
+        target = int(entered)
+    stored = load_config()
+    stored["garden_coin_target"] = target
+    stored["garden_coin_progress_mode"] = mode
+    save_config(stored)
+    cfg["garden_coin_target"] = target
+    cfg["garden_coin_progress_mode"] = mode
+    return True
+# ===== END ASCENSION CONFIGURABLE COIN GOAL (V4.81.273) =====
+
+
+def garden_coin_row(tab, state, completed, cfg=None):
     state = state or {}
     name = str(tab.get("user_name") or tab.get("username") or "").strip()
     actual = str(state.get("username") or "").strip()
     if name and actual and name.casefold() != actual.casefold():
         return name, "-", "-", "Mismatch", "-", "-"
     name = actual or name or tab.get("package", "?")
-    coins = state.get("garden_coins")
-    if type(coins) is not int or coins < 0:
+    target, mode = _garden_goal(cfg)
+    coins = _garden_progress(state, mode)
+    if coins is None:
         return name, "-", "-", "No data", "-", "-"
     age = state.get("age", 999999)
     uid = str(state.get("user_id") or "")
-    if coins >= 400 and uid.isdecimal() and int(uid) > 0 and actual:
+    if coins >= target and uid.isdecimal() and int(uid) > 0 and actual:
         completed[uid] = True
-    done = coins >= 400 or completed.get(uid) is True
+    done = coins >= target or completed.get(uid) is True
     status = "Done" if done else ("Recent" if 0 <= age <= 60 else "Last seen")
-    return (name, coins, 0 if done else 400 - coins, status,
+    return (name, coins, 0 if done else target - coins, status,
             format_age(age) if 0 <= age and state.get("ts") else "-",
             state.get("garden_coin_source") or "-")
 
@@ -9152,11 +9221,13 @@ def _rotation_verified(state, baseline):
             == (baseline[0] + 1, baseline[1] + 10))
 
 
-def _rotation_result(state, baseline, completed):
+def _rotation_result(state, baseline, completed, cfg=None):
     """Return a status and absolute next check, or None while awaiting evidence."""
     uid = str(state["user_id"])
     coins, count, seconds = (state.get(k) for k in ("garden_coins", "total_rebirths", "ascension_cooldown"))
-    if completed.get(uid) or (type(coins) is int and coins >= 400):
+    target, mode = _garden_goal(cfg)
+    progress_coins = _garden_progress(state, mode)
+    if completed.get(uid) is True or (progress_coins is not None and progress_coins >= target):
         completed[uid] = True
         return "Done", 0
     if any(type(v) is not int or v < 0 for v in (coins, count, seconds)):
@@ -9661,7 +9732,7 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
                 funded = state.get("garden_funded")
                 funds = "Enough" if funded is True else "Low" if funded is False else "Unknown"
                 return f"Report OK • {coins} coins • cooldown {timer} • Sheckles {funds}", 0
-            result = _rotation_result(state, baseline, completed)
+            result = _rotation_result(state, baseline, completed, cfg)
             if progress:
                 progress(state, result)
             if result:
@@ -10003,11 +10074,12 @@ def _resume_command(action):
         print("nomo-dev resume [on|boot|run|stop|off]")
 
 
-def _rotation_log(root, row, failures=0):
+def _rotation_log(root, row, failures=0, *, cfg=None):
     """Only store display fields. Never serialize a tab or exception message."""
     pkg, name, coins, status, due = row
+    target, mode = _garden_goal(cfg) if cfg is not None else (400, "balance")
     entry = dict(ts=now(), package=pkg, account=name, coins=coins,
-                 status=status, due=due, failures=failures)
+                 status=status, due=due, failures=failures, coin_mode=mode, coin_target=target)
     path = root / "garden-activity.jsonl"
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -10043,7 +10115,8 @@ def _rotation_history(root, selected):
                 if item["failures"]:
                     status += f" ×{item['failures']}"
                 coins = item["coins"] if type(item["coins"]) is int else "-"
-                line = f"{stamp}  {item['package']:<14} {item['account']:<20} {coins:>4}  {status:<28} {due}"
+                basis = "E" if item.get("coin_mode") == "earned" else "B"
+                line = f"{stamp}  {item['package']:<14} {item['account']:<20} {coins:>4}{basis} {status:<28} {due}"
                 if line.isprintable():
                     lines.append(line)
             except (KeyError, TypeError, ValueError, OverflowError, OSError):
@@ -10054,6 +10127,7 @@ def _rotation_history(root, selected):
         clear()
         print("ASCENSION HISTORY • local time • newest first")
         print("Time            Package        Account              Coins  Result                       Next check")
+        print("E = earned | B = wallet balance (legacy records also B)")
         print("\n".join(lines[pos:pos+15]) or "No activity recorded for these packages yet.")
         cmd = input(f"{len(lines)} events | N older | P newer | Enter back: ").strip().lower()
         if cmd == "n" and pos + 15 < len(lines):
@@ -10073,6 +10147,7 @@ def _rotation_action(cfg, count):
         display = str(cfg.get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
         if display not in {"screen", "log", "off"}:
             display = "screen"
+        target, progress_mode = _garden_goal(cfg)
         actions = [
             ("1", "Start rotation (Enter)", ""),
             ("2", "Test once now", "t"),
@@ -10082,6 +10157,7 @@ def _rotation_action(cfg, count):
             ("6", "Discord notifications", "n"),
             ("7", "Activity history", "h"),
             ("8", f"Dashboard display: {display.upper()} (switch)", "v"),
+            ("9", f"Coin target: {target} ({progress_mode})", "g"),
             ("0", "Back", "0"),
         ]
         print(col(f"{count} packages selected", CYAN))
@@ -10100,11 +10176,14 @@ def _rotation_action(cfg, count):
             save_config(stored)
             cfg["rotation_dashboard_mode"] = selected
             continue
+        if raw in ("9", "g"):
+            _garden_goal_menu(cfg)
+            continue
         if raw in choices:
             return choices[raw]
         if raw in ("q", "back"):
             return "0"
-        error = "Choose a number from 0 to 8."
+        error = "Choose a number from 0 to 9."
 # ===== END OPTION 24 DASHBOARD MENU (V4.81.266) =====
 
 def garden_rotation_menu(cfg):
@@ -10236,13 +10315,13 @@ def _rotation_wait_text(seconds):
     return f"{minute}m {sec:02d}s" if minutes else f"{sec}s"
 
 
-def _rotation_eta(coins, status, due, stamp):
-    """Estimate time to 400 using the scheduled first visit and buffered later visits."""
+def _rotation_eta(coins, status, due, stamp, target=1100):
+    """Estimate time to the configured target from the chosen progress metric."""
     if status == "Done":
         return "0", "0", "Done"
     if type(coins) is not int or coins < 0:
         return "-", "-", "-"
-    left = max(0, 400 - coins)
+    left = max(0, target - coins)
     runs = (left + 9) // 10
     if not runs:
         return "0", "0", "Done"
@@ -10371,6 +10450,8 @@ _ROTATION_DASH_LAST = {"msg": "", "ts": 0}
 
 
 def _rotation_dashboard(cfg, accounts, activity_entries, headline):
+    target, progress_mode = _garden_goal(cfg)
+    metric = "Earned" if progress_mode == "earned" else "Balance"
     mode = str((cfg or {}).get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
     if mode == "off":
         return
@@ -10378,7 +10459,11 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
     stamp = now()
     rows = []
     done = verified = failed = pending = cooldown = low = total = reported = 0
-    for pkg, name, coins, status, due in accounts.values():
+    # ===== OPTION 24 STABLE PACKAGE ORDER (V4.81.271) =====
+    # Sort only display rows; the underlying rotation queue is untouched.
+    display_accounts = sorted(accounts.values(), key=lambda row: natural_package_key(row[0]))
+    # ===== END OPTION 24 STABLE PACKAGE ORDER (V4.81.271) =====
+    for pkg, name, coins, status, due in display_accounts:
         if status == "Done":
             done += 1
         elif status == "Verified +10":
@@ -10395,7 +10480,7 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
         if known:
             total += coins
             reported += 1
-        left, runs, eta = _rotation_eta(coins, status, due, stamp)
+        left, runs, eta = _rotation_eta(coins, status, due, stamp, target)
         wait = _rotation_wait_text(due - stamp) if due else ("Now" if status == "Check" else "-")
         color = _rotation_status_color(status)
         rows.append([(pkg, CYAN), (name, WHITE), (str(coins) if known else "-", WHITE),
@@ -10424,28 +10509,28 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
     columns, term_lines = _rotation_terminal_size()
     width = max(1, columns - 1)
     frame = []
-    headers = ["Package", "Account", "Coins", "Left", "Status", "Wait", "Runs", "ETA 400"]
-    widths = [12, 20, 5, 4, 20, 7, 4, 8]
+    headers = ["Package", "Account", metric, "Left", "Status", "Wait", "Runs", f"ETA {target}"]
+    widths = [12, 20, 7, 4, 18, 7, 4, 8]
     if width < 105:
         headers = headers[1:]
-        widths = [18, 5, 4, 12, 7, 4, 8]
+        widths = [18, 7, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
     if width < 62:
         # Compact display on narrow floating windows.
         keep = (0, 1, 3, 4)
         headers = [headers[i] for i in keep]
-        widths = [12, 5, 12, 7]
+        widths = [12, 7, 12, 7]
         rows = [[row[i] for i in keep] for row in rows]
     while sum(widths) + 3 * len(widths) + 1 > width and max(widths) > 1:
         index = max(range(len(widths)), key=lambda i: widths[i])
         widths[index] -= 1
 
     # ===== ALL ACCOUNTS FIRST (V4.81.270) =====
-    package_names = [v[0] for v in accounts.values()]
+    package_names = [v[0] for v in display_accounts]
     draw_table(headers, rows, widths, cfg,
                identities=[{"package": pkg} for pkg in package_names],
                emit=frame.append)
-    frame.append(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
+    frame.append(f"ASCENSION ROTATION | {done}/{count} reached {target} | {metric} {balance} ({reported}/{count} reported)")
     frame.append(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
     frame.append(col(cut(str(headline), width), _rotation_activity_color(headline)))
 
@@ -10494,7 +10579,8 @@ def _rotation_discord_settings(path):
 class _RotationAlerts:
     interval = 6 * 3600
 
-    def __init__(self, root):
+    def __init__(self, root, cfg=None):
+        self.target, self.progress_mode = _garden_goal(cfg)
         self.url = ""
         self.sent = {}
         self.failures = {}
@@ -10527,7 +10613,7 @@ class _RotationAlerts:
             self.failures.pop(key, None)
             if status == "Cooldown":
                 return
-            label = {"Done": "🏆 Reached 400 Garden Coins", "Verified +10": "🟢 Ascended +10",
+            label = {"Done": f"🏆 Reached {self.target} Garden Coins ({self.progress_mode})", "Verified +10": "🟢 Ascended +10",
                      "Low funds": "🟠 Insufficient Sheckles", "Check account": "🔴 Check account"}[status]
             token = (key, status, due if status == "Verified +10" else 0)
         else:
@@ -10536,7 +10622,7 @@ class _RotationAlerts:
                 return
             label = f"🔴 {self.failures[key]} consecutive failures • {status}"
             token = (key, "failure")
-        balance = f" • Last report {coins}/400" if type(coins) is int else ""
+        balance = f" • {self.progress_mode.title()} {coins}/{self.target}" if type(coins) is int else ""
         wait = f" • Next check in {_rotation_wait_text(due - now())}" if due > now() else ""
         self.send(token, f"{label} • `{name}`{balance}{wait}")
 
@@ -10544,13 +10630,13 @@ class _RotationAlerts:
         if not self.url or now() < self.next_summary:
             return
         self.next_summary = now() + self.interval
-        lines = [f"`{name}` • {coins if type(coins) is int else '-'}/400 • {status}"
+        lines = [f"`{name}` • {coins if type(coins) is int else '-'}/{self.target} • {status}"
                  for _, name, coins, status, _ in accounts.values()]
-        self.send("summary", "📊 Six-hour progress • last reported coins\n" + "\n".join(lines))
+        self.send("summary", f"📊 Six-hour progress • {self.progress_mode} coins\n" + "\n".join(lines))
 
 
 def _run_garden_rotation(cfg, tabs, root, attempts=0):
-    alerts = _RotationAlerts(root)
+    alerts = _RotationAlerts(root, cfg)
     try:
         _rotation_loop(cfg, tabs, root, alerts, attempts)
     except Exception:
@@ -10578,7 +10664,8 @@ def _rotation_retry_record(previous, status, due):
 
 
 def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
-    history = root / "garden-400.json"
+    target, progress_mode = _garden_goal(cfg)
+    history = _garden_completion_path(root, cfg)
     schedule = root / "garden-rotation.json"
     completed, saved = [json.loads(p.read_text()) if p.exists() else {} for p in (history, schedule)]
     if not isinstance(completed, dict) or not isinstance(saved, dict):
@@ -10640,12 +10727,16 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         record = saved.get(key, {})
         due = int(record.get("due", 0))
         status = record.get("status", "Check") if due > now() else "Check"
+        # A Done schedule from the old goal is not completion for this goal.
+        if status == "Done":
+            status, due = "Check", 0
         account_id = uid or str(tab.get("user_id") or tab.get("roblox_user_id") or "")
         if account_id and completed.get(account_id) is True:
             status, due = "Done", 0
         elif uid and 0 < state["ts"] <= now() and str(state.get("place_id")) == "126884695634066":
             seconds = state.get("ascension_cooldown")
-            if type(state.get("garden_coins")) is int and state["garden_coins"] >= 400:
+            score = _garden_progress(state, progress_mode)
+            if score is not None and score >= target:
                 completed[uid] = True
                 reached.append(key)
                 status, due = "Done", 0
@@ -10656,7 +10747,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                 due = retry_limit
                 shortened.add(key)
             queue[key] = (due, tab)
-        accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
+        accounts[key] = [pkg, name, _garden_progress(state, progress_mode) if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
 
@@ -10667,7 +10758,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
     active = [tab for _, tab in queue.values()]
     if not queue:
-        print("All selected accounts reached 400.")
+        print(f"All selected accounts reached {target} ({progress_mode}).")
     else:
         print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
         if not attempts and not _setup_yes_no("Close unfinished packages and start rotation?", default=True):
@@ -10679,7 +10770,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         cfg["_rotation_selected"] = [t["package"] for t in active]
         _protected_json_atomic_write(history, completed)
         for key in reached:
-            _rotation_log(root, accounts[key])
+            _rotation_log(root, accounts[key], cfg=cfg)
             alerts.result(accounts[key])
         if not queue:
             return
@@ -10745,7 +10836,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                 draw_dashboard(message)
 
             def progress(state, result, shopping=None):
-                row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
+                row[2:] = [_garden_progress(state, progress_mode), *(result or ("Awaiting ascension", 0))]
                 if not live:
                     return
                 message = f"{row[1]} • {row[3]}"
@@ -10764,10 +10855,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                 status = "Deferred"
                 due = now() + _ROTATION_RETRY_SECONDS
                 _rotation_activity(f"{tab['user_name']} • visit error: {exc} • retry scheduled", flush=True)
-                _rotation_log(root, [*row[:3], "Deferred • " + type(exc).__name__, due])
+                _rotation_log(root, [*row[:3], "Deferred • " + type(exc).__name__, due], cfg=cfg)
 
             if status == "Stopped":
-                _rotation_log(root, [*row[:3], status, 0])
+                _rotation_log(root, [*row[:3], status, 0], cfg=cfg)
                 break
             record = _rotation_retry_record(saved.get(key, {}), status, due)
             due = record["due"]
@@ -10779,7 +10870,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             saved[key] = record
             _protected_json_atomic_write(schedule, saved)
             row[3:] = [status, due]
-            _rotation_log(root, row, record.get("failures", 0))
+            _rotation_log(root, row, record.get("failures", 0), cfg=cfg)
             alerts.result(row)
             if dash_mode == "screen":
                 draw_dashboard(message, force=True)
@@ -10788,7 +10879,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                 cfg["_rotation_selected"].remove(tab["package"])
             if len(queue) == 1 and not due:
                 finished = all(item[3] == "Done" for item in accounts.values())
-                headline = ("All selected accounts reached 400. Rotation complete." if finished
+                headline = (f"All selected accounts reached {target}. Rotation complete." if finished
                             else "No scheduled visits left. Check unresolved accounts.")
                 if live:
                     draw_dashboard(headline, force=True)
@@ -10801,7 +10892,8 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
 
 
 def garden_coin_tracker(cfg):
-    path = Path.home() / ".nomo" / "garden-400.json"
+    target, progress_mode = _garden_goal(cfg)
+    path = _garden_completion_path(Path.home() / ".nomo", cfg)
     completed = json.loads(path.read_text()) if path.exists() else {}
     if not isinstance(completed, dict):
         raise ValueError("Invalid Garden Coin completion history")
@@ -10812,7 +10904,7 @@ def garden_coin_tracker(cfg):
             next_sync = now() + 10
         if sys.stdout.isatty():
             print("\033[H\033[2J", end="")
-        print("Garden Coins | Pet 200 + Egg 200 | Last counter readings")
+        print(f"Garden Coins | Target {target} ({progress_mode}) | Last counter readings")
         if not tabs:
             print("No enabled accounts. Configure a package or Hatcher profile first.")
             pause()
@@ -10822,7 +10914,7 @@ def garden_coin_tracker(cfg):
         progress = []
         for tab in tabs:
             state, error = read_state(tab)
-            name, balance, left, status, age, source = garden_coin_row(tab, state, completed)
+            name, balance, left, status, age, source = garden_coin_row(tab, state, completed, cfg)
             count, earned, cost = ascension_progress(None if status == "Mismatch" else state)
             timer = garden_cooldown(None if status == "Mismatch" else state, estimate=True)
             progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True),
@@ -10836,18 +10928,28 @@ def garden_coin_tracker(cfg):
             print(f"{name} • {info}" if error else f"{name} • {version} • {info} • Sheckles: {funding}")
         if before != completed:
             _protected_json_atomic_write(path, completed)
-        draw_table(["Account", "Coins", "Left", "Status", "Age"], rows, [20, 7, 5, 10, 7], cfg, identities=tabs)
+        draw_table(["Account", progress_mode.title(), "Left", "Status", "Age"], rows, [20, 7, 7, 10, 7], cfg, identities=tabs)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
         print("~ = estimated from the last report. ~Clear needs a fresh check.")
-        print("Done = observed 400 balance. Clear = cooldown expired. Funds need counter v3.18.")
-        print("Auto-refresh 2s | R + Enter refresh | Enter back", end=" ", flush=True)
+        print(f"Done = observed {target} {progress_mode} coins (not verified shop upgrades). Clear = cooldown expired.")
+        print("Auto-refresh 2s | R refresh | T target settings | Enter back", end=" ", flush=True)
         try:
             ready, _, _ = select.select([sys.stdin], [], [], 2)
         except (OSError, ValueError, TypeError):
             ready = True  # Fall back to blocking input on unsupported terminals.
-        if ready and sys.stdin.readline().strip().lower() != "r":
-            return
+        if ready:
+            command = sys.stdin.readline().strip().lower()
+            if command == "t":
+                if _garden_goal_menu(cfg):
+                    target, progress_mode = _garden_goal(cfg)
+                    path = _garden_completion_path(Path.home() / ".nomo", cfg)
+                    completed = json.loads(path.read_text()) if path.exists() else {}
+                    if not isinstance(completed, dict):
+                        raise ValueError("Invalid Garden Coin completion history")
+                continue
+            if command != "r":
+                return
 
 
 def main_menu(cfg):
@@ -43781,7 +43883,9 @@ def auto_fetch_private_servers(
                 print(col("Creation already succeeded. Recheck the join link later.", YELLOW))
                 results.append((pkg, "CREATED • LINK PENDING"))
                 return
-            server_name = f"NOMO {username}"[:50]
+            # ===== PRIVATE SERVER USERNAME ONLY (V4.81.272) =====
+            server_name = str(username).strip()[:50]
+            # ===== END PRIVATE SERVER USERNAME ONLY (V4.81.272) =====
 
             # First try expectedPrice=0. This is safe: a paid purchase cannot go
             # through at the wrong expected price, while free/Roblox Plus account
