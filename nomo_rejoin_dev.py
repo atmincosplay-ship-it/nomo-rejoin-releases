@@ -3108,13 +3108,7 @@ DEFAULT_CONFIG = {
 
     "cookie_webhook_url": "",
 
-    # First-launch OK dialog settings for Delta/App-Cloner cookies DB.
-    "cookie_first_launch_ok_enabled": True,
-    "cookie_first_launch_ok_x": 868,
-    "cookie_first_launch_ok_y": 403,
-    "cookie_first_launch_ok_delay_seconds": 3.0,
-    "cookie_first_launch_ok_repeats": 2,
-    "cookie_first_launch_ok_interval_seconds": 0.25,
+    # Wait for WebView to create its Cookies database on first launch.
     "cookie_first_launch_db_wait_seconds": 35,
 
     # Login challenge detection.
@@ -45947,12 +45941,22 @@ def clean_cookie(raw):
 
 # Add this function near inject_cookie():
 def inject_and_restart(package, cookie, cfg):
-    """Inject cookie, force-stop, verify, then reopen."""
-    # Step 1: Force-stop the app to release DB lock
-    force_stop_package(package, cfg)
-    time.sleep(1)
+    """Inject cookie, verify truly DEAD, clear WAL/SHM, then leave stopped."""
+    # Step 1: Force-stop and verify package is actually DEAD
+    force_stop_package(package, cfg, tries=3, wait_after=0.8, settle=1.0)
+    status, note = package_alive_status(package, cfg, fresh=True)
+    if status != "DEAD":
+        time.sleep(1.5)
+        force_stop_package(package, cfg, tries=3, wait_after=0.8, settle=1.0)
+        status, note = package_alive_status(package, cfg, fresh=True)
 
-    # Step 2: Actually inject the cookie
+    if status != "DEAD":
+        return False, (
+            f"package still alive/hidden after force-stop ({note or status}); "
+            "close the Noka floating window first and retry, cookie not injected"
+        )
+
+    # Step 2: Inject cookie
     ok, msg = inject_cookie(package, cookie)
     if not ok:
         return False, msg
@@ -45973,8 +45977,14 @@ def inject_and_restart(package, cookie, cfg):
     except Exception:
         pass
 
-    # Step 4: Force-stop again so app re-reads the fresh cookie on next launch
-    force_stop_package(package, cfg)
+    # Step 4: Force-stop again and confirm it stays dead
+    force_stop_package(package, cfg, tries=3, wait_after=0.8, settle=1.0)
+    status2, note2 = package_alive_status(package, cfg, fresh=True)
+    if status2 != "DEAD":
+        return False, (
+            f"package restarted after injection ({note2 or status2}); "
+            "cookie was written but app did not stay stopped"
+        )
     time.sleep(1)
 
     return True, msg + " (app stopped; ready to reopen)"
@@ -45987,9 +45997,16 @@ def inject_cookie(package, cookie):
     if not cookie or not package:
         return False, "missing cookie or package"
 
-    safe_pkg = re.sub(r"[^A-Za-z0-9_.-]", "_", package)
+    import tempfile
 
-    # Helper to run a shell command with timeout and no stdin
+    safe_pkg = re.sub(r"[^A-Za-z0-9_.-]", "_", package)
+    tmpdir = tempfile.gettempdir()
+    try:
+        os.makedirs(tmpdir, exist_ok=True)
+    except Exception:
+        tmpdir = "/data/data/com.termux/files/usr/tmp"
+        os.makedirs(tmpdir, exist_ok=True)
+
     def run_su_cmd(cmd, timeout=5):
         full_cmd = f"su -c {shlex.quote(cmd)}"
         try:
@@ -46000,7 +46017,7 @@ def inject_cookie(package, cookie):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
-                text=True
+                text=True,
             )
             return p.returncode, p.stdout.strip(), p.stderr.strip()
         except subprocess.TimeoutExpired:
@@ -46015,16 +46032,16 @@ def inject_cookie(package, cookie):
             f"/data/data/{package}/app_webview/Cookies",
             f"/data/user/0/{package}/app_webview/Cookies",
         ]
-
         roots = [
             f"/data/data/{package}/app_webview",
             f"/data/user/0/{package}/app_webview",
             f"/data/data/{package}",
             f"/data/user/0/{package}",
         ]
-        find_cmd = "for d in " + " ".join(shlex.quote(x) for x in roots) + "; do " \
-                   "[ -d \"$d\" ] && find \"$d\" -type f -name Cookies 2>/dev/null; " \
-                   "done"
+        find_cmd = (
+            "for d in " + " ".join(shlex.quote(x) for x in roots)
+            + "; do [ -d \"$d\" ] && find \"$d\" -type f -name Cookies 2>/dev/null; done"
+        )
         ret, out, err = run_su_cmd(find_cmd, timeout=12)
         if ret == 0 and out:
             candidates.extend(x.strip() for x in out.splitlines() if x.strip())
@@ -46041,15 +46058,26 @@ def inject_cookie(package, cookie):
         return found
 
     def inject_one_db(db_src, db_idx):
-        db_dst = f"/sdcard/Download/tmp_cookie_{safe_pkg}_{os.getpid()}_{db_idx}.db"
+        db_dst = os.path.join(tmpdir, f"tmp_cookie_{safe_pkg}_{os.getpid()}_{db_idx}.db")
 
-        # ---- Copy DB with retry ----
-        success = False
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            pth = db_dst + suffix
+            if os.path.exists(pth):
+                try:
+                    os.remove(pth)
+                except Exception:
+                    pass
+
         owner = ""
+        mode_oct = ""
         ret, out, err = run_su_cmd(f"stat -c %u:%g {shlex.quote(db_src)}", timeout=5)
         if ret == 0:
             owner = out.strip()
+        ret, out, err = run_su_cmd(f"stat -c %a {shlex.quote(db_src)}", timeout=5)
+        if ret == 0:
+            mode_oct = out.strip()
 
+        success = False
         for attempt in range(3):
             ret, out, err = run_su_cmd(f"cp {shlex.quote(db_src)} {shlex.quote(db_dst)}", timeout=5)
             if ret == 0 and os.path.exists(db_dst) and os.path.getsize(db_dst) > 0:
@@ -46059,18 +46087,32 @@ def inject_cookie(package, cookie):
         if not success:
             return False, f"{db_src}: failed to copy database"
 
+        for suffix in ("-wal", "-shm", "-journal"):
+            src_side = db_src + suffix
+            dst_side = db_dst + suffix
+            ret_s, out_s, err_s = run_su_cmd(f"test -f {shlex.quote(src_side)}", timeout=4)
+            if ret_s == 0:
+                run_su_cmd(f"cp {shlex.quote(src_side)} {shlex.quote(dst_side)}", timeout=5)
+
         try:
+            try:
+                os.chmod(db_dst, 0o600)
+            except Exception:
+                pass
+
             conn = sqlite3.connect(db_dst, timeout=2)
             c = conn.cursor()
+            try:
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
 
-            # Get schema
             c.execute("PRAGMA table_info(cookies)")
             columns_info = c.fetchall()
             columns = [row[1] for row in columns_info]
             col_types = {row[1]: row[2] for row in columns_info}
             col_notnull = {row[1]: row[3] for row in columns_info}
 
-            # Build a row with default values for all columns
             row_data = {}
             for col in columns:
                 col_type = col_types.get(col, "TEXT").upper()
@@ -46084,7 +46126,6 @@ def inject_cookie(package, cookie):
                 else:
                     row_data[col] = None
 
-            # Override with our known values
             row_data["host_key"] = ".roblox.com"
             row_data["name"] = ".ROBLOSECURITY"
             row_data["value"] = cookie
@@ -46099,40 +46140,47 @@ def inject_cookie(package, cookie):
             chrome_now = int((time.time() + 11644473600) * 1000000)
             chrome_expires = chrome_now + int(10 * 365 * 24 * 60 * 60 * 1000000)
 
-            for ts_col in ["expires_utc", "creation_utc", "creation_act", "last_access_utc", "last_access_act"]:
+            for ts_col in [
+                "expires_utc", "creation_utc", "creation_act",
+                "last_access_utc", "last_access_act",
+            ]:
                 if ts_col in columns:
                     row_data[ts_col] = chrome_expires if ts_col == "expires_utc" else chrome_now
 
             optional_values = {
-                "secure": 1,
-                "httponly": 1,
-                "is_secure": 1,
-                "is_httponly": 1,
-                "has_expires": 1,
-                "is_persistent": 1,
-                "priority": 1,
-                "samesite": -1,
-                "source_scheme": 2,
-                "source_port": 443,
-                "is_same_party": 0,
-                "same_party": 0,
-                "is_partitioned": 0,
+                "secure": 1, "httponly": 1, "is_secure": 1, "is_httponly": 1,
+                "has_expires": 1, "is_persistent": 1, "priority": 1, "samesite": -1,
+                "source_scheme": 2, "source_port": 443, "is_same_party": 0,
+                "same_party": 0, "is_partitioned": 0,
             }
             for opt_col, opt_val in optional_values.items():
                 if opt_col in columns:
                     row_data[opt_col] = opt_val
 
-            # Remove old Roblox login cookies first
             c.execute("DELETE FROM cookies WHERE name = ?", (".ROBLOSECURITY",))
-
             placeholders = ",".join(["?" for _ in columns])
             col_names = ",".join(columns)
-            c.execute(f"INSERT OR REPLACE INTO cookies ({col_names}) VALUES ({placeholders})", [row_data.get(col) for col in columns])
+            c.execute(
+                f"INSERT OR REPLACE INTO cookies ({col_names}) VALUES ({placeholders})",
+                [row_data.get(col) for col in columns],
+            )
 
             conn.commit()
+            try:
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                c.execute("PRAGMA journal_mode=DELETE")
+            except Exception:
+                pass
             conn.close()
 
-            # ---- Copy back with retry ----
+            for suffix in ("-wal", "-shm", "-journal"):
+                pth = db_dst + suffix
+                if os.path.exists(pth):
+                    try:
+                        os.remove(pth)
+                    except Exception:
+                        pass
+
             success = False
             for attempt in range(3):
                 ret, out, err = run_su_cmd(f"cp {shlex.quote(db_dst)} {shlex.quote(db_src)}", timeout=5)
@@ -46143,16 +46191,31 @@ def inject_cookie(package, cookie):
             if not success:
                 return False, f"{db_src}: failed to copy back database"
 
+            # Remove stale sidecars so WebView does not restore old session
+            for suffix in ("-wal", "-shm", "-journal"):
+                run_su_cmd(f"rm -f {shlex.quote(db_src + suffix)}", timeout=4)
+
             if owner:
                 run_su_cmd(f"chown {shlex.quote(owner)} {shlex.quote(db_src)}", timeout=5)
-            run_su_cmd(f"chmod 600 {shlex.quote(db_src)}", timeout=5)
+            if mode_oct:
+                run_su_cmd(f"chmod {shlex.quote(mode_oct)} {shlex.quote(db_src)}", timeout=5)
+            else:
+                run_su_cmd(f"chmod 600 {shlex.quote(db_src)}", timeout=5)
 
-            # ---- Verification (read back) ----
+            try:
+                run_su_cmd("sync", timeout=5)
+            except Exception:
+                pass
+
             ret, out, err = run_su_cmd(f"cp {shlex.quote(db_src)} {shlex.quote(db_dst)}", timeout=5)
             if ret == 0 and os.path.exists(db_dst):
+                run_su_cmd(f"chmod 666 {shlex.quote(db_dst)}", timeout=4)
                 conn2 = sqlite3.connect(db_dst, timeout=2)
                 c2 = conn2.cursor()
-                c2.execute("SELECT value FROM cookies WHERE name='.ROBLOSECURITY' ORDER BY rowid DESC LIMIT 1")
+                c2.execute(
+                    "SELECT value FROM cookies WHERE name='.ROBLOSECURITY' "
+                    "ORDER BY rowid DESC LIMIT 1"
+                )
                 row2 = c2.fetchone()
                 conn2.close()
                 if row2 and row2[0] == cookie:
@@ -46164,9 +46227,13 @@ def inject_cookie(package, cookie):
         except Exception as e:
             return False, f"{db_src}: DB error: {e}"
         finally:
-            if os.path.exists(db_dst):
-                try: os.remove(db_dst)
-                except: pass
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                pth = db_dst + suffix
+                if os.path.exists(pth):
+                    try:
+                        os.remove(pth)
+                    except Exception:
+                        pass
 
     db_paths = discover_cookie_dbs()
     if not db_paths:
@@ -46296,6 +46363,82 @@ def choose_cookie_package_for_mode(cfg, mode):
         print(col("Invalid package selection.", RED))
 
 
+def _clear_after_cookie_import(pkg, username=None):
+    """Clear stale per-package runtime/holds/status after a fresh cookie import."""
+    pkg = str(pkg or "").strip()
+    if not pkg:
+        return
+    try:
+        rt = load_runtime()
+        rt_tab = get_runtime_tab(rt, pkg)
+
+        # Face Lock state / auto-submit cooldown
+        rt_tab["face_lock_detected"] = False
+        rt_tab["face_lock_detected_at"] = 0
+        rt_tab["face_lock_last_seen_at"] = 0
+        rt_tab["face_lock_evidence_source"] = ""
+        rt_tab["face_lock_detail"] = ""
+        rt_tab["face_lock_auto_submitted_at"] = 0
+        rt_tab["face_lock_auto_job_id"] = ""
+
+        # Manual login / moderation / auth blocks
+        rt_tab["manual_login_needed"] = False
+        rt_tab["manual_login_reason"] = ""
+        rt_tab["manual_login_detail"] = ""
+        rt_tab["manual_login_retry_at"] = 0
+        rt_tab["manual_login_retry_seconds"] = 0
+        rt_tab["moderation_guard_last_status"] = ""
+        rt_tab["moderation_guard_last_detail"] = ""
+        rt_tab["moderation_guard_last_check"] = 0
+
+        # Captcha / solver state
+        rt_tab["captcha_ui_visible"] = False
+        rt_tab["captcha_ui_retry_at"] = 0
+        rt_tab["captcha_ui_incident_id"] = ""
+        rt_tab["captcha_ui_incident_started_at"] = 0
+        rt_tab["captcha_reopen_required"] = False
+        rt_tab["captcha_reopen_required_incident_id"] = ""
+        rt_tab["solver_visible_captcha_required_reopen"] = False
+        rt_tab["solver_busy_retry_pending"] = False
+        rt_tab["solver_busy_retry_at"] = 0
+        rt_tab["solver_busy_retry_seconds"] = 0
+        rt_tab["solver_retry_reason"] = ""
+        rt_tab["solver_last_provider_temp_error"] = ""
+        rt_tab["solver_probe_token"] = 0
+
+        # Disconnect / API precheck state
+        rt_tab["disconnect_ui_recovery_active"] = False
+        rt_tab["disconnect_ui_recovery_stage"] = ""
+        rt_tab["disconnect_ui_hold_until"] = 0
+        rt_tab["disconnect_ui_api_last_status"] = "valid"
+        rt_tab["disconnect_ui_api_last_check"] = now()
+        rt_tab["disconnect_ui_api_last_detail"] = "cookie imported via Option 8"
+
+        rt_tab["note"] = "cookie imported via Option 8; runtime flags cleared"
+
+        try:
+            clear_manual_login_block(rt_tab)
+        except Exception:
+            pass
+        try:
+            clear_captcha_ui_runtime(rt_tab)
+        except Exception:
+            pass
+        try:
+            clear_disconnect_ui_incident(rt_tab)
+        except Exception:
+            pass
+
+        save_runtime(rt)
+    except Exception:
+        pass
+
+    try:
+        clear_hold(pkg)
+    except Exception:
+        pass
+
+
 def _import_cookie_menu_impl(cfg, locked_mode):
     """Mode-locked cookie login implementation."""
 
@@ -46324,50 +46467,7 @@ def _import_cookie_menu_impl(cfg, locked_mode):
         except Exception as exc:
             return False, f"first launch failed: {exc}"
 
-        tapped_ok = False
-        if bool(cfg.get("cookie_first_launch_ok_enabled", True)):
-            delay = max(
-                0.5,
-                float(cfg.get("cookie_first_launch_ok_delay_seconds", 3.0) or 3.0),
-            )
-            x = int(cfg.get("cookie_first_launch_ok_x", 868) or 868)
-            y = int(cfg.get("cookie_first_launch_ok_y", 403) or 403)
-            repeats = max(
-                1,
-                int(cfg.get("cookie_first_launch_ok_repeats", 2) or 2),
-            )
-            interval = max(
-                0.05,
-                float(cfg.get("cookie_first_launch_ok_interval_seconds", 0.25) or 0.25),
-            )
-
-            print(col(
-                f"[{pkg}] Waiting {delay:g}s, then tapping first-launch OK "
-                f"{repeats}x at {x},{y}...",
-                CYAN,
-            ))
-            time.sleep(delay)
-
-            tap_parts = []
-            for index in range(repeats):
-                tap_parts.append(f"input tap {x} {y}")
-                if index + 1 < repeats:
-                    tap_parts.append(f"sleep {interval:g}")
-            tap_cmd = "; ".join(tap_parts)
-
-            try:
-                tap_result = subprocess.run(
-                    ["su", "-c", tap_cmd],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=max(8, int(repeats * interval + 6)),
-                )
-                tapped_ok = tap_result.returncode == 0
-            except Exception:
-                tapped_ok = False
-
-        # Wait until Delta/Roblox creates a non-empty WebView Cookies database.
+        # Wait until Roblox creates a non-empty WebView Cookies database.
         wait_seconds = max(
             10,
             int(cfg.get("cookie_first_launch_db_wait_seconds", 35) or 35),
@@ -46402,15 +46502,21 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                 pass
             time.sleep(1)
 
-        # Release the DB before NOMO copies/edits it. This remains exact-PID only.
-        force_stop_package(pkg, cfg)
+        # Release the DB before NOMO copies/edits it. Exact-PID only.
+        force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0)
+        status, note = package_alive_status(pkg, cfg, fresh=True)
+        if status != "DEAD":
+            time.sleep(1.5)
+            force_stop_package(pkg, cfg, tries=3, wait_after=0.8, settle=1.0)
+            status, note = package_alive_status(pkg, cfg, fresh=True)
+        if status == "ALIVE":
+            return False, f"clone still alive after first-launch stop ({note or status})"
         time.sleep(1)
 
-        tap_note = "OK tapped" if tapped_ok else "OK tap skipped/failed"
         if ready:
-            return True, f"clone initialized; {tap_note}; cookie DB ready"
+            return True, "clone initialized; cookie DB ready"
         return True, (
-            f"clone initialized; {tap_note}; DB not visible after "
+            f"clone initialized; DB not visible after "
             f"{wait_seconds}s (injection will retry discovery)"
         )
 
@@ -46505,6 +46611,7 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                 cache = load_cache()
                 save_imported_cookie(cache, pkg, cookie, username, password)
                 write_cache(cache)
+                _clear_after_cookie_import(pkg, username)
                 print(col(f"Cookie injected into {pkg}", GREEN))
                 print(col(f"  {msg}", DIM))
             else:
@@ -46554,7 +46661,7 @@ def _import_cookie_menu_impl(cfg, locked_mode):
             cache = load_cache()
             imported = 0
             failed = 0
-            pkg_index = 0
+            used_pkgs = set()
             user_to_pkg = {}
             for item in mode_entries:
                 pkg = str(item.get("package") or "").strip()
@@ -46573,24 +46680,48 @@ def _import_cookie_menu_impl(cfg, locked_mode):
                     continue
 
                 pkg = user_to_pkg.get(str(username or "").lower()) if username else None
+
+                if pkg and pkg in used_pkgs:
+                    failed += 1
+                    print(col(
+                        f"Skipping duplicate line for {pkg} (username {username or 'cookie-only'})",
+                        YELLOW,
+                    ))
+                    continue
+
                 if not pkg:
-                    if pkg_index >= len(packages):
-                        failed += 1
-                        print(col("No package left for an extra cookie line.", YELLOW))
-                        continue
-                    pkg = packages[pkg_index]
-                    pkg_index += 1
+                    pkg = next((p for p in packages if p not in used_pkgs), None)
+
+                if not pkg:
+                    failed += 1
+                    print(col("No unused package left for an extra cookie line.", YELLOW))
+                    continue
+
+                used_pkgs.add(pkg)
+                print(col(f"  {pkg} <- {username or 'cookie-only'}", DIM))
 
                 ok, msg = inject_with_first_launch(pkg, cookie)
                 if ok:
                     imported += 1
                     save_imported_cookie(cache, pkg, cookie, username, password)
+                    if "_clear_after_cookie_import" in globals():
+                        try:
+                            _clear_after_cookie_import(pkg, username)
+                        except Exception:
+                            pass
                     print(col(f"  {pkg}: injected", GREEN))
                 else:
                     failed += 1
                     print(col(f"  {pkg}: {msg}", RED))
 
             write_cache(cache)
+            missing = [p for p in packages if p not in used_pkgs]
+            if missing:
+                print(col(
+                    f"Warning: {len(missing)} package(s) had no cookie line: "
+                    + ", ".join(missing),
+                    YELLOW,
+                ))
             print(col(f"\nDone. Imported: {imported}, Failed: {failed}", GREEN if imported else RED))
             pause()
             continue
