@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.259"
+__version__ = "V4.81.260"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -55763,8 +55763,9 @@ def _face_lock_report_submit_error(code, data):
         print(col("Invalid API key (401).", RED))
         return
     if code == 403:
-        cf_title = data.get("title", "") if isinstance(data, dict) else ""
-        if "1010" in str(err) or "1010" in cf_title or "Cloudflare" in str(data):
+        cf_title = str(data.get("title", "") if isinstance(data, dict) else "")
+        cf_text = str(data)
+        if "1010" in err or "1010" in cf_title or "Cloudflare" in cf_text or "browser_signature_banned" in cf_text:
             print(col("Blocked by Cloudflare (Error 1010 / browser signature).", RED))
             print(col("Update User-Agent or use curl_cffi/cloudscraper.", YELLOW))
             return
@@ -55814,7 +55815,7 @@ def _face_lock_download_results(cfg, job_id, files):
             print(col(f"  Failed {filename}: {e}", RED))
 
 
-def _face_lock_poll_job(cfg, job_id):
+def _face_lock_poll_job(cfg, job_id, pre_balance=None, pre_effective=None):
     import time
     import re
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(job_id or "")):
@@ -55828,7 +55829,7 @@ def _face_lock_poll_job(cfg, job_id):
         ok, code, data = _face_lock_call(cfg, "GET", f"/status/{job_id}", timeout=30)
         if not ok:
             if code in {401, 403}:
-                print(col(f"Auth error polling: {data}", RED))
+                print(col(f"Auth/block error polling: {data}", RED))
                 return "error"
             print(col(f"Status check failed: {data}", YELLOW))
             if time.time() - start > timeout:
@@ -55852,6 +55853,29 @@ def _face_lock_poll_job(cfg, job_id):
         if status in {"completed", "failed", "cancelled"}:
             final_color = GREEN if status == "completed" else YELLOW
             print(col(f"Job {status}: {succ} unlocked, {fail} failed, {other} other", final_color))
+            # If provider ever includes explicit charge field, print it
+            explicit_charge = None
+            for key in ("total_charged", "charged", "cost", "amount_charged"):
+                if isinstance(data, dict) and type(data.get(key)) in (int, float):
+                    explicit_charge = float(data[key])
+                    print(col(f"Provider reported {key}: ${explicit_charge:.2f}", GREEN))
+            # Check balance after completion to compute actual charged
+            ok_b, _, bal_after = _face_lock_call(cfg, "GET", "/balance", timeout=15)
+            if ok_b and isinstance(bal_after, dict):
+                post_bal = bal_after.get("balance")
+                post_eff = bal_after.get("effective")
+                if type(post_bal) in (int, float):
+                    print(f"  Balance now: ${post_bal:.2f} (effective: ${post_eff:.2f})" if type(post_eff) in (int, float) else f"  Balance now: ${post_bal:.2f}")
+                    if explicit_charge is None and pre_balance is not None and type(post_bal) in (int, float):
+                        diff = round(pre_balance - post_bal, 4)
+                        if abs(diff) < 0.005:
+                            diff = 0.0
+                        print(col(f"  Actual charged: ${diff:.2f}", GREEN if diff == 0 else YELLOW))
+                    elif explicit_charge is None and pre_effective is not None and type(post_eff) in (int, float):
+                        diff = round(pre_effective - post_eff, 4)
+                        if abs(diff) < 0.005:
+                            diff = 0.0
+                        print(col(f"  Actual charged (from effective): ${diff:.2f}", GREEN if diff == 0 else YELLOW))
             if status == "completed" and data.get("result_files"):
                 _face_lock_download_results(cfg, job_id, data["result_files"])
             return status
@@ -56014,6 +56038,19 @@ def face_lock_menu(cfg):
                 continue
             accounts_str = "\n".join(accounts)
             count = len(accounts)
+
+            # Capture balance before submit for actual charge calculation
+            pre_balance = None
+            pre_effective = None
+            ok_b, _, bal_before = _face_lock_call(cfg, "GET", "/balance", timeout=15)
+            if ok_b and isinstance(bal_before, dict):
+                if type(bal_before.get("balance")) in (int, float):
+                    pre_balance = float(bal_before["balance"])
+                if type(bal_before.get("effective")) in (int, float):
+                    pre_effective = float(bal_before["effective"])
+                if pre_balance is not None:
+                    print(col(f"Balance before submit: ${pre_balance:.2f}", DIM))
+
             print(col(f"Submitting {count} account(s) ({'priority' if prio else 'standard'})...", YELLOW))
             ok, code, data = _face_lock_call(cfg, "POST", "/submit", body={"accounts": accounts_str, "priority": prio}, timeout=60)
             if not ok:
@@ -56031,7 +56068,7 @@ def face_lock_menu(cfg):
             cfg["face_lock_last_job_id"] = job_id
             save_config(cfg)
             if input("Poll until complete? [Y/n]: ").strip().lower() in {"", "y", "yes"}:
-                _face_lock_poll_job(cfg, job_id)
+                _face_lock_poll_job(cfg, job_id, pre_balance=pre_balance, pre_effective=pre_effective)
             pause()
         elif ch == "8":
             if not has_key:
