@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.258"
+__version__ = "V4.81.259"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -55664,6 +55664,12 @@ def _face_lock_headers(cfg):
         "X-API-Key": str(cfg.get("face_lock_api_key", "") or "").strip(),
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
     }
 
 
@@ -55757,7 +55763,12 @@ def _face_lock_report_submit_error(code, data):
         print(col("Invalid API key (401).", RED))
         return
     if code == 403:
-        print(col("API key disabled (403).", RED))
+        cf_title = data.get("title", "") if isinstance(data, dict) else ""
+        if "1010" in str(err) or "1010" in cf_title or "Cloudflare" in str(data):
+            print(col("Blocked by Cloudflare (Error 1010 / browser signature).", RED))
+            print(col("Update User-Agent or use curl_cffi/cloudscraper.", YELLOW))
+            return
+        print(col(f"API key disabled (403): {err or 'Provider rejected key'}", RED))
         return
     if code == 409:
         existing = data.get("existing_job_id", "") if isinstance(data, dict) else ""
