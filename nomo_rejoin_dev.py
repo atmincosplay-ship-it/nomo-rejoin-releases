@@ -46838,6 +46838,132 @@ def recovery_menu(cfg):
             print("Invalid choice.")
             time.sleep(1)
 
+# ===== BlockSolve helpers (for Option 9 > 2) =====
+def _blocksolve_join_url(cfg):
+    ep = str(effective_solver_endpoint(cfg) or "").strip().rstrip("/")
+    if not ep:
+        ep = "https://blocksolve.site/join"
+    if not ep.lower().endswith("/join"):
+        ep = ep + "/join"
+    return ep
+
+
+def _blocksolve_check_key(cfg):
+    """Validate BlockSolve API key and show account/balance via GET /join?api_key=..."""
+    import urllib.request, urllib.error, urllib.parse, json, http.client
+
+    provider = solver_provider_name(cfg)
+    if provider not in {"blocksolve", "auto"}:
+        print(col(f"Current provider is {provider.upper()}; this check is BlockSolve-specific.", YELLOW))
+
+    api_key = str(cfg.get("solver_api_key", "") or "").strip()
+    if not api_key:
+        print(col("No BlockSolve API key configured. Set it in option 2 first.", YELLOW))
+        return False
+    if any(c in api_key for c in "\r\n\t "):
+        print(col("API key contains whitespace/newlines; refusing to send.", RED))
+        return False
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    base = _blocksolve_join_url(cfg)
+    url = base + "?" + urllib.parse.urlencode({"api_key": api_key})
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=max(10, int(cfg.get("solver_timeout_seconds", 30)))) as resp:
+            raw = resp.read(256 * 1024)
+            code = resp.getcode()
+            try:
+                data = json.loads(raw) if raw else {}
+            except Exception:
+                data = {"_raw": raw[:200].decode("utf-8", "replace")}
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            body = exc.read(64 * 1024)
+            try:
+                data = json.loads(body) if body else {}
+            except Exception:
+                data = {"error": f"HTTP {code}"}
+        except Exception:
+            data = {"error": f"HTTP {code}"}
+        try:
+            exc.close()
+        except Exception:
+            pass
+    except http.client.HTTPException:
+        print(col("Provider connection interrupted.", RED))
+        return False
+    except (TimeoutError, OSError, urllib.error.URLError):
+        print(col("Provider connection unavailable or timed out.", RED))
+        return False
+
+    if code != 200:
+        err = data.get("error") or data.get("message") or data.get("detail") or data
+        if code == 401:
+            print(col(f"Invalid BlockSolve API key (401): {err}", RED))
+        elif code == 403:
+            print(col(f"BlockSolve key disabled/forbidden or WAF blocked (403): {err}", RED))
+        elif code == 402:
+            print(col(f"Insufficient BlockSolve balance (402): {err}", RED))
+        elif code == 429:
+            ra = data.get("retry_after") if isinstance(data, dict) else None
+            print(col(f"Rate limited (429){f', retry after {ra}s' if ra else ''}: {err}", YELLOW))
+        else:
+            print(col(f"Key check failed (HTTP {code}): {err}", RED))
+        return False
+
+    if not isinstance(data, dict):
+        print(col("Unexpected provider response (not JSON object).", RED))
+        return False
+
+    print(col("BlockSolve key valid", GREEN))
+    username = data.get("username") or data.get("user") or data.get("name")
+    discord_id = data.get("discord_id") or data.get("discordId")
+    if username:
+        print(f"  Username: {username}")
+    if discord_id:
+        print(f"  Discord ID: {discord_id}")
+    printed_bal = False
+    for k in ("remaining_balance", "saldo", "balance", "effective_balance", "effective"):
+        v = data.get(k)
+        if type(v) in (int, float):
+            print(col(f"  {k}: {v:.2f}", CYAN))
+            printed_bal = True
+    if not printed_bal and not (username or discord_id):
+        print(col(f"  Response: {data}", DIM))
+    return True
+
+
+def _solver_show_balance_if_present(resp):
+    """Print remaining_balance/saldo if present in a solve response."""
+    data = resp
+    if isinstance(resp, str):
+        try:
+            import json
+            parsed = json.loads(resp)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        return
+    for k in ("remaining_balance", "saldo", "balance", "effective_balance", "effective"):
+        v = data.get(k)
+        if type(v) in (int, float):
+            print(col(f"Remaining balance ({k}): {v:.2f}", CYAN))
+            break
 def solver_menu(cfg):
     while True:
         clear()
@@ -46865,6 +46991,7 @@ def solver_menu(cfg):
         print(f"   Cookie precheck required: {cfg.get('solver_require_cookie_precheck', True)}")
         print("5. Test solver with a package (fresh package DB cookie)")
         print("6. Test solver with a sample cookie (paste manually)")
+        print("7. Check BlockSolve API key & balance (GET /join)")
         print("0. Back")
         drain_stdin()
         ch = input("\nChoose: ").strip()
@@ -46958,6 +47085,7 @@ def solver_menu(cfg):
                         print(col("Solver reachable: NO_CAPTCHA / no challenge", GREEN))
                     else:
                         print(col("Solver success", GREEN))
+                    _solver_show_balance_if_present(resp)
                     if is_on_hold(pkg):
                         clear_hold(pkg)
                         print(col("Hold cleared from captcha_hold.json.", GREEN))
@@ -46985,7 +47113,17 @@ def solver_menu(cfg):
                         print(col(f"Cookie status: {status} - likely expired.", RED))
                 else:
                     error = resp.get("error", resp) if isinstance(resp, dict) else resp
-                    if solver_response_retry_later(resp):
+                    status_code = str(resp.get("status") or resp.get("code") or "").upper() if isinstance(resp, dict) else ""
+                    _solver_show_balance_if_present(resp)
+                    if "COOKIE_FLAGGED" in status_code or "COOKIE_FLAGGED" in str(error).upper():
+                        print(col(f"Cookie flagged by solver/provider: {error}", RED))
+                        print(col("Refresh the cookie (Option 7 -> 1) before retrying.", YELLOW))
+                    elif "CAPTCHA_V2_UNSUPPORTED" in status_code or "CAPTCHA_V2_UNSUPPORTED" in str(error).upper():
+                        print(col(f"Provider reports CAPTCHA v2 unsupported: {error}", RED))
+                        print(col("This server/deployment does not support Press & Hold v2.", YELLOW))
+                    elif "CAPTCHA_FAILED" in status_code or "CAPTCHA_FAILED" in str(error).upper():
+                        print(col(f"Solver could not solve challenge (CAPTCHA_FAILED): {error}", RED))
+                    elif solver_response_retry_later(resp) or "TRY_AGAIN" in status_code:
                         retry_after = max(600, int(cfg.get("solver_min_resubmit_seconds", 600) or 600))
                         print(col(f"Solver provider retry later: {error}", YELLOW))
                         print(col(f"NOMO will retry after {format_age(retry_after)}; no manual login needed.", YELLOW))
@@ -46993,7 +47131,7 @@ def solver_menu(cfg):
                         retry_after = max(600, int(cfg.get("solver_min_resubmit_seconds", 600) or 600))
                         print(col(f"Solver provider cooldown: {error}", YELLOW))
                         print(col(f"NOMO will retry after {format_age(retry_after)}; no manual login needed.", YELLOW))
-                    elif solver_response_provider_unavailable(resp):
+                    elif solver_response_provider_unavailable(resp) or status_code in {"SERVER_BUSY", "MAINTENANCE"}:
                         print(col(f"Solver provider unavailable: {error}", YELLOW))
                         print(col("This is not an account/cookie bug; retry later.", YELLOW))
                     else:
@@ -47013,6 +47151,7 @@ def solver_menu(cfg):
                         print(col("Solver reachable: NO_CAPTCHA / no challenge", GREEN))
                     else:
                         print(col("Solver success", GREEN))
+                    _solver_show_balance_if_present(resp)
                     status = check_cookie_challenge(cookie)
                     if status == "valid":
                         print(col("Cookie is now valid.", GREEN))
@@ -47022,7 +47161,16 @@ def solver_menu(cfg):
                         print(col(f"Cookie status: {status} - likely expired.", RED))
                 else:
                     error = resp.get('error', resp) if isinstance(resp, dict) else resp
-                    if solver_response_retry_later(resp):
+                    status_code = str(resp.get("status") or resp.get("code") or "").upper() if isinstance(resp, dict) else ""
+                    _solver_show_balance_if_present(resp)
+                    if "COOKIE_FLAGGED" in status_code or "COOKIE_FLAGGED" in str(error).upper():
+                        print(col(f"Cookie flagged by solver/provider: {error}", RED))
+                        print(col("Refresh the cookie (Option 7 -> 1) before retrying.", YELLOW))
+                    elif "CAPTCHA_V2_UNSUPPORTED" in status_code or "CAPTCHA_V2_UNSUPPORTED" in str(error).upper():
+                        print(col(f"Provider reports CAPTCHA v2 unsupported: {error}", RED))
+                    elif "CAPTCHA_FAILED" in status_code or "CAPTCHA_FAILED" in str(error).upper():
+                        print(col(f"Solver could not solve challenge (CAPTCHA_FAILED): {error}", RED))
+                    elif solver_response_retry_later(resp) or "TRY_AGAIN" in status_code:
                         retry_after = max(600, int(cfg.get("solver_min_resubmit_seconds", 600) or 600))
                         print(col(f"Solver provider retry later: {error}", YELLOW))
                         print(col(f"NOMO will retry after {format_age(retry_after)}; no manual login needed.", YELLOW))
@@ -47030,13 +47178,16 @@ def solver_menu(cfg):
                         retry_after = max(600, int(cfg.get("solver_min_resubmit_seconds", 600) or 600))
                         print(col(f"Solver provider cooldown: {error}", YELLOW))
                         print(col(f"NOMO will retry after {format_age(retry_after)}; no manual login needed.", YELLOW))
-                    elif solver_response_provider_unavailable(resp):
+                    elif solver_response_provider_unavailable(resp) or status_code in {"SERVER_BUSY", "MAINTENANCE"}:
                         print(col(f"Solver provider unavailable: {error}", YELLOW))
                         print(col("This is not an account/cookie bug; retry later.", YELLOW))
                     else:
                         print(col(f"Solver failed: {error}", RED))
             else:
                 print(col("No cookie provided.", RED))
+            pause()
+        elif ch == "7":
+            _blocksolve_check_key(cfg)
             pause()
         else:
             print("Invalid choice.")
