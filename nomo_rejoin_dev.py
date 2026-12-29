@@ -5217,12 +5217,25 @@ def shell_timeout(cmd, cfg, capture=True, timeout=None):
         return 124, out or f"timeout after {timeout}s"
 
 
-def reset_terminal():
-    """su can leave the tty in raw/no-echo mode. Put it back."""
+# ===== RESET TERMINAL (V4.81.264 TEST) =====
+def reset_terminal(*, restore_emulator=False):
+    """Restore the tty; optionally clear terminal input-reporting modes."""
     try:
         os.system("stty sane 2>/dev/null")
     except Exception:
         pass
+    if restore_emulator:
+        try:
+            if sys.stdout.isatty():
+                sys.stdout.write(
+                    "\x1b[?1000l\x1b[?1002l\x1b[?1003l"
+                    "\x1b[?1005l\x1b[?1006l\x1b[?1015l"
+                    "\x1b[?2004l"
+                )
+                sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+# ===== END RESET TERMINAL (V4.81.264 TEST) =====
 
 import builtins
 
@@ -57004,13 +57017,18 @@ def main():
             time.sleep(1)
             continue
 
+# ===== OPTION 24 CLEANUP (V4.81.264 TEST) =====
         if choice == "24":
+            reset_terminal(restore_emulator=True)
             try:
                 garden_rotation_menu(cfg)
             except (OSError, ValueError, KeyboardInterrupt) as exc:
                 print("Rotation stopped", exc)
+            finally:
+                reset_terminal(restore_emulator=True)
             pause()
             continue
+# ===== END OPTION 24 CLEANUP (V4.81.264 TEST) =====
 
         if choice == "23":
             try:
