@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.262"
+__version__ = "V4.81.263"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3213,6 +3213,15 @@ DEFAULT_CONFIG = {
     # CAPTCHA solver. A bare host uses /api/captcha/solve; a URL that already
     # contains a path is used exactly as entered. Automatic jobs start only after
     # a real challenge is detected and run outside the dashboard/main loop.
+    # Face Lock auto-submit to ZeroPoint (Option 9 > 3)
+    "face_lock_auto_mode": "auto",          # off | notify | auto
+    "face_lock_auto_interval_seconds": 120,
+    "face_lock_auto_min_balance": 1.00,
+    "face_lock_auto_cooldown_seconds": 21600,
+    "face_lock_auto_priority": False,
+    "face_lock_auto_batch_max": 50,
+    "face_lock_auto_poll_enabled": True,
+    "face_lock_auto_config_version": 1,
     "solver_enabled": True,
     # V4.14: one provider submission immediately before every actual NOMO open.
     # The unique queue generation prevents duplicate submissions during the same
@@ -15946,6 +15955,10 @@ def clear_runtime_temp_state(rt, reason="runtime watchdog"):
 
 
 def _runtime_stuck_watchdog(open_queue, cfg, rt, enabled_tabs=None, core=None):
+    try:
+        face_lock_auto_cycle(cfg, rt)
+    except Exception:
+        pass
     """Reset stuck runtime/open_queue after a long Queued state."""
     if not cfg.get("runtime_stuck_reset_enabled", True):
         return False
@@ -24609,7 +24622,7 @@ def api_check_package(package, cache=None, cfg=None):
     elif status == "challenge":
         if cfg and cfg.get("solver_enabled", False):
             print(col(f"[SOLVER] Attempting to solve challenge for {package}...", CYAN))
-            ok, msg = solve_captcha(cookie, cfg)
+            ok, msg = solve_captcha(cookie, cfg, cfg.get("solver_place_id", "126884695634066"))
             if ok:
                 print(col("[SOLVER] Solved! Re-checking API...", GREEN))
                 status2 = check_cookie_challenge(cookie)
@@ -56030,6 +56043,211 @@ def verification_client_log_test_menu(cfg):
     pause()
 
 
+FACE_LOCK_AUTO_CONFIG_VERSION = 1
+_FACE_LOCK_AUTO_LAST_CYCLE = 0
+
+def ensure_face_lock_auto_config(cfg):
+    if not isinstance(cfg, dict):
+        return cfg
+    current = int(cfg.get("face_lock_auto_config_version", 0) or 0)
+    changed = False
+    if current < 1:
+        cfg.setdefault("face_lock_auto_mode", "auto")
+        cfg.setdefault("face_lock_auto_interval_seconds", 120)
+        cfg.setdefault("face_lock_auto_min_balance", 1.00)
+        cfg.setdefault("face_lock_auto_cooldown_seconds", 21600)
+        cfg.setdefault("face_lock_auto_priority", False)
+        cfg.setdefault("face_lock_auto_batch_max", 50)
+        cfg.setdefault("face_lock_auto_poll_enabled", True)
+        cfg["face_lock_auto_config_version"] = 1
+        changed = True
+    if changed:
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    return cfg
+
+
+def _face_lock_apply_success_results(cfg, job_id):
+    """Parse successful.txt and clear Face Lock flags for matched accounts."""
+    try:
+        path = Path(BASE_DIR) / "face_lock_results" / str(job_id) / "successful.txt"
+        if not path.exists():
+            return 0
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return 0
+
+    usernames = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Match either username alone or username:password:cookie formats
+        user = line.split(":", 1)[0].strip()
+        if user and not user.startswith("_|"):
+            usernames.add(user.casefold())
+
+    if not usernames:
+        return 0
+
+    rt = load_runtime()
+    cleared = 0
+    for tab in cfg.get("tabs", []):
+        pkg = str(tab.get("package") or "")
+        if not pkg:
+            continue
+        uname = str(tab.get("user_name") or tab.get("username") or "").strip()
+        if not uname or uname.casefold() not in usernames:
+            continue
+        rt_tab = get_runtime_tab(rt, pkg)
+        rt_tab["face_lock_detected"] = False
+        rt_tab["face_lock_detected_at"] = 0
+        rt_tab["face_lock_auto_submitted_at"] = 0
+        rt_tab["face_lock_auto_job_id"] = ""
+        rt_tab["note"] = "auto face unlock succeeded"
+        try:
+            clear_manual_login_block(rt_tab)
+        except Exception:
+            pass
+        try:
+            clear_hold(pkg)
+        except Exception:
+            pass
+        cleared += 1
+    if cleared:
+        try:
+            save_runtime(rt)
+        except Exception:
+            pass
+    return cleared
+
+
+def _face_lock_poll_thread(cfg, job_id, pre_balance=None, pre_effective=None):
+    try:
+        _face_lock_poll_job(cfg, job_id, pre_balance=pre_balance, pre_effective=pre_effective)
+        _face_lock_apply_success_results(cfg, job_id)
+    except Exception:
+        pass
+
+
+def face_lock_auto_cycle(cfg, rt=None):
+    """Option B: watchdog-driven Face Lock auto-submit to ZeroPoint."""
+    global _FACE_LOCK_AUTO_LAST_CYCLE
+    cfg = ensure_face_lock_auto_config(cfg)
+    mode = str(cfg.get("face_lock_auto_mode", "auto") or "auto").lower()
+    if mode == "off":
+        return False
+
+    interval = max(30, int(cfg.get("face_lock_auto_interval_seconds", 120) or 120))
+    current = now()
+    if current - _FACE_LOCK_AUTO_LAST_CYCLE < interval:
+        return False
+    _FACE_LOCK_AUTO_LAST_CYCLE = current
+
+    key = str(cfg.get("face_lock_api_key", "") or "").strip()
+    if not key:
+        return False
+    if not str(cfg.get("face_lock_endpoint", "") or "").strip():
+        cfg["face_lock_endpoint"] = "https://zeropoint.to/api/faceunlock-api"
+
+    # Do not submit if another job is active.
+    ok, code, active = _face_lock_call(cfg, "GET", "/active", timeout=15)
+    if not ok:
+        return False
+    jobs = active.get("jobs", []) if isinstance(active, dict) else []
+    if jobs:
+        if cfg.get("face_lock_auto_poll_enabled", True):
+            job_id = str(jobs[0].get("job_id") or "")
+            if job_id and not rt.get(f"_face_lock_polling_{job_id}"):
+                rt[f"_face_lock_polling_{job_id}"] = True
+                threading.Thread(
+                    target=_face_lock_poll_thread,
+                    args=(cfg, job_id),
+                    daemon=True,
+                    name=f"face-lock-auto-poll-{job_id[:8]}",
+                ).start()
+        return False
+
+    if not rt:
+        rt = load_runtime()
+    holds, _ = _protected_json_parse_dict(_CAPTCHA_HOLD_FILE)
+    holds = holds or {}
+    cooldown = max(60, int(cfg.get("face_lock_auto_cooldown_seconds", 21600) or 21600))
+    max_batch = max(1, int(cfg.get("face_lock_auto_batch_max", 50) or 50))
+
+    candidates = []
+    entries = package_registry_entries(cfg) if "package_registry_entries" in globals() else cfg.get("tabs", [])
+    for entry in entries:
+        pkg = str(entry.get("package") or "")
+        if not pkg:
+            continue
+        rt_tab = get_runtime_tab(rt, pkg)
+        status, ts = _option7_saved_status(rt_tab, holds.get(pkg), current)
+        if status != "Face Lock":
+            continue
+        if not _authoritative_face_lock_runtime(rt_tab):
+            continue
+        last_sub = int(rt_tab.get("face_lock_auto_submitted_at", 0) or 0)
+        if last_sub and current - last_sub < cooldown:
+            continue
+        cookie, source, note = solver_cookie_for_package(pkg, cfg)
+        if not cookie or "_|WARNING" not in str(cookie):
+            continue
+        candidates.append((pkg, cookie, rt_tab))
+        if len(candidates) >= max_batch:
+            break
+
+    if not candidates:
+        return False
+
+    if mode == "notify":
+        print(col(f"[FACE LOCK AUTO] would submit {len(candidates)} account(s): "
+                  + ", ".join(p for p, _, _ in candidates), CYAN))
+        return False
+
+    # Balance guard
+    ok_b, _, bal = _face_lock_call(cfg, "GET", "/balance", timeout=15)
+    if not ok_b or not isinstance(bal, dict):
+        return False
+    effective = bal.get("effective")
+    min_bal = float(cfg.get("face_lock_auto_min_balance", 1.00) or 1.00)
+    if type(effective) not in (int, float) or float(effective) < min_bal:
+        print(col(f"[FACE LOCK AUTO] skipped: effective balance ${effective} < ${min_bal:.2f}", YELLOW))
+        return False
+
+    accounts_str = "\n".join(c for _, c, _ in candidates)
+    prio = bool(cfg.get("face_lock_auto_priority", False))
+    ok_s, code_s, data = _face_lock_call(
+        cfg, "POST", "/submit",
+        body={"accounts": accounts_str, "priority": prio},
+        timeout=60,
+    )
+    if not ok_s:
+        _face_lock_report_submit_error(code_s, data)
+        return False
+    job_id = str(data.get("job_id", "")) if isinstance(data, dict) else ""
+    if not job_id:
+        return False
+
+    print(col(f"[FACE LOCK AUTO] submitted {len(candidates)} account(s) -> job {job_id}", GREEN))
+    for pkg, _, rt_tab in candidates:
+        rt_tab["face_lock_auto_submitted_at"] = current
+        rt_tab["face_lock_auto_job_id"] = job_id
+        rt_tab["note"] = f"auto face unlock submitted ({job_id[:8]})"
+    save_runtime(rt)
+
+    if cfg.get("face_lock_auto_poll_enabled", True):
+        pre_eff = float(effective) if type(effective) in (int, float) else None
+        threading.Thread(
+            target=_face_lock_poll_thread,
+            args=(cfg, job_id, None, pre_eff),
+            daemon=True,
+            name=f"face-lock-auto-poll-{job_id[:8]}",
+        ).start()
+    return True
+
 # ===== ZeroPoint FaceUnlock helpers (V4.81.258) =====
 def _face_lock_endpoint(cfg):
     ep = str(cfg.get("face_lock_endpoint", "") or "").strip()
@@ -56266,8 +56484,8 @@ def _face_lock_poll_job(cfg, job_id, pre_balance=None, pre_effective=None):
 
 
 def face_lock_menu(cfg):
-    """ZeroPoint FaceUnlock: submit jobs, poll, cancel, check balance.
-    API key is saved to config (visible entry, no getpass)."""
+    """ZeroPoint FaceUnlock: submit jobs, poll, cancel, check balance, auto-submit."""
+    cfg = ensure_face_lock_auto_config(cfg)
     while True:
         clear()
         banner("FACE LOCK", cfg)
@@ -56275,6 +56493,7 @@ def face_lock_menu(cfg):
         endpoint = _face_lock_endpoint(cfg)
         has_key = bool(str(cfg.get("face_lock_api_key", "") or "").strip())
         prio = bool(cfg.get("face_lock_priority", False))
+        auto_mode = str(cfg.get("face_lock_auto_mode", "auto") or "auto").lower()
         print(f"1. Enable/disable: {cfg.get('face_lock_enabled', False)}")
         print(f"   Provider: {provider.upper()} | Endpoint: {endpoint}")
         print("2. Provider URL + API key (key is saved to config)")
@@ -56285,6 +56504,11 @@ def face_lock_menu(cfg):
         print("6. Show active job(s)")
         print("7. Submit job")
         print("8. Cancel active job")
+        print(f"9. Auto-submit on confirmed Face Lock: {auto_mode.upper()}")
+        print(f"   Min balance ${cfg.get('face_lock_auto_min_balance', 1.00):.2f} | "
+              f"Cooldown {format_age(cfg.get('face_lock_auto_cooldown_seconds', 21600))} | "
+              f"Priority {cfg.get('face_lock_auto_priority', False)}")
+        print("10. Edit auto-submit settings")
         print("0. Back")
         drain_stdin()
         ch = input("\nChoose: ").strip().lower()
@@ -56376,6 +56600,7 @@ def face_lock_menu(cfg):
                     job_id = jobs[int(sel) - 1].get("job_id", "")
                     if job_id:
                         _face_lock_poll_job(cfg, job_id)
+                        _face_lock_apply_success_results(cfg, job_id)
                 except Exception:
                     print(col("Invalid selection.", RED))
             pause()
@@ -56418,7 +56643,6 @@ def face_lock_menu(cfg):
             accounts_str = "\n".join(accounts)
             count = len(accounts)
 
-            # Capture balance before submit for actual charge calculation
             pre_balance = None
             pre_effective = None
             ok_b, _, bal_before = _face_lock_call(cfg, "GET", "/balance", timeout=15)
@@ -56448,6 +56672,7 @@ def face_lock_menu(cfg):
             save_config(cfg)
             if input("Poll until complete? [Y/n]: ").strip().lower() in {"", "y", "yes"}:
                 _face_lock_poll_job(cfg, job_id, pre_balance=pre_balance, pre_effective=pre_effective)
+                _face_lock_apply_success_results(cfg, job_id)
             pause()
         elif ch == "8":
             if not has_key:
@@ -56472,6 +56697,30 @@ def face_lock_menu(cfg):
                     print(col("Job cancelled.", GREEN))
                 else:
                     print(col(f"Cancel failed: {resp}", RED))
+            pause()
+        elif ch == "9":
+            modes = ["off", "notify", "auto"]
+            cur = str(cfg.get("face_lock_auto_mode", "auto") or "auto").lower()
+            nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "auto"
+            cfg["face_lock_auto_mode"] = nxt
+            save_config(cfg)
+            print(col(f"Auto-submit mode set to {nxt.upper()}", GREEN))
+            pause()
+        elif ch == "10":
+            try:
+                mb = input(f"Min effective balance [{cfg.get('face_lock_auto_min_balance', 1.00)}]: ").strip()
+                if mb:
+                    cfg["face_lock_auto_min_balance"] = max(0.0, float(mb))
+                cd = input(f"Per-package cooldown seconds [{cfg.get('face_lock_auto_cooldown_seconds', 21600)}]: ").strip()
+                if cd:
+                    cfg["face_lock_auto_cooldown_seconds"] = max(60, int(cd))
+                pr = input(f"Use Priority queue? [y/N] (current {cfg.get('face_lock_auto_priority', False)}): ").strip().lower()
+                if pr in {"y", "yes", "n", "no"}:
+                    cfg["face_lock_auto_priority"] = pr in {"y", "yes"}
+                save_config(cfg)
+                print(col("Auto-submit settings saved.", GREEN))
+            except Exception:
+                print(col("Invalid number.", RED))
             pause()
         else:
             print("Invalid choice.")
