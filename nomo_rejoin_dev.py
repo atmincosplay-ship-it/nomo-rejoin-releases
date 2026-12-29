@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.269"
+__version__ = "V4.81.270"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -10066,7 +10066,10 @@ def _rotation_history(root, selected):
 
 # ===== OPTION 24 DASHBOARD MENU (V4.81.266) =====
 def _rotation_action(cfg, count):
+    error = ""
     while True:
+        clear()
+        banner("ASCENSION ROTATION", cfg)
         display = str(cfg.get("rotation_dashboard_mode", "screen") or "screen").strip().lower()
         if display not in {"screen", "log", "off"}:
             display = "screen"
@@ -10081,12 +10084,15 @@ def _rotation_action(cfg, count):
             ("8", f"Dashboard display: {display.upper()} (switch)", "v"),
             ("0", "Back", "0"),
         ]
-        print(f"\nASCENSION ROTATION • {count} selected")
+        print(col(f"{count} packages selected", CYAN))
         draw_boxed_menu([(number, label, CYAN, GREEN if number == "1" else WHITE)
                          for number, label, _ in actions], cfg)
         choices = {number: key for number, _, key in actions}
         choices.update({key: key for _, _, key in actions})
+        if error:
+            print(col(error, RED))
         raw = input("Choose [1]: ").strip().lower()
+        error = ""
         if raw in ("8", "v"):
             selected = {"screen": "log", "log": "off", "off": "screen"}[display]
             stored = load_config()
@@ -10098,7 +10104,7 @@ def _rotation_action(cfg, count):
             return choices[raw]
         if raw in ("q", "back"):
             return "0"
-        print("Choose a number from 0 to 8.")
+        error = "Choose a number from 0 to 8."
 # ===== END OPTION 24 DASHBOARD MENU (V4.81.266) =====
 
 def garden_rotation_menu(cfg):
@@ -10111,11 +10117,23 @@ def garden_rotation_menu(cfg):
                                      configured_only=True, show_status=True)
     selected = [t for t in tabs if t["package"] in choices]
     if not selected:
-        return
+        return False
     peers = set(_configured_clone_packages(cfg)) | set(detect_installed_noka_packages(cfg))
     peers.update(t["package"] for t in tabs)
     cfg = dict(cfg, _rotation_peers=sorted(peers), _rotation_selected=[t["package"] for t in selected])
     mode = _rotation_action(cfg, len(selected))
+    # ===== OPTION 24 CLEAN MENU TRANSITIONS (V4.81.270) =====
+    if mode == "0":
+        return False
+    clear()
+    title = {
+        "": "ASCENSION PRE-FLIGHT", "t": "ASCENSION TEST PRE-FLIGHT",
+        "d": "ASCENSION DIAGNOSTICS", "w": "RESTORE WINDOW",
+        "m": "CHANGE GARDEN ACCOUNT", "n": "ASCENSION NOTIFICATIONS",
+        "h": "ASCENSION HISTORY",
+    }.get(mode, "ASCENSION ROTATION")
+    banner(title, cfg)
+    # ===== END OPTION 24 CLEAN MENU TRANSITIONS (V4.81.270) =====
     if mode == "h":
         return _rotation_history(Path.home() / ".nomo", selected)
     if mode == "d":
@@ -10148,7 +10166,11 @@ def garden_rotation_menu(cfg):
                 pause()
                 return
             print("After closing, NOMO requests focus for other running Noka windows outside the selection.")
+            # Let the user review pre-flight warnings before clearing this screen.
+            pause()
             if mode == "t":
+                clear()
+                banner("ASCENSION TEST", cfg)
                 _test_garden_rotation(cfg, selected)
             elif not mode:
                 _run_garden_rotation(cfg, selected, root)
@@ -10337,8 +10359,8 @@ def _rotation_clip_frame_line(line, width):
 
 
 def _rotation_write_frame(frame, width, height):
-    """One clear-and-write, no extra newline that would scroll the screen."""
-    lines = [_rotation_clip_frame_line(line, width) for line in frame[:max(1, height)]]
+    """One clear-and-write; keep all rows even if a short terminal must scroll."""
+    lines = [_rotation_clip_frame_line(line, width) for line in frame]
     sys.stdout.write("\x1b[H\x1b[2J\x1b[H" + "\r\n".join(lines))
     sys.stdout.flush()
 # ===== END OPTION 24 TERMINAL FRAME HELPERS (V4.81.269) =====
@@ -10418,45 +10440,30 @@ def _rotation_dashboard(cfg, accounts, activity_entries, headline):
         index = max(range(len(widths)), key=lambda i: widths[i])
         widths[index] -= 1
 
-    # Four table border/header lines, summaries and stop instructions.
-    # Leave room for the account and activity panels, even on short displays.
-    footer = [
-        f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)",
-        f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}",
-        col(cut(str(headline), width), _rotation_activity_color(headline)),
-    ]
-    stop_line = col("Q + Enter to stop | ETA assumes 4h + 1m per cycle", DIM)
-    available = max(1, term_lines - 4 - len(footer) - 2)
-    activity_limit = min(
-        _rotation_activity_line_limit(cfg, term_lines), len(activity_entries),
-        max(0, available - min(count, 6) - 1),
-    )
-    max_rows = max(1, available - (activity_limit + 1 if activity_limit else 0))
-    indexes = list(range(min(count, max_rows)))
-    if count > max_rows and indexes:
-        active_index = next((i for i, row in enumerate(accounts.values())
-                             if row[3] == "Checking"), None)
-        if active_index is not None and active_index not in indexes:
-            indexes[-1] = active_index
-    shown = [rows[i] for i in indexes]
+    # ===== ALL ACCOUNTS FIRST (V4.81.270) =====
     package_names = [v[0] for v in accounts.values()]
-    draw_table(headers, shown, widths, cfg,
-               identities=[{"package": package_names[i]} for i in indexes],
+    draw_table(headers, rows, widths, cfg,
+               identities=[{"package": pkg} for pkg in package_names],
                emit=frame.append)
-    # Account conflict notices can add unexpected lines. Reserve space for
-    # the footer and activity rather than allowing the frame to overflow.
-    if len(shown) < count:
-        footer.insert(0, f"Showing {len(shown)}/{count} accounts (terminal height)")
-    frame.extend(footer)
-    if activity_limit and activity_entries:
+    frame.append(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
+    frame.append(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
+    frame.append(col(cut(str(headline), width), _rotation_activity_color(headline)))
+
+    # Never hide selected accounts to make room for activity. Keep up to the
+    # configured six messages when they fit; otherwise shorten the log first.
+    spare = max(0, term_lines - len(frame) - 2)  # activity heading + stop line
+    activity_limit = min(_rotation_activity_line_limit(cfg, term_lines),
+                         len(activity_entries), spare)
+    if activity_limit:
         frame.append(col("  Activity:", BOLD))
         text_width = max(1, width - 11)
         for ts, entry in activity_entries[-activity_limit:]:
             frame.append(f"  {col(ts, DIM)} {col(cut(entry, text_width), _rotation_activity_color(entry))}")
-    if len(frame) < term_lines:
-        frame.append(stop_line)
-    # A terminal may be resized mid-render; compose and flush a single frame.
+    frame.append(col("Q + Enter to stop | ETA assumes 4h + 1m per cycle", DIM))
+    # On a very short terminal, allow normal scrolling instead of dropping
+    # account rows. Reduce font size/enlarge the window to see all at once.
     _rotation_write_frame(frame, width, term_lines)
+    # ===== END ALL ACCOUNTS FIRST (V4.81.270) =====
     # ===== END OPTION 24 SINGLE FRAME REDRAW (V4.81.269) =====
 
 def _rotation_hook_valid(url):
@@ -10653,7 +10660,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
 
-    # Initial static table is printed once only.
+    # Initial static table is printed on a separate confirmation screen.
+    if live:
+        clear()
+        banner("ASCENSION ROTATION • START", cfg)
     draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
     active = [tab for _, tab in queue.values()]
     if not queue:
@@ -57216,13 +57226,15 @@ def main():
         # ===== OPTION 24 TERMINAL CLEANUP (V4.81.265) =====
         if choice == "24":
             reset_terminal(restore_emulator=True)
+            keep_result = True
             try:
-                garden_rotation_menu(cfg)
+                keep_result = garden_rotation_menu(cfg) is not False
             except (OSError, ValueError, KeyboardInterrupt) as exc:
                 print("Rotation stopped", exc)
             finally:
                 reset_terminal(restore_emulator=True)
-            pause()
+            if keep_result:
+                pause()
             continue
         # ===== END OPTION 24 TERMINAL CLEANUP (V4.81.265) =====
 
