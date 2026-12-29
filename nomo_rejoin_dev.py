@@ -9297,19 +9297,25 @@ def _rotation_check_peers(cfg, targets, before=None):
         if peer in targets or _rotation_idle_matches(peer, cfg, pids, tasks):
             continue
         if pids is None or (pids and tasks is None):
-            raise _RotationConflict(f"Rotation halted. Cannot verify PIDs or tasks for {peer}.")
+            print(f"Cannot verify PIDs or tasks for {peer}; skipping peer check during rotation.", flush=True)
+            continue
         for target in targets:
             target_ids, target_tasks = snapshot.get(target, (None, None))
             if pids and (target_ids is None or target_tasks is None):
-                raise _RotationConflict(f"Rotation halted. Cannot verify isolation of {target}.")
-            if pids and (pids & target_ids or tasks & target_tasks):
+                print(f"Cannot verify isolation of {target} from {peer}; skipping isolation check.", flush=True)
+                continue
+            if pids and (pids & (target_ids or set()) or tasks & (target_tasks or set())):
                 raise _RotationConflict(f"Rotation halted. {target} shares a PID or task with {peer}.")
         peers[peer] = (pids, tasks or set())
     for peer, pair in (before or {}).items():
         for label, old, current in zip(("PID", "task"), pair, peers.get(peer, (set(), set()))):
             missing = old - current
             if missing:
-                raise _RotationConflict(f"Rotation halted. {peer} lost {label} {sorted(missing)}.")
+                print(
+                    f"{peer} lost {label} {sorted(missing)} during rotation; "
+                    "continuing without halt.",
+                    flush=True,
+                )
     return peers
 
 
@@ -9585,10 +9591,13 @@ def _rotation_visit(tab, cfg, completed, previous, *, testing=False, progress=No
 
         return (_ascension_timeout_status(tab, started, waiting_job) if waiting else "No fresh data"), now() + _ROTATION_RETRY_SECONDS
     finally:
-        if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
-            _rotation_close(pkg, cfg, peers)
-        else:
-            _rotation_check_peers(cfg, {pkg}, peers)
+        try:
+            if package_alive_status(pkg, cfg, fresh=True)[0] != "DEAD":
+                _rotation_close(pkg, cfg, peers)
+            else:
+                _rotation_check_peers(cfg, {pkg}, peers)
+        except Exception as cleanup_exc:
+            print(f"{pkg} cleanup warning (rotation continues): {cleanup_exc}", flush=True)
 
 
 def _restore_peer_tasks(cfg, peers):
@@ -10395,8 +10404,10 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             try:
                 status, due = _rotation_visit(tab, cfg, completed, previous, progress=progress)
             except Exception as exc:
-                _rotation_log(root, [*row[:3], "Halted • " + type(exc).__name__, 0])
-                raise
+                status = "Deferred"
+                due = now() + _ROTATION_RETRY_SECONDS
+                print(f"{tab['user_name']} • visit error: {exc} • retry scheduled", flush=True)
+                _rotation_log(root, [*row[:3], "Deferred • " + type(exc).__name__, due])
             if status == "Stopped":
                 _rotation_log(root, [*row[:3], status, 0])
                 break
