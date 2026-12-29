@@ -3147,6 +3147,12 @@ DEFAULT_CONFIG = {
     "visual_layout_cells": {},
     "visual_layout_screen": [],
     "visual_layout_applied_at": 0,
+    
+    # Android launch_params reset when another rejoiner left persisted windowing mode/bounds.
+    # Moving these XML files requires a Redfinger reboot before rejoin.
+    "layout_reset_android_launch_params": True,
+    "layout_remove_tasks_on_reset": True,
+    "layout_launch_params_backup_root": "/data/local/tmp/nomo-layout-backup",
 
     # Face Lock visual detection + manual hold + ZeroPoint auto-submit (Option 9 > 3)
     "face_lock_visual_detection_enabled": True,
@@ -3206,6 +3212,13 @@ DEFAULT_CONFIG = {
     "manual_hold_after_solver_rejoin_timeout": True,
     "manual_auth_retry_seconds": 3600,
     "solver_failure_retry_seconds": 600,
+
+    # Option 24 dashboard output:
+    # "log"    = no repeated live tables; prints concise one-line events (scrollable)
+    # "screen" = live dashboard, throttled (needs fixed _rotation_dashboard redraw)
+    # "off"    = no periodic dashboard output
+    "rotation_dashboard_mode": "log",           # log | screen | off
+    "rotation_dashboard_interval_seconds": 15,
 
     # Option 24 Ascension rotation solver wait / probe (5 minutes like stuck rejoin)
     "rotation_fresh_timeout_seconds": 300,
@@ -5211,15 +5224,57 @@ def reset_terminal():
     except Exception:
         pass
 
+import builtins
 
-def drain_stdin():
-    """Throw away leftover keypresses so the next input() starts clean."""
+_BUILTIN_INPUT = builtins.input
+_MENU_INPUT_ACTIVE = False
+
+
+def input(prompt=""):
+    """Wrap builtin input so background stop-polls never touch stdin while typing/pasting."""
+    global _MENU_INPUT_ACTIVE
+    _MENU_INPUT_ACTIVE = True
     try:
-        while select.select([sys.stdin], [], [], 0)[0]:
-            if not sys.stdin.readline():
-                break
+        return _BUILTIN_INPUT(prompt)
+    finally:
+        _MENU_INPUT_ACTIVE = False
+
+
+def _poll_stdin_stop():
+    """Non-destructive stop poll. Never uses readline() and never steals pasted text."""
+    if globals().get("_MENU_INPUT_ACTIVE", False):
+        return False
+    if globals().get("_STOP_REQUESTED", False) or _resume_stopped():
+        return True
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return False
+        fd = sys.stdin.fileno()
+        import fcntl
+        import termios
+        import array
+        buf = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, buf)
+        n = buf[0]
+        if n <= 0:
+            return False
+        if n > 2:
+            # Likely a paste (cookie / long text) waiting for input(); leave it untouched.
+            return False
+        chunk = os.read(fd, n)
+        if not chunk:
+            return False
+        text = chunk.decode("utf-8", "ignore").strip().lower()
+        if text in ("q", "quit", "stop", "menu", "0", "exit"):
+            return True
     except Exception:
         pass
+    return False
+
+
+def drain_stdin():
+    """No-op: never use readline() here; it eats pasted cookies and can block Termux."""
+    return
 
 
 _BRACKETED_PASTE_RE = re.compile(r"\x1b\[(?:200|201)~")
@@ -5284,18 +5339,9 @@ def short_link(link):
 def stop_requested():
     if _STOP_REQUESTED or _resume_stopped():
         return True
-
-    try:
-        r, _, _ = select.select([sys.stdin], [], [], 0)
-
-        if r:
-            cmd = sys.stdin.readline().strip().lower()
-            if cmd in ["q", "quit", "stop", "exit"]:
-                request_stop()
-                return True
-    except Exception:
-        pass
-
+    if _poll_stdin_stop():
+        request_stop()
+        return True
     return False
 
 
@@ -10133,7 +10179,14 @@ def _rotation_eta(coins, status, due, stamp):
     return str(left), str(runs), eta
 
 
+_ROTATION_DASH_LAST = {"msg": "", "ts": 0}
+
+
 def _rotation_dashboard(cfg, accounts, recent, headline):
+    mode = str((cfg or {}).get("rotation_dashboard_mode", "log") or "log").strip().lower()
+    if mode == "off":
+        return
+
     stamp = now()
     rows = []
     done = verified = failed = pending = cooldown = low = total = reported = 0
@@ -10159,9 +10212,27 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         color = GREEN if status in ("Done", "Verified +10") else CYAN if status == "Cooldown" else YELLOW
         rows.append([(pkg, CYAN), (name, WHITE), (str(coins) if known else "-", WHITE),
                      (left, WHITE), (status, color), (wait, CYAN), (runs, WHITE), (eta, GREEN)])
-    print("\033[H\033[2J", end="")
+
     count = len(rows)
     balance = f"{total:,}" if reported else "-"
+
+    if mode == "log":
+        # No screen clear, no repeated table. Only print changed headlines.
+        msg = str(headline or "").strip()
+        if msg and (msg != _ROTATION_DASH_LAST["msg"] or stamp - _ROTATION_DASH_LAST["ts"] >= 60):
+            _ROTATION_DASH_LAST["msg"] = msg
+            _ROTATION_DASH_LAST["ts"] = stamp
+            print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+        return
+
+    # screen mode: throttled live dashboard with terminal-height row cap
+    if stamp - _ROTATION_DASH_LAST["ts"] < max(5, int((cfg or {}).get("rotation_dashboard_interval_seconds", 15) or 15)):
+        if str(headline or "") == _ROTATION_DASH_LAST["msg"]:
+            return
+    _ROTATION_DASH_LAST["ts"] = stamp
+    _ROTATION_DASH_LAST["msg"] = str(headline or "")
+
+    print("\033[H\033[2J", end="")
     import shutil
     headers = ["Package", "Account", "Coins", "Left", "Status", "Wait", "Runs", "ETA 400"]
     widths = [12, 20, 5, 4, 20, 7, 4, 8]
@@ -10169,17 +10240,30 @@ def _rotation_dashboard(cfg, accounts, recent, headline):
         headers = headers[1:]
         widths = [18, 5, 4, 12, 7, 4, 8]
         rows = [row[1:] for row in rows]
-    draw_table(headers, rows, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
+
+    term_lines = shutil.get_terminal_size((110, 24)).lines
+    max_rows = max(3, term_lines - 11)
+    if len(rows) > max_rows:
+        shown = rows[:max_rows - 1] + [[("-", WHITE)] * len(headers)] + rows[-1:]
+    else:
+        shown = rows
+
+    draw_table(headers, shown, widths, cfg, identities=[{"package": v[0]} for v in accounts.values()])
     print(f"ASCENSION ROTATION | {done}/{count} reached 400 | Coins {balance} ({reported}/{count} reported)")
     print(f"Verified (+10) {verified} | Cooldown {cooldown} | Pending {pending} | Failed {failed} | Low funds {low}")
     print("Runs left at +10 each. ETA assumes 4h + 1m per cycle and no delays.")
     print(headline)
     for entry in recent[-3:]:
         print(entry)
+
+    if cfg.get("solver_enabled", False) and cfg.get("login_challenge_detection_enabled", False):
+        solver_note = f"Stuck/no-fresh wait before solver probe: {cfg.get('rotation_solver_probe_after_seconds', 300)}s"
+    else:
+        solver_note = "Solver/probe disabled (no external cookie submission)"
     print(
-    "Wait column includes the 60s post-ascension shopping buffer | "
-    "Stuck/no-fresh wait before BlockSolve probe: 300s (5m). Q + Enter to stop."
-)
+        "Wait column includes the 60s post-ascension shopping buffer | "
+        f"{solver_note}. Q + Enter to stop."
+    )
 
 
 def _rotation_hook_valid(url):
@@ -10305,6 +10389,38 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
     accounts, recent = {}, []
     reached = []
     live = sys.stdout.isatty()
+
+    dash_mode = str(cfg.get("rotation_dashboard_mode", "log") or "log").strip().lower()
+    if dash_mode not in {"log", "screen", "off"}:
+        dash_mode = "log"
+    dash_interval = max(5, int(cfg.get("rotation_dashboard_interval_seconds", 15) or 15))
+    last_dash_at = 0
+    last_dash_msg = ""
+
+    def _ts():
+        return time.strftime("%H:%M:%S")
+
+    def draw_dashboard(message, force=False):
+        nonlocal last_dash_at, last_dash_msg
+        if dash_mode == "off" or not live:
+            return
+        if dash_mode == "log":
+            # One concise line per event/wait milestone; never redraw full tables.
+            if not force and message == last_dash_msg:
+                return
+            last_dash_msg = message
+            print(f"[{_ts()}] {message}", flush=True)
+            return
+        # screen mode: throttled full dashboard
+        t = now()
+        if not force and (t - last_dash_at) < dash_interval and message == last_dash_msg:
+            return
+        if not force and (t - last_dash_at) < dash_interval:
+            return
+        last_dash_at = t
+        last_dash_msg = message
+        _rotation_dashboard(cfg, accounts, recent, message)
+
     for tab in tabs:
         pkg = tab["package"]
         name = str(tab.get("user_name") or "").strip()
@@ -10316,8 +10432,6 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         record = saved.get(key, {})
         due = int(record.get("due", 0))
         status = record.get("status", "Check") if due > now() else "Check"
-        # Only the matching report can supply balances. A saved account ID
-        # can still identify a retired account after its report disappears.
         account_id = uid or str(tab.get("user_id") or tab.get("roblox_user_id") or "")
         if account_id and completed.get(account_id) is True:
             status, due = "Done", 0
@@ -10330,7 +10444,6 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             elif type(seconds) is int and seconds > 0 and state["ts"] + seconds + 60 > now():
                 status, due = "Cooldown", state["ts"] + seconds + 60
         if status != "Done":
-            # Cap old backoff once, after honoring any real counter cooldown.
             if due > retry_limit and _rotation_retryable(status):
                 due = retry_limit
                 shortened.add(key)
@@ -10338,6 +10451,8 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         accounts[key] = [pkg, name, state.get("garden_coins") if uid else None, status, due]
         rows.append([(pkg, CYAN), (name, WHITE), (status, GREEN),
                      (_rotation_wait_text(due - now()) if due > now() else "-", WHITE)])
+
+    # Initial static table is printed once only.
     draw_table(["Package", "Username", "Status", "Wait"], rows, [20, 20, 15, 9], cfg, identities=tabs)
     active = [tab for _, tab in queue.values()]
     if not queue:
@@ -10346,6 +10461,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
         print("Stop any other rejoiner first. EXO / Pandora must handle ascension.")
         if not attempts and not _setup_yes_no("Close unfinished packages and start rotation?", default=True):
             return
+
     with _resume_session(cfg, "ascension", active, attempts):
         cfg["_rotation_selected"] = [t["package"] for t in active]
         _protected_json_atomic_write(history, completed)
@@ -10360,6 +10476,9 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             _protected_json_atomic_write(schedule, saved)
         _rotation_prepare(cfg, active)
         print("Q + Enter to stop. Failed visits retry in 5m. Low funds retry in 24h.")
+        if dash_mode == "screen":
+            draw_dashboard("Rotation started", force=True)
+
         while queue and not _rejoin_only_poll_stop():
             alerts.summary(accounts)
             key = min(queue, key=lambda k: queue[k][0])
@@ -10367,10 +10486,23 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             delay = due - now()
             if delay > 0:
                 if live:
+                    last_wait_note = -999
                     while delay > 0:
-                        alerts.summary(accounts)
-                        _rotation_dashboard(cfg, accounts, recent,
-                                            f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}")
+                        if dash_mode == "screen":
+                            draw_dashboard(
+                                f"Next: {tab['user_name']} in {_rotation_wait_text(delay)}"
+                            )
+                        elif dash_mode == "log":
+                            # Log once per minute while waiting, not every 2s
+                            mins = int(delay // 60)
+                            if mins != last_wait_note:
+                                last_wait_note = mins
+                                if mins >= 1:
+                                    print(
+                                        f"[{_ts()}] Waiting {tab['user_name']} "
+                                        f"in {_rotation_wait_text(delay)}",
+                                        flush=True,
+                                    )
                         if not _rejoin_only_sleep(min(delay, 2)):
                             return
                         delay = due - now()
@@ -10382,9 +10514,11 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                         continue
                     if not _rejoin_only_sleep(delay):
                         break
+
             previous, _ = read_state(tab)
             row = accounts[key]
             row[3:] = ["Checking", 0]
+
             def show_active(message):
                 upcoming = [(when, other["user_name"]) for k, (when, other) in queue.items() if k != key]
                 if row[4]:
@@ -10393,7 +10527,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                     when, name = min(upcoming, key=lambda item: item[0])
                     wait = f"in {_rotation_wait_text(when - now())}" if when > now() else "queued"
                     message += f"  |  Next: {name} {wait}"
-                _rotation_dashboard(cfg, accounts, recent, message)
+                draw_dashboard(message)
 
             def progress(state, result, shopping=None):
                 row[2:] = [state.get("garden_coins"), *(result or ("Awaiting ascension", 0))]
@@ -10413,6 +10547,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                 due = now() + _ROTATION_RETRY_SECONDS
                 print(f"{tab['user_name']} • visit error: {exc} • retry scheduled", flush=True)
                 _rotation_log(root, [*row[:3], "Deferred • " + type(exc).__name__, due])
+
             if status == "Stopped":
                 _rotation_log(root, [*row[:3], status, 0])
                 break
@@ -10429,6 +10564,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
             _rotation_log(root, row, record.get("failures", 0))
             alerts.result(row)
             recent = recent[-2:] + [message]
+
             if status == "Done":
                 cfg["_rotation_selected"].remove(tab["package"])
             if len(queue) == 1 and not due:
@@ -10436,7 +10572,7 @@ def _rotation_loop(cfg, tabs, root, alerts, attempts=0):
                 headline = ("All selected accounts reached 400. Rotation complete." if finished
                             else "No scheduled visits left. Check unresolved accounts.")
                 if live:
-                    _rotation_dashboard(cfg, accounts, recent, headline)
+                    draw_dashboard(headline, force=True)
                 else:
                     print(headline)
             if due:
@@ -41633,14 +41769,8 @@ def _server_wait(pkg, seconds):
         minutes, secs = divmod(remaining, 60)
         print(f"[{pkg}] HTTP 429 • batch paused • retry in {minutes}m {secs:02d}s • Q + Enter to stop", flush=True)
         for _ in range(min(remaining, 60)):
-            # Read only this menu's input. A previous watchdog may have
-            # stopped with Q and left its global stop flag set.
-            try:
-                if select.select([sys.stdin], [], [], 0)[0]:
-                    if sys.stdin.readline().strip().lower() in {"q", "quit", "stop", "exit"}:
-                        return False
-            except (OSError, ValueError, TypeError):
-                pass
+            if _poll_stdin_stop():
+                return False
             time.sleep(1)
 
 
@@ -48878,6 +49008,14 @@ def _ascension_layout(cfg, selected, *, runtime=False):
         except (OSError, ValueError, RuntimeError) as exc:
             ok, note = False, type(exc).__name__
         results.append((pkg, ok, note))
+    if not runtime:
+        launch_reset = sum(1 for _, ok, note in results if ok and "launch_params" in str(note))
+        if launch_reset:
+            print(col(
+                f"Android launch_params cleared for {launch_reset} package(s). "
+                "Reboot Redfinger before rotation so new bounds take effect.",
+                YELLOW,
+            ))
     return results
 
 
@@ -51953,6 +52091,104 @@ def _app_cloner_pref_file(pkg, cfg):
     return out.splitlines()[0].strip() if code == 0 and out.strip() else ""
 
 
+_LAYOUT_LAUNCH_PARAMS_DIR = "/data/system_ce/0/launch_params"
+
+
+def _layout_valid_pkg(pkg):
+    pkg = str(pkg or "").strip()
+    return pkg if re.fullmatch(r"[A-Za-z0-9._-]+", pkg) else ""
+
+
+def _layout_launch_params_files(packages, cfg):
+    pkgs = []
+    for p in (packages or []):
+        p = _layout_valid_pkg(p)
+        if p and p not in pkgs:
+            pkgs.append(p)
+    if not pkgs:
+        return []
+    pkg_list = " ".join(shlex.quote(p) for p in pkgs)
+    cmd = (
+        f'dir={shlex.quote(_LAYOUT_LAUNCH_PARAMS_DIR)}; '
+        f'[ -d "$dir" ] || exit 0; '
+        f'for pkg in {pkg_list}; do '
+        f'for f in "$dir/$pkg"_*.xml "$dir/$pkg.xml"; do '
+        f'[ -f "$f" ] && echo "$f"; '
+        f'done; done 2>/dev/null'
+    )
+    rc, out = shell_timeout(cmd, cfg, capture=True, timeout=8)
+    if rc != 0 or not out:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _layout_remove_package_tasks_map(packages, cfg):
+    valid = []
+    for p in (packages or []):
+        p = _layout_valid_pkg(p)
+        if p and p not in valid:
+            valid.append(p)
+    if not valid:
+        return {}
+    rc, dump = shell_timeout("dumpsys activity activities 2>/dev/null", cfg, capture=True, timeout=8)
+    if rc != 0 or not dump:
+        return {p: [] for p in valid}
+    tasks_by_pkg = {p: set() for p in valid}
+    for pkg in valid:
+        pat = re.compile(r"ActivityRecord\{[^}\n]*?\s" + re.escape(pkg) + r"/[^}\n]*?\bt(\d+)\b")
+        for m in pat.finditer(dump):
+            tasks_by_pkg[pkg].add(m.group(1))
+        if not tasks_by_pkg[pkg]:
+            for line in dump.splitlines():
+                if pkg + "/" in line:
+                    mm = re.search(r"\bt(\d+)\b", line)
+                    if mm:
+                        tasks_by_pkg[pkg].add(mm.group(1))
+    result = {}
+    for pkg, tids in tasks_by_pkg.items():
+        removed = []
+        for tid in sorted(tids, key=lambda x: int(x) if x.isdigit() else 0):
+            if not tid.isdigit() or int(tid) <= 0:
+                continue
+            rc2, _ = shell_timeout(f"am task remove {shlex.quote(tid)} 2>/dev/null", cfg, capture=True, timeout=6)
+            if rc2 == 0:
+                removed.append(tid)
+        result[pkg] = removed
+    return result
+
+
+def _layout_remove_package_tasks(pkg, cfg):
+    pkg = _layout_valid_pkg(pkg)
+    if not pkg:
+        return []
+    return _layout_remove_package_tasks_map([pkg], cfg).get(pkg, [])
+
+
+def _layout_backup_remove_launch_params(packages, cfg):
+    files = _layout_launch_params_files(packages, cfg)
+    if not files:
+        return []
+    backup_root = str(
+        (cfg or {}).get("layout_launch_params_backup_root", "/data/local/tmp/nomo-layout-backup")
+        or "/data/local/tmp/nomo-layout-backup"
+    )
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup_dir = f"{backup_root.rstrip('/')}/{stamp}"
+    quoted_files = " ".join(shlex.quote(f) for f in files)
+    cmd = (
+        f'mkdir -p {shlex.quote(backup_dir)} 2>/dev/null || exit 2; '
+        f'for f in {quoted_files}; do '
+        f'[ -f "$f" ] || continue; '
+        f'mv -f "$f" {shlex.quote(backup_dir)}/ 2>/dev/null || continue; '
+        f'echo "$f"; '
+        f'done'
+    )
+    rc, out = shell_timeout(cmd, cfg, capture=True, timeout=15)
+    if rc != 0 and not out:
+        return []
+    return [line.strip() for line in (out or "").splitlines() if line.strip()]
+
+
 def _set_app_cloner_bounds(pkg, rect, cfg):
     pref = _app_cloner_pref_file(pkg, cfg)
     if not pref:
@@ -51960,7 +52196,23 @@ def _set_app_cloner_bounds(pkg, rect, cfg):
     stopped, stop_note = force_stop_package(pkg, cfg, tries=2, wait_after=0.5, settle=0.5)
     if not stopped:
         return False, stop_note
-    return _write_cloner_bounds(pref, rect, cfg)
+    extra = ""
+    if bool((cfg or {}).get("layout_reset_android_launch_params", True)):
+        try:
+            if bool((cfg or {}).get("layout_remove_tasks_on_reset", True)):
+                _layout_remove_package_tasks(pkg, cfg)
+        except Exception:
+            pass
+        try:
+            moved = _layout_backup_remove_launch_params([pkg], cfg)
+            if moved:
+                extra = f"; cleared {len(moved)} Android launch_params XML (reboot needed)"
+        except Exception:
+            pass
+    ok, note = _write_cloner_bounds(pref, rect, cfg)
+    if ok and extra:
+        note = str(note) + extra
+    return ok, note
 
 
 def _rotation_window_bounds(pkg, rect, cfg):
@@ -52066,6 +52318,16 @@ def _apply_auto_layout_from_setup(cfg, packages):
     cfg["face_lock_visual_detection_enabled"] = bool(successful_cells)
     save_config(cfg)
 
+    launch_params_reset = sum(
+        1 for _, ok, note in results if ok and "launch_params" in str(note)
+    )
+    if launch_params_reset:
+        print(col(
+            f"Android launch_params XML cleared for {launch_params_reset} package(s). "
+            "Reboot Redfinger before starting rejoin so Android drops cached old bounds.",
+            YELLOW,
+        ))
+
     return {
         "ok": len(successful_cells) == len(packages),
         "partial": bool(successful_cells) and len(successful_cells) != len(packages),
@@ -52075,6 +52337,7 @@ def _apply_auto_layout_from_setup(cfg, packages):
         "results": results,
         "termux_ok": termux_ok,
         "termux_note": termux_note,
+        "launch_params_reset": launch_params_reset,
         "overlaps": list(layout.get("termux_overlaps") or []),
         "error": "" if successful_cells else "no package bounds were applied",
     }
@@ -52177,6 +52440,14 @@ def apply_captcha_safe_layout(cfg):
     for pkg, ok, note in results:
         print(f"  {short_pkg(pkg):<12} {col('OK' if ok else 'FAILED', GREEN if ok else RED)}  {note}")
     print(f"  {'Termux Float':<12} {col('OK' if termux_ok else 'FAILED', GREEN if termux_ok else YELLOW)}  {termux_note}")
+    launch_reset = sum(1 for _, ok, note in results if ok and "launch_params" in str(note))
+    if launch_reset:
+        print("")
+        print(col(
+            f"Android launch_params cleared for {launch_reset} package(s). "
+            "Reboot Redfinger before starting rejoin so new bounds take effect.",
+            YELLOW,
+        ))
     print("")
     print(col("Saved rectangles now drive CAPTCHA + face-lock detection and manual tests.", GREEN))
     print(col("Reopen Termux Float, then start NOMO normally.", DIM))
@@ -52222,6 +52493,82 @@ def test_visual_captcha_layout(cfg):
     pause()
 
 
+def reset_android_launch_params_menu(cfg):
+    packages = choose_packages_common(
+        cfg, "RESET ANDROID LAUNCH_PARAMS",
+        multi=True, installed_only=True, include_discovered=True, allow_all=True
+    )
+    if not packages:
+        return
+    files = _layout_launch_params_files(packages, cfg)
+    if not files:
+        clear()
+        banner("RESET ANDROID LAUNCH PARAMS", cfg)
+        print(col("No Android launch_params XML files found for selected packages.", DIM))
+        print(col("If layout is still stuck, reboot Redfinger and reapply NOMO layout.", YELLOW))
+        pause()
+        return
+
+    clear()
+    banner("RESET ANDROID LAUNCH PARAMS", cfg)
+    print(col(f"Found {len(files)} launch_params XML file(s):", YELLOW))
+    for f in files[:20]:
+        print("  " + f)
+    if len(files) > 20:
+        print(f"  ... and {len(files) - 20} more")
+    print("")
+    print(col("This will:", WHITE))
+    print("  1. Stop selected clone PIDs")
+    print("  2. Remove their Android recents tasks when possible")
+    print("  3. Move the launch_params XML files to a backup folder")
+    print(col("No app data, cookies, App Cloner preferences, or Termux settings are deleted.", GREEN))
+    print(col("After this, reboot Redfinger, then reapply NOMO layout / Ascension setup.", YELLOW))
+    print("")
+    if input("Type RESET to continue: ").strip().upper() != "RESET":
+        return
+
+    stopped_count = 0
+    for pkg in packages:
+        try:
+            ok_stop, _ = force_stop_package(pkg, cfg, tries=3, wait_after=0.5, settle=0.5)
+            if ok_stop:
+                stopped_count += 1
+        except Exception:
+            pass
+    try:
+        _layout_remove_package_tasks_map(packages, cfg)
+    except Exception:
+        pass
+
+    moved = _layout_backup_remove_launch_params(packages, cfg)
+    clear()
+    banner("RESET ANDROID LAUNCH PARAMS", cfg)
+    print(f"Stopped PIDs: {stopped_count}/{len(packages)}")
+    print(col(f"Moved {len(moved)} launch_params XML file(s).", GREEN if moved else YELLOW))
+    if moved:
+        backup_root = str(
+            cfg.get("layout_launch_params_backup_root", "/data/local/tmp/nomo-layout-backup")
+            or "/data/local/tmp/nomo-layout-backup"
+        )
+        print(col(f"Backup folder: {backup_root}/<timestamp>/", DIM))
+    remaining = _layout_launch_params_files(packages, cfg)
+    if remaining:
+        print(col(f"Warning: {len(remaining)} launch_params XML file(s) still present.", YELLOW))
+    print("")
+    print(col("Redfinger MUST be rebooted before starting rejoin so Android clears cached window bounds.", YELLOW))
+    print(col("After reboot, reapply NOMO layout (Option 16 -> 3 or Option 13 setup).", DIM))
+    pause()
+    if input("Reboot Redfinger now? [y/N]: ").strip().lower() in {"y", "yes"}:
+        print(col("Requesting reboot...", YELLOW), flush=True)
+        try:
+            rc, _ = shell_timeout("reboot", cfg, capture=True, timeout=5)
+            if rc != 0:
+                shell_timeout("svc power reboot", cfg, capture=True, timeout=5)
+        except Exception:
+            pass
+        pause()
+
+
 def layout_visual_menu(cfg):
     while True:
         cfg = load_config()
@@ -52238,11 +52585,12 @@ def layout_visual_menu(cfg):
             ("2", "Preview selected layout", CYAN, WHITE),
             ("3", "Apply layout once + save detector rectangles", GREEN, WHITE),
             ("4", "Test CAPTCHA + face-lock detector once", CYAN, WHITE),
+            ("5", "Reset Android launch_params (needs reboot)", YELLOW, WHITE),
             ("6", "Clear saved detector rectangles", RED, WHITE),
             ("0", "Back", RED, WHITE),
         ]
         draw_boxed_menu(rows, cfg)
-        choice = read_menu_choice("\nOption: ", valid={"0", "1", "2", "3", "4", "6"})
+        choice = read_menu_choice("\nOption: ", valid={"0", "1", "2", "3", "4", "5", "6"})
         if choice == "0":
             return
         if choice == "1":
@@ -52261,6 +52609,8 @@ def layout_visual_menu(cfg):
             apply_captcha_safe_layout(cfg)
         elif choice == "4":
             test_visual_captcha_layout(cfg)
+        elif choice == "5":
+            reset_android_launch_params_menu(cfg)
         elif choice == "6":
             if input("Type CLEAR to remove saved detector rectangles: ").strip() == "CLEAR":
                 cfg["visual_layout_cells"] = {}
@@ -52382,16 +52732,9 @@ def _rejoin_only_open(tab, cfg, reason, hard=True):
 
 
 def _rejoin_only_poll_stop():
-    try:
-        if globals().get("_STOP_REQUESTED", False) or _resume_stopped():
-            return True
-        ready, _, _ = select.select([sys.stdin], [], [], 0)
-        if ready:
-            command = sys.stdin.readline().strip().lower()
-            return command in ("q", "quit", "stop", "menu", "0", "exit")
-    except Exception:
-        pass
-    return False
+    if globals().get("_STOP_REQUESTED", False) or _resume_stopped():
+        return True
+    return _poll_stdin_stop()
 
 
 def _rejoin_only_sleep(seconds):
