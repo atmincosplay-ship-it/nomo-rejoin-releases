@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.260"
+__version__ = "V4.81.261"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3137,7 +3137,7 @@ DEFAULT_CONFIG = {
 
     "login_challenge_detection_enabled": True,
     "login_challenge_api_detection_enabled": True,
-    "login_challenge_ui_detection_enabled": True,
+    "login_challenge_ui_detection_enabled": False,
     # On these cloned Android clients, this native Join Error 529 screen is
     # commonly the wrapper shown for CAPTCHA or face verification.
     "join_error_529_auth_challenge_enabled": True,
@@ -3213,7 +3213,7 @@ DEFAULT_CONFIG = {
     # CAPTCHA solver. A bare host uses /api/captcha/solve; a URL that already
     # contains a path is used exactly as entered. Automatic jobs start only after
     # a real challenge is detected and run outside the dashboard/main loop.
-    "solver_enabled": False,
+    "solver_enabled": True,
     # V4.14: one provider submission immediately before every actual NOMO open.
     # The unique queue generation prevents duplicate submissions during the same
     # rejoin attempt. Healthy packages skipped at startup never reach this gate.
@@ -3251,10 +3251,9 @@ DEFAULT_CONFIG = {
     # package has produced no state for solver_probe_after_seconds, allow the
     # configured provider to make the authoritative check once for that open.
     "solver_provider_probe_on_no_state": True,
-    # V4.81.6: BlockSolve-style providers can reject a valid cookie when there is
-    # simply no CAPTCHA task to solve. Automatic mode therefore sends only after
-    # a real API/UI challenge signal. Manual Solver Test is always explicit/direct.
-    "solver_provider_challenge_only": True,
+    "solver_provider_challenge_only": False,
+    "solver_maintenance_retry_seconds": 600,
+    "solver_auto_probe_config_version": 2,
     "solver_rejoin_on_success": False,
     # Solver retries are package-local now. Do not reopen Roblox just because the
     # provider returned NO_CAPTCHA/CAPTCHA_SUCCESS after the package is already up.
@@ -18203,10 +18202,9 @@ def apply_visible_captcha_ui_action(open_queue, tab, target, rt_tab, cfg, rt, he
     kinds = (rt_tab.get("verification_button_kind"), action.get("kind"), detail.get("visual_kind"))
     prompt = f"{detail.get('text', '')} {detail.get('hits', '')}".lower().replace("-", " ")
     if "press_and_hold" in kinds or "press and hold" in prompt or "hold the button" in prompt:
-        core.cancel(pkg)
-        rt_tab["note"] = "Press and Hold: manual verification required"
-        core.save()
-        return "Manual", rt_tab["note"], True
+        rt_tab["verification_button_kind"] = "press_and_hold"
+        log_activity("Press and Hold detected; routing to BlockSolve provider (no manual block)", pkg, CYAN)
+        # Do NOT cancel/return Manual; fall through so the provider handles it.
 
     # V4.81.119: every visible provider-backed CAPTCHA incident MUST reopen after a terminal
     # provider result because the external solve does not refresh this Roblox UI.
@@ -22154,6 +22152,7 @@ def wait_until_fresh_after_open(
     visible_home_fail_after_seconds=None,
     require_market_runtime=False,
 ):
+    cfg = ensure_solver_auto_config(cfg)
     if not cfg.get("wait_fresh_after_open", True):
         return True, "fresh wait disabled"
     if core is None:
@@ -22265,7 +22264,14 @@ def wait_until_fresh_after_open(
 
         # build a status note for the table
         status_note = ""
-        visible_captcha = android_login_challenge_ui_detail(pkg, cfg, force=False, auth_hint=_runtime_visual_join_auth_hint(rt_tab)) if alive else None
+        visible_captcha = (
+            android_login_challenge_ui_detail(
+                pkg, cfg, force=False,
+                auth_hint=_runtime_visual_join_auth_hint(rt_tab),
+            )
+            if (alive and cfg.get("login_challenge_ui_detection_enabled", False))
+            else None
+        )
         if visible_captcha:
             rt_tab["captcha_ui_visible"] = True
             rt_tab["captcha_ui_last_seen_at"] = now()
@@ -44039,15 +44045,10 @@ def _solver_probe_worker(package, tab, cookie, cfg_snapshot, place_id):
             api_hit, api_detail = roblox_cookie_detection(cookie, cfg_snapshot)
             details.append(api_detail)
             locally_detected = locally_detected or (api_hit is True)
-            # False means authenticated/valid; True means Roblox itself returned
-            # a challenge header. Both prove the cookie is usable. None means
-            # invalid OR the validation request was inconclusive, so do not send.
             cookie_precheck_ok = api_hit in (True, False)
             if not cookie_precheck_ok:
                 provider_cookie = ""
         elif cookie:
-            # V3.84 defaults to strict precheck. Only allow bypass if the user
-            # explicitly disables the safety knob.
             cookie_precheck_ok = not cfg_snapshot.get("solver_require_cookie_precheck", True)
             if not cookie_precheck_ok:
                 details.append("api precheck required")
@@ -44056,10 +44057,16 @@ def _solver_probe_worker(package, tab, cookie, cfg_snapshot, place_id):
             details.append("api skipped no cookie")
             provider_cookie = ""
 
-        if cfg_snapshot.get("login_challenge_ui_detection_enabled", True):
-            ui_hit, ui_detail = ui_login_challenge_detection(tab, cfg_snapshot, force=False, allow_unscoped=False)
-            details.append(ui_detail)
-            locally_detected = locally_detected or (ui_hit is True)
+        # UI/visual detection disabled by default now; only runs if explicitly enabled.
+        if cfg_snapshot.get("login_challenge_ui_detection_enabled", False):
+            try:
+                ui_hit, ui_detail = ui_login_challenge_detection(
+                    tab, cfg_snapshot, force=False, allow_unscoped=False
+                )
+                details.append(ui_detail)
+                locally_detected = locally_detected or (ui_hit is True)
+            except Exception as e:
+                details.append(f"ui detection error: {e}")
 
         provider_probe = bool(cfg_snapshot.get("solver_provider_probe_on_no_state", True))
         if cfg_snapshot.get("solver_provider_challenge_only", True):
@@ -44094,6 +44101,38 @@ def _solver_probe_worker(package, tab, cookie, cfg_snapshot, place_id):
             ok = kind == "solved"
             if isinstance(response, dict):
                 response.setdefault("detection", "; ".join(details))
+
+            # BlockSolve maintenance / outage: back off without marking cookie invalid/manual
+            if isinstance(response, dict) and (
+                response.get("maintenance")
+                or solver_response_provider_unavailable(response)
+                or solver_response_retry_later(response)
+                or solver_response_provider_cooldown(response)
+            ):
+                ok = False
+                no_challenge = False
+                try:
+                    rt = load_runtime()
+                    rt_tab = get_runtime_tab(rt, package)
+                    is_maint = bool(response.get("maintenance") or "MAINTENANCE" in str(response.get("status", "")).upper())
+                    if is_maint:
+                        retry_reason = "SOLVER_MAINTENANCE"
+                    elif solver_response_provider_unavailable(response):
+                        retry_reason = "SOLVER_UNAVAILABLE"
+                    else:
+                        retry_reason = "PROVIDER_RETRY"
+                    try:
+                        retry_seconds = int(response.get("retry_after") or cfg_snapshot.get("solver_maintenance_retry_seconds", 600) or 600)
+                    except Exception:
+                        retry_seconds = 600
+                    apply_solver_retry_later(package, rt_tab, cfg_snapshot, retry_reason, retry_seconds)
+                    rt_tab["solver_last_provider_temp_error"] = cut(
+                        str(response.get("error", "") or ("BlockSolve maintenance" if is_maint else "provider unavailable")),
+                        120,
+                    )
+                    save_runtime(rt)
+                except Exception:
+                    pass
 
         with _SOLVER_LOCK:
             job = _SOLVER_JOBS.get(package)
@@ -45516,32 +45555,63 @@ def effective_solver_endpoint(cfg):
 def solve_captcha(cookie, cfg, place_id=None):
     """Submit one package cookie using the selected provider contract."""
     if not cfg.get("solver_enabled", False):
-        return False, {"success": False, "error": "solver disabled"}
+        return False, {"success": False, "error": "solver disabled", "status": "SOLVER_DISABLED"}
     provider = solver_provider_name(cfg)
     endpoint = normalized_solver_endpoint(cfg.get("solver_endpoint", ""), provider)
     api_key = str(cfg.get("solver_api_key", "") or "").strip()
     if not endpoint:
-        return False, {"success": False, "error": "solver endpoint not set"}
+        return False, {"success": False, "error": "solver endpoint not set", "status": "ENDPOINT_MISSING"}
     if not api_key:
-        return False, {"success": False, "error": "solver API key not set"}
+        return False, {"success": False, "error": "solver API key not set", "status": "API_KEY_MISSING"}
     if not cookie:
-        return False, {"success": False, "error": "cookie missing"}
+        return False, {"success": False, "error": "cookie missing", "status": "NO_COOKIE"}
 
     if place_id is None:
         place_id = cfg.get("solver_place_id", "126884695634066")
     try:
         place_id_value = int(str(place_id))
     except Exception:
-        return False, {"success": False, "error": f"invalid place ID: {place_id}"}
+        return False, {"success": False, "error": f"invalid place ID: {place_id}", "status": "INVALID_PLACE_ID"}
 
     headers = {
         "X-API-Key": api_key,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": f"NOMO-Rejoin/{__version__}",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
     }
     payload = json.dumps({"cookie": cookie, "placeId": place_id_value}).encode("utf-8")
     timeout = max(15, int(cfg.get("solver_timeout_seconds", 180) or 180))
+    maintenance_default = max(60, int(cfg.get("solver_maintenance_retry_seconds", 600) or 600))
+
+    def _mark_maintenance(data, http_status=0, header_retry=None, body_msg=""):
+        text = f"{data.get('error','')} {data.get('status','')} {data.get('detail','')} {body_msg}".lower()
+        is_maint = (
+            http_status in (502, 503, 504)
+            or any(w in text for w in (
+                "maintenance", "service unavailable", "temporarily unavailable",
+                "server_busy", "busy", "priority queue", "overloaded", "try again later"
+            ))
+        )
+        if is_maint:
+            data["success"] = False
+            if not data.get("status") or str(data.get("status")).upper() in ("FALSE", "ERROR", "UNKNOWN"):
+                data["status"] = "MAINTENANCE"
+            data["maintenance"] = True
+            try:
+                ra = data.get("retry_after")
+                if header_retry and not ra:
+                    ra = int(float(header_retry))
+                if not ra:
+                    ra = maintenance_default
+                data["retry_after"] = max(15, int(ra))
+            except Exception:
+                data["retry_after"] = maintenance_default
+        return data
 
     try:
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
@@ -45554,6 +45624,7 @@ def solve_captcha(cookie, cfg, place_id=None):
             if not isinstance(data, dict):
                 data = {"success": False, "error": "provider returned non-object JSON"}
             data.setdefault("provider", provider)
+            data = _mark_maintenance(data, http_status=resp.getcode())
             return solver_response_is_success(data), data
     except urllib.error.HTTPError as e:
         try:
@@ -45573,9 +45644,25 @@ def solve_captcha(cookie, cfg, place_id=None):
             data["error"] = f"HTTP {e.code}: {cut(body, 240)}"
         elif not str(data.get("error", "")).startswith("HTTP "):
             data["error"] = f"HTTP {e.code}: {cut(str(data.get('error')), 220)}"
+        header_retry = None
+        try:
+            if e.headers:
+                header_retry = e.headers.get("Retry-After")
+        except Exception:
+            pass
+        data = _mark_maintenance(data, http_status=e.code, header_retry=header_retry, body_msg=body)
+        if e.code == 429:
+            try:
+                data["retry_after"] = max(15, int(data.get("retry_after") or header_retry or 15))
+            except Exception:
+                data["retry_after"] = 15
+        elif e.code == 402:
+            data["status"] = data.get("status") or "INSUFFICIENT_BALANCE"
+        elif e.code in (401, 403):
+            data["status"] = data.get("status") or ("INVALID_API_KEY" if e.code == 401 else "API_KEY_FORBIDDEN")
         return False, data
     except Exception as e:
-        return False, {"success": False, "error": str(e), "provider": provider}
+        return False, {"success": False, "error": str(e), "provider": provider, "status": "CONNECTION_ERROR"}
 
 def get_roblox_user_info(cookie):
     """Fetch username, userID, created date from Roblox API using cookie."""
@@ -46964,7 +47051,54 @@ def _solver_show_balance_if_present(resp):
         if type(v) in (int, float):
             print(col(f"Remaining balance ({k}): {v:.2f}", CYAN))
             break
+SOLVER_AUTO_PROBE_CONFIG_VERSION = 3
+
+def ensure_solver_auto_config(cfg):
+    """V4.81.259: auto-probe defaults + migration for existing config.json."""
+    if not isinstance(cfg, dict):
+        return cfg
+
+    current = int(cfg.get("solver_auto_probe_config_version", 0) or 0)
+    changed = False
+
+    if current < 3:
+        # Auto-solve on join-time challenge (CAPTCHA / Press & Hold) without UI detection
+        cfg["solver_enabled"] = cfg.get("solver_enabled", True)
+        cfg["login_challenge_detection_enabled"] = True
+        cfg["login_challenge_api_detection_enabled"] = True
+        cfg["login_challenge_ui_detection_enabled"] = False
+        cfg["solver_provider_challenge_only"] = False
+        cfg["solver_provider_probe_on_no_state"] = True
+        cfg["solver_probe_once_per_open"] = True
+        cfg["solver_require_cookie_precheck"] = True
+
+        # Redfinger with 3 clones loading at once needs time before probing.
+        # Fix v2's 45s default back to 180s.
+        try:
+            probe_after = int(cfg.get("solver_probe_after_seconds", 180) or 180)
+        except Exception:
+            probe_after = 180
+        if probe_after < 120:
+            cfg["solver_probe_after_seconds"] = 180
+
+        try:
+            maint = int(cfg.get("solver_maintenance_retry_seconds", 0) or 0)
+        except Exception:
+            maint = 0
+        if maint < 60:
+            cfg["solver_maintenance_retry_seconds"] = 600
+
+        cfg["solver_auto_probe_config_version"] = 3
+        changed = True
+
+    if changed:
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    return cfg
 def solver_menu(cfg):
+    cfg = ensure_solver_auto_config(cfg)
     while True:
         clear()
         banner("CAPTCHA SOLVER", cfg)
