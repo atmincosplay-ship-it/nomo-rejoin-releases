@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# V4.81.258 — Advanced 3: Face Lock now submits to ZeroPoint (submit/status/active/cancel/balance/download); API key persisted.
 # V4.81.257 — Advanced 3: replace saved account table with read-only provider diagnostics.
 # V4.81.256 — Advanced 3: dedicated manual Face Lock status menu; shift old 3–13 to 4–14.
 # V4.81.255 — Advanced 13: recent package-scoped verification log diagnostic (read only).
@@ -2411,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.257"
+__version__ = "V4.81.258"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -55650,91 +55651,405 @@ def verification_client_log_test_menu(cfg):
     pause()
 
 
-def _face_lock_provider_balance(api_key, timeout=10):
-    """One explicit, read-only provider balance GET. No account data or redirects."""
-    import math
+# ===== ZeroPoint FaceUnlock helpers (V4.81.258) =====
+def _face_lock_endpoint(cfg):
+    ep = str(cfg.get("face_lock_endpoint", "") or "").strip()
+    if not ep:
+        return "https://zeropoint.to/api/faceunlock-api"
+    return ep.rstrip("/")
 
+
+def _face_lock_headers(cfg):
+    return {
+        "X-API-Key": str(cfg.get("face_lock_api_key", "") or "").strip(),
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def face_lock_provider_name(cfg):
+    p = str(cfg.get("face_lock_provider", "auto") or "auto").lower()
+    if p != "auto":
+        return p
+    ep = _face_lock_endpoint(cfg).lower()
+    if "zeropoint.to" in ep or "faceunlock-api" in ep:
+        return "zeropoint"
+    return "custom"
+
+
+def _face_lock_opener():
+    import urllib.request
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
+    return urllib.request.build_opener(_NoRedirect())
 
-    if not api_key:
-        return "API key not configured", {}
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,512}", api_key):
-        return "Unexpected API key format", {}
+
+def _face_lock_call(cfg, method, path, body=None, timeout=30):
+    """Low-level ZeroPoint call. Returns (ok, http_code, data_or_error)."""
+    import urllib.request
+    import urllib.error
+    import json
+    import http.client
+
+    headers = _face_lock_headers(cfg)
+    if not headers["X-API-Key"]:
+        return False, 0, "API key not configured"
+
+    url = _face_lock_endpoint(cfg) + path
+    data = json.dumps(body).encode("utf-8") if body is not None else None
     try:
-        request = urllib.request.Request(
-            "https://zeropoint.to/api/faceunlock-api/balance",
-            headers={"X-API-Key": api_key, "Accept": "application/json"},
-            method="GET",
-        )
-        opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(request, timeout=timeout) as response:
-            raw = response.read(65537)
-            if response.getcode() != 200 or len(raw) > 65536:
-                return "Unexpected provider response", {}
-            data = json.loads(raw)
-        if not isinstance(data, dict):
-            return "Unexpected provider response", {}
-        balances = {}
-        for field in ("balance", "pending", "reserved", "effective"):
-            val = data.get(field)
-            if type(val) in (int, float) and abs(val) < 1e15 and math.isfinite(val):
-                balances[field] = val
-        if "effective" not in balances:
-            return "Unexpected provider response", {}
-        return "Balance endpoint reachable (HTTP 200)", balances
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        opener = _face_lock_opener()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+            code = resp.getcode()
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except Exception:
+                parsed = {"_raw": raw[:200].decode("utf-8", "replace")}
+            return code < 400, code, parsed
     except urllib.error.HTTPError as exc:
         code = exc.code
-        exc.close()
-        labels = {401: "Invalid API key", 403: "API key disabled or forbidden",
-                  429: "Rate limited", 503: "Service unavailable / maintenance"}
-        return f"HTTP {code}: {labels.get(code, 'Provider request failed')}", {}
+        try:
+            err_body = exc.read(64 * 1024)
+            try:
+                parsed = json.loads(err_body) if err_body else {}
+            except Exception:
+                parsed = {"error": f"HTTP {code}"}
+        except Exception:
+            parsed = {"error": f"HTTP {code}"}
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return False, code, parsed
+    except http.client.HTTPException:
+        return False, 0, "Provider connection interrupted"
     except (TimeoutError, OSError, urllib.error.URLError):
-        return "Provider connection unavailable or timed out", {}
-    except (ValueError, TypeError, OverflowError):
-        return "Unexpected provider response", {}
+        return False, 0, "Provider connection unavailable or timed out"
+    except (ValueError, TypeError) as e:
+        return False, 0, f"Unexpected provider response: {e}"
+
+
+def _face_lock_report_submit_error(code, data):
+    err = data.get("error", "") if isinstance(data, dict) else str(data)
+    if code == 400:
+        if "Insufficient balance" in err:
+            bal = data.get("balance", 0) if isinstance(data, dict) else 0
+            req = data.get("required", 0) if isinstance(data, dict) else 0
+            cnt = data.get("account_count", 0) if isinstance(data, dict) else 0
+            print(col(f"Insufficient balance: need ${req:.2f}, have ${bal:.2f} ({cnt} paid account(s))", RED))
+            return
+        if "No valid cookies" in err:
+            print(col(f"Cookie rejected: {err}", RED))
+            return
+        if "Too many accounts" in err:
+            print(col(f"Too many accounts: {err}", RED))
+            return
+        if "priority" in err.lower():
+            print(col(f"Priority field rejected: {err}", RED))
+            print(col("Toggle option 3 off and retry.", YELLOW))
+            return
+        print(col(f"Submit rejected (400): {err}", RED))
+        return
+    if code == 401:
+        print(col("Invalid API key (401).", RED))
+        return
+    if code == 403:
+        print(col("API key disabled (403).", RED))
+        return
+    if code == 409:
+        existing = data.get("existing_job_id", "") if isinstance(data, dict) else ""
+        print(col(f"Active job already exists: {existing or 'unknown'}", YELLOW))
+        print(col("Poll it (option 6) or cancel it (option 8).", YELLOW))
+        return
+    if code == 429:
+        wait = data.get("retry_after", 15) if isinstance(data, dict) else 15
+        print(col(f"Rate limited. Retry after {wait}s.", YELLOW))
+        return
+    if code == 503:
+        if "priority" in err.lower():
+            print(col(f"Priority queue unavailable: {err}", YELLOW))
+            print(col("Toggle option 3 off and retry.", YELLOW))
+            return
+        print(col(f"Service unavailable: {err or '503'}", YELLOW))
+        return
+    print(col(f"Submit failed (HTTP {code}): {err or data}", RED))
+
+
+def _face_lock_download_results(cfg, job_id, files):
+    import urllib.request
+    from urllib.parse import quote
+    base = Path(BASE_DIR) / "face_lock_results" / job_id
+    base.mkdir(parents=True, exist_ok=True)
+    print(col(f"Downloading {len(files)} result file(s) -> {base}", DIM))
+    for info in files:
+        filename = info.get("filename", "") if isinstance(info, dict) else ""
+        if not filename:
+            continue
+        safe_name = Path(filename).name
+        if not safe_name:
+            continue
+        url = _face_lock_endpoint(cfg) + f"/download/{job_id}/{quote(filename, safe='')}"
+        try:
+            req = urllib.request.Request(url, headers=_face_lock_headers(cfg), method="GET")
+            with _face_lock_opener().open(req, timeout=60) as resp:
+                content = resp.read(10 * 1024 * 1024)
+            target = base / safe_name
+            target.write_bytes(content)
+            print(col(f"  {target.name} ({len(content)} bytes)", GREEN))
+        except Exception as e:
+            print(col(f"  Failed {filename}: {e}", RED))
+
+
+def _face_lock_poll_job(cfg, job_id):
+    import time
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(job_id or "")):
+        print(col("Refusing to poll invalid job id.", RED))
+        return "error"
+    interval = max(2, int(cfg.get("face_lock_poll_seconds", 5)))
+    timeout = max(60, int(cfg.get("face_lock_timeout_seconds", 3600)))
+    printed_logs = 0
+    start = time.time()
+    while True:
+        ok, code, data = _face_lock_call(cfg, "GET", f"/status/{job_id}", timeout=30)
+        if not ok:
+            if code in {401, 403}:
+                print(col(f"Auth error polling: {data}", RED))
+                return "error"
+            print(col(f"Status check failed: {data}", YELLOW))
+            if time.time() - start > timeout:
+                print(col(f"Polling timeout after {timeout}s.", YELLOW))
+                return "timeout"
+            time.sleep(interval)
+            continue
+        status = str(data.get("status", "unknown"))
+        total = int(data.get("total_accounts", 0) or 0)
+        processed = int(data.get("processed", 0) or 0)
+        succ = int(data.get("successful", 0) or 0)
+        fail = int(data.get("failed", 0) or 0)
+        other = int(data.get("other_failed", 0) or 0)
+        print(f"  [{status}] {processed}/{total} — {succ} unlocked, {fail} failed, {other} other")
+        logs = data.get("terminal_logs", []) or []
+        for entry in logs[printed_logs:]:
+            if entry.get("username"):
+                sym = "+" if entry.get("status") == "success" else "-"
+                print(f"    {sym} [{entry['username']}] {entry.get('message', '')}")
+        printed_logs = len(logs)
+        if status in {"completed", "failed", "cancelled"}:
+            final_color = GREEN if status == "completed" else YELLOW
+            print(col(f"Job {status}: {succ} unlocked, {fail} failed, {other} other", final_color))
+            if status == "completed" and data.get("result_files"):
+                _face_lock_download_results(cfg, job_id, data["result_files"])
+            return status
+        if time.time() - start > timeout:
+            print(col(f"Polling timeout after {timeout}s (job still {status}).", YELLOW))
+            print(col("Return later and re-check with option 6.", DIM))
+            return "timeout"
+        time.sleep(interval)
 
 
 def face_lock_menu(cfg):
-    """Provider diagnostics only; the key is kept only inside this menu."""
-    api_key = ""
-    last_status = "Not checked"
-    checked_at = ""
-    balances = {}
+    """ZeroPoint FaceUnlock: submit jobs, poll, cancel, check balance.
+    API key is saved to config (visible entry, no getpass)."""
     while True:
         clear()
         banner("FACE LOCK", cfg)
-        print("Provider: ZeroPoint")
-        print("Endpoint: https://zeropoint.to/api/faceunlock-api")
-        print(f"API key: {'Configured for this menu' if api_key else 'Not configured'}")
-        print(f"Last check: {checked_at or '-'}")
-        print(f"Status: {last_status}")
-        for field in ("balance", "pending", "reserved", "effective"):
-            if field in balances:
-                print(f"{field.title()}: ${balances[field]:,.2f}")
-        print(col("Balance endpoint status only; worker availability is not confirmed.", DIM))
-        print("")
-        print("1. Set / clear API key (not saved)")
-        print("2. Check balance / provider response")
+        provider = face_lock_provider_name(cfg)
+        endpoint = _face_lock_endpoint(cfg)
+        has_key = bool(str(cfg.get("face_lock_api_key", "") or "").strip())
+        prio = bool(cfg.get("face_lock_priority", False))
+        print(f"1. Enable/disable: {cfg.get('face_lock_enabled', False)}")
+        print(f"   Provider: {provider.upper()} | Endpoint: {endpoint}")
+        print("2. Provider URL + API key (key is saved to config)")
+        print(f"   API key: {mask_secret(cfg.get('face_lock_api_key', '')) if has_key else 'not set'}")
+        print(f"3. Priority queue: {prio} (2x pricing)")
+        print(f"4. Poll interval / timeout: {cfg.get('face_lock_poll_seconds', 5)}s / {cfg.get('face_lock_timeout_seconds', 3600)}s")
+        print("5. Check balance")
+        print("6. Show active job(s)")
+        print("7. Submit job")
+        print("8. Cancel active job")
         print("0. Back")
         drain_stdin()
-        choice = input("\nChoose: ").strip().lower()
-        if choice in {"0", "q", "b", "back"}:
+        ch = input("\nChoose: ").strip().lower()
+        if ch in {"0", "q", "b", "back"}:
+            save_config(cfg)
+            reset_terminal()
+            drain_stdin()
             return
-        if choice == "1":
-            api_key = getpass.getpass("Provider API key (blank to clear): ").strip()
-            last_status, checked_at, balances = "Not checked", "", {}
-        elif choice == "2":
-            if not api_key:
-                print(col("Set the provider API key first.", YELLOW))
+        elif ch == "1":
+            cfg["face_lock_enabled"] = not cfg.get("face_lock_enabled", False)
+            save_config(cfg)
+            state = cfg["face_lock_enabled"]
+            print(col(f"Face Lock {'enabled' if state else 'disabled'}", GREEN if state else RED))
+            pause()
+        elif ch == "2":
+            cur = _face_lock_endpoint(cfg)
+            url = input(f"Provider base URL [{cur}]\n  (e.g. https://zeropoint.to/api/faceunlock-api): ").strip()
+            if url:
+                if "://" not in url:
+                    url = "https://" + url
+                url = url.rstrip("/")
+                for marker in ("/submit", "/balance", "/active", "/status/", "/cancel/", "/download/"):
+                    idx = url.find(marker)
+                    if idx > 0:
+                        url = url[:idx]
+                        break
+                cfg["face_lock_endpoint"] = url
+                cfg["face_lock_provider"] = "auto"
+                save_config(cfg)
+                print(col(f"Endpoint set: {url}", GREEN))
+            key_in = input("API key (visible, saved to config): ").strip()
+            if key_in:
+                cfg["face_lock_api_key"] = key_in
+                save_config(cfg)
+                print(col(f"API key set: {mask_secret(key_in)}", GREEN))
+            pause()
+        elif ch == "3":
+            cfg["face_lock_priority"] = not cfg.get("face_lock_priority", False)
+            save_config(cfg)
+            state = cfg["face_lock_priority"]
+            print(col(f"Priority queue {'ON (2x pricing)' if state else 'OFF'}", YELLOW if state else GREEN))
+            pause()
+        elif ch == "4":
+            try:
+                pi = int(input(f"Poll interval seconds [{cfg.get('face_lock_poll_seconds', 5)}]: ").strip() or cfg.get("face_lock_poll_seconds", 5))
+                to = int(input(f"Poll timeout seconds [{cfg.get('face_lock_timeout_seconds', 3600)}]: ").strip() or cfg.get("face_lock_timeout_seconds", 3600))
+                cfg["face_lock_poll_seconds"] = max(2, pi)
+                cfg["face_lock_timeout_seconds"] = max(60, to)
+                save_config(cfg)
+                print(col("Poll settings saved.", GREEN))
+            except Exception:
+                print(col("Invalid number.", RED))
+            pause()
+        elif ch == "5":
+            if not has_key:
+                print(col("Set the API key first (option 2).", YELLOW))
                 pause()
                 continue
-            last_status, balances = _face_lock_provider_balance(api_key)
-            checked_at = datetime.now().strftime("%d/%m %H:%M:%S")
-        else:
-            print(col("Invalid choice.", YELLOW))
+            ok, code, data = _face_lock_call(cfg, "GET", "/balance", timeout=15)
+            if not ok:
+                print(col(f"Balance check failed: {data}", RED))
+            else:
+                print(col("Balance endpoint reachable", GREEN))
+                for field in ("balance", "pending", "reserved", "effective"):
+                    v = data.get(field) if isinstance(data, dict) else None
+                    if type(v) in (int, float):
+                        print(f"  {field.title()}: ${v:.2f}")
             pause()
+        elif ch == "6":
+            if not has_key:
+                print(col("Set the API key first (option 2).", YELLOW))
+                pause()
+                continue
+            ok, code, data = _face_lock_call(cfg, "GET", "/active", timeout=15)
+            if not ok:
+                print(col(f"Failed to list active jobs: {data}", RED))
+                pause()
+                continue
+            jobs = data.get("jobs", []) if isinstance(data, dict) else []
+            if not jobs:
+                print(col("No active jobs.", DIM))
+                pause()
+                continue
+            for i, job in enumerate(jobs, 1):
+                print(f"  {i}. {str(job.get('job_id', ''))[:8]}… [{job.get('status', '?')}] {job.get('processed', 0)}/{job.get('total_accounts', 0)} — {job.get('successful', 0)} unlocked, {job.get('failed', 0)} failed")
+            sel = input("Poll which job? (blank to skip): ").strip()
+            if sel:
+                try:
+                    job_id = jobs[int(sel) - 1].get("job_id", "")
+                    if job_id:
+                        _face_lock_poll_job(cfg, job_id)
+                except Exception:
+                    print(col("Invalid selection.", RED))
+            pause()
+        elif ch == "7":
+            if not has_key:
+                print(col("Set the API key first (option 2).", YELLOW))
+                pause()
+                continue
+            print("Account source:")
+            print("1. From package(s) (fresh DB cookies)")
+            print("2. Paste accounts (one per line, blank line to end)")
+            src = input("Choose: ").strip()
+            accounts = []
+            if src == "1":
+                selected = choose_packages_common(cfg, "FACE LOCK: SELECT PACKAGE(S)", multi=True, installed_only=True, include_discovered=True)
+                if not selected:
+                    continue
+                for pkg in selected:
+                    cookie, source, note = solver_cookie_for_package(pkg, cfg)
+                    if cookie and "_|WARNING" in cookie:
+                        accounts.append(cookie)
+                    else:
+                        print(col(f"  Skip {pkg}: no valid cookie", YELLOW))
+            elif src == "2":
+                print(col("Paste accounts (cookie-only or user:pass:cookie), blank line to finish.", DIM))
+                while True:
+                    try:
+                        line = input()
+                    except EOFError:
+                        break
+                    if not line.strip():
+                        break
+                    accounts.append(line.strip())
+            else:
+                continue
+            if not accounts:
+                print(col("No accounts provided.", RED))
+                pause()
+                continue
+            accounts_str = "\n".join(accounts)
+            count = len(accounts)
+            print(col(f"Submitting {count} account(s) ({'priority' if prio else 'standard'})...", YELLOW))
+            ok, code, data = _face_lock_call(cfg, "POST", "/submit", body={"accounts": accounts_str, "priority": prio}, timeout=60)
+            if not ok:
+                _face_lock_report_submit_error(code, data)
+                pause()
+                continue
+            job_id = str(data.get("job_id", "")) if isinstance(data, dict) else ""
+            if not job_id:
+                print(col("Provider did not return a job id.", RED))
+                pause()
+                continue
+            print(col(f"Job submitted: {job_id}", GREEN))
+            print(f"  Total: {data.get('total_accounts', count)} | Free (DB): {data.get('db_accounts_count', 0)} | Paid: {data.get('paid_accounts_count', 0)}")
+            print(f"  Estimated cost: ${data.get('estimated_cost', 0):.2f} | Priority: {data.get('priority', prio)}")
+            cfg["face_lock_last_job_id"] = job_id
+            save_config(cfg)
+            if input("Poll until complete? [Y/n]: ").strip().lower() in {"", "y", "yes"}:
+                _face_lock_poll_job(cfg, job_id)
+            pause()
+        elif ch == "8":
+            if not has_key:
+                print(col("Set the API key first (option 2).", YELLOW))
+                pause()
+                continue
+            ok, code, data = _face_lock_call(cfg, "GET", "/active", timeout=15)
+            if not ok:
+                print(col(f"Failed to list active jobs: {data}", RED))
+                pause()
+                continue
+            jobs = data.get("jobs", []) if isinstance(data, dict) else []
+            if not jobs:
+                print(col("No active job to cancel.", DIM))
+                pause()
+                continue
+            job_id = jobs[0].get("job_id", "")
+            print(f"Active job: {job_id}")
+            if input("Cancel it? [y/N]: ").strip().lower() in {"y", "yes"}:
+                ok, code, resp = _face_lock_call(cfg, "POST", f"/cancel/{job_id}", timeout=30)
+                if ok:
+                    print(col("Job cancelled.", GREEN))
+                else:
+                    print(col(f"Cancel failed: {resp}", RED))
+            pause()
+        else:
+            print("Invalid choice.")
+            time.sleep(1)
+# ===== END V4.81.258 =====
 
 
 def advanced_tools_menu(cfg):
