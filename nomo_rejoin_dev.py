@@ -2412,7 +2412,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.274"
+__version__ = "V4.81.277"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -3309,6 +3309,8 @@ DEFAULT_CONFIG = {
     "rejoin_if_crash": True,
     "ignore_alive_stale_state": True,
 
+    # Market Garden visits are opt-in; EXO/Pandora handles Ascension in Garden.
+    "market_ascension_mode": "off",  # off | restock_only | ready
     "market_bag_slots": 60,
     "market_bag_overrides": {},
     "restock_below": 50,
@@ -8693,6 +8695,7 @@ def read_state(tab):
             "divine_counts": data.get("divine_counts"),
             "garden_coins": data.get("garden_coins"),
             "garden_coin_source": data.get("garden_coin_source"),
+            "garden_upgrade_purchases": data.get("garden_upgrade_purchases"),  # V4.81.276
             "total_rebirths": data.get("total_rebirths"),
             "ascension_cooldown": data.get("ascension_cooldown"),
             "garden_funded": data.get("garden_funded"),
@@ -9043,6 +9046,53 @@ def garden_coin_row(tab, state, completed, cfg=None):
     return (name, coins, 0 if done else target - coins, status,
             format_age(age) if 0 <= age and state.get("ts") else "-",
             state.get("garden_coin_source") or "-")
+
+
+# ===== GARDEN UPGRADE PURCHASE PROGRESS (V4.81.276) =====
+_GARDEN_UPGRADE_PRICES = {
+    "Egg Capacity": 40,
+    "Pet Inventory Capacity": 40,
+    "Pet Inventory Capacity +": 40,
+    "Pet Inventory Capacity ++": 40,
+    "Pet Inventory Capacity Deluxe": 60,
+}
+_GARDEN_UPGRADE_TARGET = 5 * sum(_GARDEN_UPGRADE_PRICES.values())
+
+
+def _garden_upgrades(state):
+    """Actual lifetime purchases, not coins earned or wallet balance."""
+    raw = (state or {}).get("garden_upgrade_purchases")
+    if not isinstance(raw, dict):
+        return None
+    if any(type(raw.get(key)) is not int or not 0 <= raw[key] <= 5
+           for key in _GARDEN_UPGRADE_PRICES):
+        return None
+    spent = sum(raw[key] * price for key, price in _GARDEN_UPGRADE_PRICES.items())
+    left = _GARDEN_UPGRADE_TARGET - spent
+    balance = (state or {}).get("garden_coins")
+    return {
+        "spent": spent, "left": left, "done": left == 0,
+        "egg": raw["Egg Capacity"],
+        "pet": sum(raw[key] for key in _GARDEN_UPGRADE_PRICES if key != "Egg Capacity"),
+        "deluxe": raw["Pet Inventory Capacity Deluxe"],
+        "pet_slots": 10 * sum(raw[key] for key in list(_GARDEN_UPGRADE_PRICES)[1:4])
+                     + 5 * raw["Pet Inventory Capacity Deluxe"],
+        "shop_ready": left > 0 and type(balance) is int and balance >= left,
+        "coins_needed": max(0, left - balance) if type(balance) is int and balance >= 0 else None,
+    }
+
+
+def _garden_upgrade_status(upgrades):
+    if upgrades is None:
+        return "Unknown"
+    if upgrades["done"]:
+        return "Full upgrades"
+    if upgrades["shop_ready"]:
+        return "Shop ready"
+    if upgrades["coins_needed"] is None:
+        return "Wallet unknown"
+    return f'Need {upgrades["coins_needed"]} coins'
+# ===== END V4.81.276 =====
 
 
 def ascension_progress(state):
@@ -10921,11 +10971,27 @@ def garden_coin_tracker(cfg):
         before = completed.copy()
         rows = []
         progress = []
+        upgrade_rows = []  # V4.81.276
         for tab in tabs:
             state, error = read_state(tab)
             name, balance, left, status, age, source = garden_coin_row(tab, state, completed, cfg)
             count, earned, cost = ascension_progress(None if status == "Mismatch" else state)
             timer = garden_cooldown(None if status == "Mismatch" else state, estimate=True)
+            # ===== GARDEN UPGRADE TRACKER (V4.81.276) =====
+            upgrades = _garden_upgrades(state) if status != "Mismatch" and _rotation_identity(tab, state) else None
+            upgrade_status = _garden_upgrade_status(upgrades)
+            if upgrades is not None and not 0 <= state_age_seconds(state) <= 60:
+                upgrade_status = "Last seen: " + upgrade_status
+            upgrade_rows.append([
+                (name, WHITE),
+                (f'{upgrades["egg"]}/5' if upgrades else "-", CYAN),
+                (f'{upgrades["pet"]}/20' if upgrades else "-", CYAN),
+                (f'{upgrades["deluxe"]}/5' if upgrades else "-", CYAN),
+                (f'{upgrades["spent"]}/1100' if upgrades else "-", WHITE),
+                (upgrades["left"] if upgrades else "-", WHITE, True),
+                (upgrade_status, GREEN if upgrades and upgrades["done"] else YELLOW),
+            ])
+            # ===== END V4.81.276 =====
             progress.append([(name, WHITE), (count, CYAN, True), (earned, WHITE, True),
                              (cost, WHITE, True), (timer, GREEN if timer == "Clear" else CYAN)])
             rows.append([(name, WHITE), (balance, CYAN, True), (left, WHITE, True),
@@ -10939,6 +11005,9 @@ def garden_coin_tracker(cfg):
             _protected_json_atomic_write(path, completed)
         draw_table(["Account", progress_mode.title(), "Left", "Status", "Age"], rows, [20, 7, 7, 10, 7], cfg, identities=tabs)
         draw_table(["Account", "Ascends", "Earned", "Est. next", "Cooldown"], progress, [20, 7, 8, 10, 9], cfg)
+        draw_table(["Account", "Egg", "Pet", "Deluxe", "Upgrades", "Left", "Upgrade status"],
+                   upgrade_rows, [20, 5, 6, 6, 10, 5, 27], cfg)
+        print("Upgrades = actual purchases (Deluxe included in Pet). Left = unpurchased coin cost.")
         print("Earned = 10 per ascension. Estimated next cost assumes +1T each time.")
         print("~ = estimated from the last report. ~Clear needs a fresh check.")
         print(f"Done = observed {target} {progress_mode} coins (not verified shop upgrades). Clear = cooldown expired.")
@@ -11038,6 +11107,149 @@ def pet_color(pets, cfg, pkg=""):
     if p >= ready:
         return GREEN
     return YELLOW
+
+
+# ===== MARKET ASCENSION GARDEN VISITS (V4.81.275) =====
+def _market_ascension_mode(cfg):
+    mode = str(cfg.get("market_ascension_mode") or "off").strip().lower()
+    return mode if mode in {"off", "restock_only", "ready"} else "off"
+
+
+def _market_ascension_settings(cfg):
+    clear()
+    banner("MARKET ASCENSION VISITS", cfg)
+    print("Requires a working Garden Auto Ascend setup and fresh v3.19 upgrade-aware counter reports.")
+    print("Full egg + pet upgrades (1,100 coins) stop Ascension visits per account.")
+    print("Enough unspent coins pauses extra Ascension trips; unknown upgrades or wallet defer visits.")
+    print("Existing private restock route is reused; normal restock has priority.")
+    print("A dedicated visit may interrupt selling. No transaction lock is available.")
+    print("Only enable if you authorize the Garden-side Ascension spending.")
+    print("1. Off")
+    print("2. Restock only (wait for Ascension on existing Garden trips)")
+    print("3. Every cooldown (dedicated Garden trip when eligible)")
+    print(f"Current: {_market_ascension_mode(cfg)}")
+    choice = input("Choose [Enter back]: ").strip()
+    modes = {"1": "off", "2": "restock_only", "3": "ready"}
+    if choice not in modes:
+        return
+    if choice != "1" and input("Enable Garden visits? [y/N]: ").strip().lower() != "y":
+        return
+    cfg["market_ascension_mode"] = modes[choice]
+    save_config(cfg)
+
+
+def _market_ascension_plan(tab, state, target, cfg, rt_tab, normal, stamp, *, market_ready=False):
+    """Coordinate one bounded visit with the normal route queue, never fire an in-game action."""
+    mode = _market_ascension_mode(cfg)
+    visit = rt_tab.get("market_ascension_visit")
+    if not isinstance(visit, dict):
+        visit = None
+    uid = _rotation_identity(tab, state)
+    place = str((state or {}).get("place_id") or "")
+    is_market = place == "129954712878723"
+    is_garden = place == "126884695634066"
+    if visit and uid and uid != visit.get("uid"):
+        rt_tab.pop("market_ascension_visit", None)
+        return normal
+    if visit and not uid:
+        # Missing identity cannot authorize a trip or a return.
+        return dict(action="stay", queue_reason="", display_reason="Ascension identity unverified")
+    if not uid or not (is_market or is_garden) or target not in {"market", "restock", "hatcher"}:
+        return normal
+    age = state_age_seconds(state)
+    ts = state.get("ts")
+    if type(ts) is not int or ts <= 0 or ts > stamp or not 0 <= age <= 60 or stamp - ts > 60:
+        return normal if not visit else dict(action="stay", queue_reason="", display_reason="Ascension waiting fresh report")
+    # ===== MARKET UPGRADE GUARD (V4.81.276) =====
+    upgrades = _garden_upgrades(state)
+    upgrade_label = _garden_upgrade_status(upgrades)
+    if upgrades is not None:
+        upgrade_label = f'Upg {upgrades["spent"]}/1100: {upgrade_label}'
+    else:
+        upgrade_label = "Upg unknown: update counter"
+    # ===== END V4.81.276 =====
+    count = state.get("total_rebirths")
+    cooldown = state.get("ascension_cooldown")
+    funded = state.get("garden_funded")
+    ready = type(count) is int and count >= 0 and type(cooldown) is int and cooldown == 0 and funded is True
+    def decision(action, reason, label=None):
+        return dict(action=action, queue_reason=reason, display_reason=label or reason)
+    def finish(reason):
+        # Per-account retry guard stays in runtime across restarts.
+        rt_tab.pop("market_ascension_visit", None)
+        rt_tab["market_ascension_last_result"] = reason
+    if visit:
+        dedicated = visit.get("kind") == "dedicated"
+        if is_market:
+            if not dedicated or visit.get("phase") == "return":
+                finish("returned to Market")
+                return normal
+            if mode == "off" or stamp >= _int_cfg(visit.get("deadline"), 0):
+                finish("Garden arrival not verified")
+                # Actual Market heartbeat is fresh; don't bounce to Market again.
+                rt_tab["target"] = "market"
+                return decision("stay", "", "Ascension Garden arrival not verified; deferred")
+            return decision("stay", "", "Ascension travelling to Garden")
+        if visit.get("phase") == "return":
+            # Return queue may wait or fail. Do not queue a second round trip.
+            if stamp < _int_cfg(visit.get("return_retry_at"), 0):
+                return decision("stay", "", "Ascension return pending")
+            if _int_cfg(visit.get("return_attempts"), 1) >= 2:
+                return decision("stay", "", "Ascension return unverified; manual return needed")
+            visit["return_retry_at"] = stamp + 300
+            visit["return_attempts"] = 2
+            return decision("market", "Ascension return", "Ascension returning to Market")
+        if visit.get("phase") != "garden":
+            visit["phase"] = "garden"
+            visit["deadline"] = stamp + 300
+        completed = (type(count) is int and count > visit.get("count", count)
+                     and type(cooldown) is int and cooldown > 0 and ts >= visit.get("started", stamp))
+        expired = stamp >= _int_cfg(visit.get("deadline"), 0)
+        full = upgrades is not None and upgrades["done"]  # V4.81.276
+        if full or completed or expired or funded is False or mode == "off":
+            reason = ("Full upgrades" if full else "verified Ascension" if completed else "Ascension deferred")
+            if dedicated:
+                visit["phase"] = "return"
+                visit["return_attempts"] = 1
+                visit["return_retry_at"] = stamp + 300
+                rt_tab["market_ascension_last_result"] = reason
+                return decision("market", "Ascension return", reason + "; returning to Market")
+            finish(reason)
+            return normal
+        return decision("stay", "", "Ascension waiting in Garden (max 5m)")
+    # ===== PER-ACCOUNT ASCENSION COMPLETION GUARD (V4.81.276) =====
+    if mode == "off":
+        return normal
+    # Normal restock/return always keeps priority. A missing wallet/purchase
+    # report cannot justify spending or a dedicated trip.
+    blocked = (upgrades is None or upgrades["done"] or upgrades["shop_ready"]
+               or upgrades["coins_needed"] is None)
+    if blocked or not ready:
+        if normal["action"] == "stay":
+            return dict(normal, display_reason=upgrade_label)
+        return normal
+    # ===== END V4.81.276 =====
+    # A failed visit must not repeatedly bounce a healthy account between worlds.
+    previous = rt_tab.get("market_ascension_attempt")
+    if isinstance(previous, dict) and previous.get("uid") == uid and stamp < _int_cfg(previous.get("until"), 0):
+        return normal
+    if is_market and normal["action"] == "restock":
+        return normal  # Restock first; hold in Garden if Ascension still ready.
+    if is_market and (mode != "ready" or target != "market" or normal["action"] != "stay" or not market_ready):
+        return normal
+    if is_garden and target not in {"restock", "hatcher"}:
+        return normal
+    kind = "dedicated" if is_market else "restock"
+    rt_tab["market_ascension_visit"] = {
+        "uid": uid, "kind": kind, "count": count, "started": stamp,
+        "phase": "outbound" if is_market else "garden",
+        "deadline": stamp + (480 if is_market else 300),
+    }
+    rt_tab["market_ascension_attempt"] = {"uid": uid, "until": stamp + 14400}
+    if is_market:
+        return decision("restock", "Ascension Garden visit", "Ascension ready; Garden visit")
+    return decision("stay", "", "Restock + Ascension; waiting in Garden (max 5m)")
+# ===== END V4.81.275 =====
 
 
 def market_pet_route_decision(pets, target, cfg, rt_tab, pkg=""):
@@ -13308,6 +13520,7 @@ def market_only_settings(cfg):
         print("3. Booster pool / manual safe join")
         print("4. Pet bag slots (default and per package)")
         print("5. Manual restock (choose Hatcher / join)")
+        print(f"6. Ascension Garden visits: {_market_ascension_mode(cfg)}")
         print(market_rule_label(cfg))
         print("0. Save/back")
         print(col("Tip: on true/false settings, choose it and press ENTER to toggle.", DIM))
@@ -13319,6 +13532,10 @@ def market_only_settings(cfg):
             save_config(cfg)
             set_color_enabled(cfg)
             return
+
+        if ch == "6":
+            _market_ascension_settings(cfg)
+            continue
 
         if ch == "5":
             manual_restock_menu(cfg)
@@ -25360,24 +25577,53 @@ def _nomo_start_market_rejoin_original(cfg):
                     rt_tab["last_pet_count"] = pets
 
                     route_decision = market_pet_route_decision(pets, target, cfg, rt_tab, pkg)
+                    # ===== MARKET ASCENSION ROUTE INTEGRATION (V4.81.275) =====
+                    ascension_visit_active = bool(rt_tab.get("market_ascension_visit"))
+                    ascension_configured = _market_ascension_mode(cfg) != "off"
+                    if ((ascension_configured or ascension_visit_active)
+                            and core.idle_for(pkg, include_solver=True)
+                            and not manual_login_blocked(rt_tab, cfg, pkg)):
+                        selling_delay, _ = should_delay_hop_for_selling(rt_tab, cfg)
+                        # Follow the established Market runtime and recent-sale guard.
+                        market_ready = (process_status == "ALIVE" and not selling_delay
+                                        and bool(current_market_job)
+                                        and market_runtime_started_for_current_job(user, current_market_job))
+                        route_decision = _market_ascension_plan(
+                            tab, state, target, cfg, rt_tab, route_decision, now(),
+                            market_ready=market_ready,
+                        )
+                        if (rt_tab.get("market_ascension_visit")
+                                or "Ascension" in route_decision["display_reason"]
+                                or route_decision["display_reason"].startswith("Upg ")):
+                            note = route_decision["display_reason"]
+                    elif ascension_visit_active:
+                        # An existing route must finish; never enqueue a competing pet route.
+                        route_decision = dict(action="stay", queue_reason="", display_reason="Ascension route pending")
+                        note = route_decision["display_reason"]
+                    ascension_route = route_decision["queue_reason"] in {"Ascension Garden visit", "Ascension return"}
+                    route_meta = skip_solver_route_metadata()
+                    if ascension_route:
+                        # A discretionary route must not escalate to a hard reopen.
+                        route_meta = dict(route_meta, no_hard_fallback=True)
+                    # ===== END V4.81.275 =====
                     route_action = route_decision["action"]
                     if route_action == "restock":
                         added, _ = core.queue_route_retry(
                             tab, "restock", route_decision["queue_reason"],
-                            metadata=skip_solver_route_metadata(),
+                            metadata=route_meta,
                         )
                         if added:
-                            note = "restock queued"
+                            note = route_decision["display_reason"] if ascension_route else "restock queued"
                             status = "Queued"
                         else:
                             status, note = core.queue_display(pkg, "Queued", "already queued")
                     elif route_action == "market":
                         added, _ = core.queue_route_retry(
                             tab, "market", route_decision["queue_reason"],
-                            metadata=skip_solver_route_metadata(),
+                            metadata=route_meta,
                         )
                         if added:
-                            note = "idle queued" if route_decision["queue_reason"] == "idle no gain" else "market queued"
+                            note = route_decision["display_reason"] if ascension_route else ("idle queued" if route_decision["queue_reason"] == "idle no gain" else "market queued")
                             status = "Queued"
                         else:
                             status, note = core.queue_display(pkg, "Queued", "already queued")
@@ -25387,6 +25633,7 @@ def _nomo_start_market_rejoin_original(cfg):
                         cfg.get("scheduled_hop_enabled", False)
                         and cfg.get("soft_hop_enabled", True)
                         and not core.has(pkg)
+                        and not rt_tab.get("market_ascension_visit")
                         and scheduled_hop_due(rt_tab, cfg)
                     ):
                         delay_needed, delay_left = should_delay_hop_for_selling(rt_tab, cfg)
@@ -25405,6 +25652,7 @@ def _nomo_start_market_rejoin_original(cfg):
                 due_refresh
                 and not rj_handled
                 and not market_runtime_block_market_actions
+                and not rt_tab.get("market_ascension_visit")
                 and not manual_login_blocked(rt_tab, cfg, pkg)
                 and core.idle_for(pkg)
             ):
@@ -36372,7 +36620,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.18 SESSION
+--       v3.19 SESSION + GARDEN UPGRADES
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -36449,7 +36697,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.18-session"
+Config.Version = "v3.19-upgrades"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -37337,6 +37585,30 @@ local function ascensionCount(data)
     return nil
 end
 
+-- ===== GARDEN UPGRADE COUNTER (V4.81.276) =====
+local function gardenUpgradePurchases(data)
+    local stats = type(data) == "table" and data.GardenCoinShopStats
+    local raw = type(stats) == "table" and stats.LifetimePurchases
+    if type(raw) ~= "table" then return nil end
+    local result = {}
+    for _, key in ipairs({
+        "Egg Capacity",
+        "Pet Inventory Capacity",
+        "Pet Inventory Capacity +",
+        "Pet Inventory Capacity ++",
+        "Pet Inventory Capacity Deluxe",
+    }) do
+        local value = raw[key]
+        if value == nil then value = 0 end
+        if type(value) ~= "number" or value < 0 or value > 5 or value % 1 ~= 0 then
+            return nil
+        end
+        result[key] = value
+    end
+    return result
+end
+-- ===== END V4.81.276 =====
+
 local function gardenBalance(data)
     if type(data) ~= "table" then return end
     local function amount(v)
@@ -37389,7 +37661,9 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenFunds(data), gardenBalance(data)
+    local coins, coinSource = gardenBalance(data)
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data),
+        cooldownSeconds(data), gardenFunds(data), coins, coinSource, gardenUpgradePurchases(data)
 end
 
 --========================================================--
@@ -37667,7 +37941,7 @@ end
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details, ascensions, cooldown, funded, coins, coinSource = pcall(function()
+    local okCount, a, b, c, details, ascensions, cooldown, funded, coins, coinSource, upgrades = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -37737,6 +38011,7 @@ local function buildState()
         divine_counts = details,
         garden_coins = coins,
         garden_coin_source = coinSource,
+        garden_upgrade_purchases = upgrades, -- V4.81.276
         total_rebirths = ascensions,
         ascension_cooldown = cooldown,
         garden_funded = funded,
@@ -39459,7 +39734,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            2,
+            3,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -40205,7 +40480,7 @@ def _lua_long_string(text):
 
 
 def pet_counter_autoexec_source():
-    """Build remote -> per-UID last-good -> embedded AutoExec loader.
+    """Build upgrade-aware remote -> per-UID last-good -> embedded AutoExec loader.
 
     V4.81.20 only promotes a remote counter to cache after it compiles and its
     startup chunk returns successfully. Global Arceus workspaces therefore no
@@ -40215,8 +40490,8 @@ def pet_counter_autoexec_source():
     embedded = _lua_long_string(PET_COUNTER_FALLBACK_TEMPLATE)
 
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 2
--- Priority: GitHub latest -> per-UID last-good -> legacy cache -> embedded v3.18
+-- NOMO Pet Counter loader revision 3
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.19
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -40231,6 +40506,7 @@ local function validCounterSource(text)
         and #text > 1000
         and string.find(text, \"NOMO PET COUNTER\", 1, true) ~= nil
         and string.find(text, \"NOMO_PET_COUNTER\", 1, true) ~= nil
+        and string.find(text, \"garden_upgrade_purchases\", 1, true) ~= nil -- V4.81.276
 end
 
 local function ensureCacheFolder()
@@ -40306,7 +40582,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.9\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.19\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
@@ -41364,7 +41640,7 @@ def autoexec_menu(cfg):
         ]
         draw_boxed_menu(rows, cfg)
         print("")
-        print(col("Pet Counter source: GitHub latest -> cache -> embedded stable v3.9 fallback", DIM))
+        print(col("Pet Counter source: upgrade-aware GitHub/cache -> embedded v3.19", DIM))
         choice = read_menu_choice("\nOption: ", valid={"0", "1", "2", "3", "4", "5", "6", "7"})
         if choice is None:
             print(col("Invalid option. Use one of the numbers shown.", RED))
@@ -47906,6 +48182,52 @@ def _setup_yes_no(prompt, default=True):
     return raw in {"y", "yes", "1", "true", "on"}
 
 
+# ===== OPTION 13 MARKET ASCENSION SETUP (V4.81.277) =====
+def _setup_market_ascension_choice(cfg):
+    """Ask once for the device-wide Market route policy, without saving yet."""
+    current = _market_ascension_mode(cfg)
+    modes = {"1": "off", "2": "restock_only", "3": "ready"}
+    labels = {"off": "Off", "restock_only": "Restock only", "ready": "Every cooldown"}
+    clear()
+    banner("SETUP: MARKET ASCENSION", cfg)
+    print("1. Off")
+    print("2. Restock only")
+    print("3. Every cooldown (Garden visit when eligible)")
+    print("0. Cancel setup")
+    print("")
+    print("All Market accounts use the selected policy; each account stops extra visits")
+    print("when all egg and pet upgrades (1,100 coins) are bought.")
+    print("Requires working Garden Auto Ascend and fresh upgrade-aware counter data.")
+    print("Ascension spends Sheckles. Dedicated visits may interrupt selling.")
+    print("Only enable if you authorize Garden-side Ascension spending.")
+    while True:
+        choice = read_menu_choice(
+            f"Select [Enter keeps {labels[current]}]: ",
+            {"0", "1", "2", "3"}, allow_blank=True,
+        )
+        if choice == "0":
+            return None
+        if choice == "":
+            return current
+        if choice in modes:
+            return modes[choice]
+        print(col("Invalid option. Choose 0, 1, 2 or 3.", YELLOW))
+
+
+def _setup_save_market_ascension(role, choice, cfg):
+    """Do not alter the saved Market policy while setting up another role."""
+    if role != "market":
+        return cfg, True
+    if choice not in {"off", "restock_only", "ready"}:
+        return cfg, False
+    fresh = load_config()
+    fresh["market_ascension_mode"] = choice
+    save_config(fresh)
+    verified = load_config()
+    return verified, verified.get("market_ascension_mode") == choice
+# ===== END V4.81.277 =====
+
+
 def _setup_secret(prompt="NOMO secret"): 
     try:
         value = getpass.getpass(prompt + ": ")
@@ -49400,6 +49722,15 @@ def new_redfinger_setup_wizard(cfg=None):
         pause()
         return
 
+    # ===== OPTION 13 MARKET ASCENSION SELECTION (V4.81.277) =====
+    market_ascension_choice = None
+    if role == "market":
+        market_ascension_choice = _setup_market_ascension_choice(cfg)
+        if market_ascension_choice is None:
+            print(col("Setup cancelled.", YELLOW))
+            return
+    # ===== END V4.81.277 =====
+
     if ascension:
         print("Selected: " + ", ".join(selected))
         print("Only these clones will be enabled. Reporting stays off.")
@@ -49803,6 +50134,11 @@ def new_redfinger_setup_wizard(cfg=None):
         selected,
         cfg,
     )
+    # ===== OPTION 13 MARKET ASCENSION PERSISTENCE (V4.81.277) =====
+    cfg, market_ascension_saved = _setup_save_market_ascension(
+        role, market_ascension_choice, cfg,
+    )
+    # ===== END V4.81.277 =====
     final_active_mode = active_rejoin_mode(cfg)
 
     clear()
@@ -49814,6 +50150,20 @@ def new_redfinger_setup_wizard(cfg=None):
         f"{col(active_mode_label(cfg), mode_color)} "
         f"({'VERIFIED' if mode_color == GREEN else 'FAILED'})"
     )
+    # ===== OPTION 13 MARKET ASCENSION SUMMARY (V4.81.277) =====
+    if role == "market":
+        ascension_labels = {"off": "Off", "restock_only": "Restock only", "ready": "Every cooldown"}
+        actual_ascension = _market_ascension_mode(cfg)
+        print(f"Market Ascension: {col(ascension_labels[actual_ascension], GREEN if market_ascension_saved else RED)} "
+              f"({'SAVED' if market_ascension_saved else 'SAVE FAILED'})")
+        if actual_ascension != "off":
+            counter_ok_packages = {pkg for pkg, ok, _ in counter_results if ok}
+            missing_counters = set(selected) - counter_ok_packages
+            if missing_counters:
+                print(col("Upgrade counter install unverified: " + ", ".join(sorted(missing_counters)), YELLOW))
+            print("Per-account goal: full egg + pet upgrades (1,100 coins).")
+            print("Garden Auto Ascend and fresh counter data still required.")
+    # ===== END V4.81.277 =====
     solver_ready = bool(
         cfg.get("solver_enabled", False)
         and str(cfg.get("solver_endpoint", "") or "").strip()
