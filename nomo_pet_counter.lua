@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.21 SESSION + FULL PET REGISTRY
+--       v3.22 SESSION + FULL PET REGISTRY
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.21-pet-registry"
+Config.Version = "v3.22-pet-registry"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -1344,7 +1344,7 @@ local function gameSessionSignal()
     return "unknown"
 end
 
--- V3.21: snapshot only catalogue metadata in the normal Garden.
+-- V3.22: start catalogue collection immediately in the normal Garden.
 -- Runs separately from the heartbeat, does not copy game assets/descriptions.
 local registryReady, registryVersion = false, nil
 local function collectRegistry()
@@ -1491,6 +1491,7 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        pet_registry_fast_start = true, -- V4.81.280 loader capability
         pet_registry_ready = registryReady,
         pet_registry_game_version = registryVersion,
         pet_catalog_schema = 1,
@@ -1605,6 +1606,7 @@ local lastLoginChallenge = nil
 local lastPetCount = nil
 local lastEggTotal = nil
 local lastLoadingSignature = nil
+local lastRegistryReady = nil
 
 local function rejoinServer()
     pcall(writeState)
@@ -1645,12 +1647,13 @@ task.spawn(runLoadingEdgeClicks)
 -- Read catalogue once per Garden session, with bounded retries if still loading.
 task.spawn(function()
     if tonumber(game.PlaceId) ~= 126884695634066 then return end
-    task.wait(15)
-    for attempt = 1, 3 do
+    -- Try immediately, then retry while the replicated modules are arriving.
+    -- Never wait in the heartbeat or extend a rotation visit.
+    for _, delay in ipairs({0, 2, 5, 15, 60, 60}) do
+        if delay > 0 then task.wait(delay) end
         if not Config.Enabled or Config.Stop then return end
         local ok, ready = pcall(collectRegistry)
         if ok and ready then return end
-        if attempt < 3 then task.wait(60) end
     end
 end)
 
@@ -1664,6 +1667,12 @@ task.spawn(function()
             local state = buildState()
 
             local shouldWrite = false
+
+            -- Immediately advertise a completed catalogue on the next scan.
+            if state.pet_registry_ready ~= lastRegistryReady then
+                shouldWrite = true
+                lastRegistryReady = state.pet_registry_ready
+            end
 
             -- Write on disconnect state change (fast kick detection).
             if state.disconnected ~= lastDisconnected then

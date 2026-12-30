@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# NOMO REJOIN
+# V4.81.281 — restore provider completion reporting; preserve verified account restrictions.
+# V4.81.280 — early Garden catalogue, updater header, Face Lock polling crash fix.
 # V4.81.279 — full pet registry snapshot; isolated catalogue metadata sync.
 # V4.81.278 — additive observed pet catalogue; background device-level Cloudflare sync.
 # V4.81.258 — Advanced 3: Face Lock now submits to ZeroPoint (submit/status/active/cancel/balance/download); API key persisted.
@@ -2414,7 +2417,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.279"
+__version__ = "V4.81.281"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -27937,14 +27940,21 @@ _PET_REGISTRY_QUEUE = {}
 _PET_REGISTRY_DONE = set()
 
 def _pet_registry_queue(path, data, age):
-    if (data.get("pet_registry_ready") is not True or not 0 <= age <= 180
-            or data.get("disconnected") or data.get("login_challenge")
+    # V4.81.280: a short Garden visit may end before the next counter heartbeat.
+    # Queue the sibling catalogue file even while the new counter is collecting.
+    # Background validation and version ranking still protect the stored snapshot.
+    if (not 0 <= age <= 180 or data.get("disconnected") or data.get("login_challenge")
             or str(data.get("place_id")) != "126884695634066"):
         return
     version = data.get("pet_registry_game_version")
-    if type(version) is not int or version < 0:
+    if data.get("pet_registry_ready") is True:
+        if type(version) is not int or version < 0:
+            return
+    elif data.get("pet_registry_fast_start") is True:
+        version = None
+    else:
         return
-    # Each path/version is read once; changed sessions may supply an updated file.
+    # A ready marker with an actual version gets a separate queue key.
     key = (str(path), str(data.get("job_id") or ""), version)
     with _PET_CATALOG_LOCK:
         if key not in _PET_REGISTRY_DONE and len(_PET_REGISTRY_QUEUE) < 128:
@@ -28006,7 +28016,7 @@ def _pet_registry_sync_step(cfg, base, usable, state):
             if path.stat().st_size > 2_000_000:
                 continue
             candidate = _pet_registry_normalize(_read_state_json_stable(path))
-            if candidate is None or candidate["game_version"] != key[2]:
+            if candidate is None or (key[2] is not None and candidate["game_version"] != key[2]):
                 continue
             if _pet_registry_rank(candidate) >= _pet_registry_rank(snapshot):
                 snapshot = candidate
@@ -36841,7 +36851,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.21 SESSION + FULL PET REGISTRY
+--       v3.22 SESSION + FULL PET REGISTRY
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -36918,7 +36928,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.21-pet-registry"
+Config.Version = "v3.22-pet-registry"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -38185,7 +38195,7 @@ local function gameSessionSignal()
     return "unknown"
 end
 
--- V3.21: snapshot only catalogue metadata in the normal Garden.
+-- V3.22: start catalogue collection immediately in the normal Garden.
 -- Runs separately from the heartbeat, does not copy game assets/descriptions.
 local registryReady, registryVersion = false, nil
 local function collectRegistry()
@@ -38332,6 +38342,7 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        pet_registry_fast_start = true, -- V4.81.280 loader capability
         pet_registry_ready = registryReady,
         pet_registry_game_version = registryVersion,
         pet_catalog_schema = 1,
@@ -38446,6 +38457,7 @@ local lastLoginChallenge = nil
 local lastPetCount = nil
 local lastEggTotal = nil
 local lastLoadingSignature = nil
+local lastRegistryReady = nil
 
 local function rejoinServer()
     pcall(writeState)
@@ -38486,12 +38498,13 @@ task.spawn(runLoadingEdgeClicks)
 -- Read catalogue once per Garden session, with bounded retries if still loading.
 task.spawn(function()
     if tonumber(game.PlaceId) ~= 126884695634066 then return end
-    task.wait(15)
-    for attempt = 1, 3 do
+    -- Try immediately, then retry while the replicated modules are arriving.
+    -- Never wait in the heartbeat or extend a rotation visit.
+    for _, delay in ipairs({0, 2, 5, 15, 60, 60}) do
+        if delay > 0 then task.wait(delay) end
         if not Config.Enabled or Config.Stop then return end
         local ok, ready = pcall(collectRegistry)
         if ok and ready then return end
-        if attempt < 3 then task.wait(60) end
     end
 end)
 
@@ -38505,6 +38518,12 @@ task.spawn(function()
             local state = buildState()
 
             local shouldWrite = false
+
+            -- Immediately advertise a completed catalogue on the next scan.
+            if state.pet_registry_ready ~= lastRegistryReady then
+                shouldWrite = true
+                lastRegistryReady = state.pet_registry_ready
+            end
 
             -- Write on disconnect state change (fast kick detection).
             if state.disconnected ~= lastDisconnected then
@@ -40074,7 +40093,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            5,
+            6,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -40830,8 +40849,8 @@ def pet_counter_autoexec_source():
     embedded = _lua_long_string(PET_COUNTER_FALLBACK_TEMPLATE)
 
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 5
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.21
+-- NOMO Pet Counter loader revision 6
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.22
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -40848,6 +40867,7 @@ local function validCounterSource(text)
         and string.find(text, \"NOMO_PET_COUNTER\", 1, true) ~= nil
         and string.find(text, \"garden_upgrade_purchases\", 1, true) ~= nil -- V4.81.276
         and string.find(text, \"pet_registry_ready\", 1, true) ~= nil -- V4.81.279
+        and string.find(text, \"pet_registry_fast_start\", 1, true) ~= nil -- V4.81.280
 end
 
 local function ensureCacheFolder()
@@ -57604,6 +57624,96 @@ def _face_lock_download_results(cfg, job_id, files):
             print(col(f"  Failed {filename}: {e}", RED))
 
 
+# ===== FACE LOCK COMPLETION REPORT (V4.81.281) =====
+def _face_lock_collect_outcomes(logs, observed):
+    """Collect only noncredential account identifiers and provider outcomes."""
+    if not isinstance(logs, list):
+        return
+    for entry in logs:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("username") or "").strip()
+        # Roblox usernames cannot contain credentials, spaces or path separators.
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", name):
+            continue
+        status = str(entry.get("status") or "").strip().lower()
+        msg = str(entry.get("message") or "").strip().lower()
+        if status == "success":
+            outcome = "provider_success"
+        elif status in {"error", "failed", "failure"}:
+            if "cookie" in msg and ("invalid" in msg or "expired" in msg):
+                outcome = "cookie_error"
+            elif "face verification failed" in msg:
+                outcome = "verification_failed"
+            else:
+                outcome = "other_error"
+        else:
+            continue
+        key = name.casefold()
+        if key in observed and observed[key]["outcome"] != outcome:
+            outcome = "conflicting_results"
+        if len(observed) < 100000 or key in observed:
+            observed[key] = {"username": name, "outcome": outcome}
+
+
+def _face_lock_apply_success_results(cfg, job_id, data, observed=None):
+    """Record provider outcomes; leave live account verification authoritative."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(job_id or "")):
+        return 0
+    if not isinstance(data, dict) or data.get("status") != "completed":
+        return 0
+    if data.get("job_id") and str(data["job_id"]) != str(job_id):
+        print(col("Completion report ignored: returned job ID does not match.", YELLOW))
+        return 0
+    results = dict(observed or {})
+    _face_lock_collect_outcomes(data.get("terminal_logs"), results)
+    configured = {}
+    for tab in cfg.get("tabs", []):
+        if not isinstance(tab, dict):
+            continue
+        name = str(tab.get("user_name") or tab.get("username") or "").strip().casefold()
+        pkg = str(tab.get("package") or "").strip()
+        if name and pkg:
+            configured.setdefault(name, []).append(pkg)
+    rows = []
+    counts = {}
+    for key, result in sorted(results.items()):
+        outcome = result["outcome"]
+        matches = configured.get(key, [])
+        rows.append({"username": result["username"], "provider_outcome": outcome,
+                     "configured_matches": len(matches), "account_verified": False})
+        counts[outcome] = counts.get(outcome, 0) + 1
+    def nonnegative_int(value):
+        return value if type(value) is int and value >= 0 else None
+    provider_counts = {key: nonnegative_int(data.get(key)) for key in
+                       ("total_accounts", "processed", "successful", "failed", "other_failed")}
+    reported_success = counts.get("provider_success", 0)
+    matched = sum(row["configured_matches"] == 1 and row["provider_outcome"] == "provider_success"
+                  for row in rows)
+    summary = {"job_id": str(job_id), "status": "completed",
+               "provider_counts": provider_counts, "observed_counts": counts,
+               "accounts": rows, "account_status_updated": False}
+    try:
+        base = Path(BASE_DIR) / "face_lock_results" / str(job_id)
+        base.mkdir(parents=True, exist_ok=True)
+        # No passwords, session cookies, raw messages, or account hold changes.
+        path = base / "account_results_summary.json"
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, path)
+        print(col(f"Completion report saved: {path.name}", GREEN))
+    except Exception as exc:
+        print(col(f"Could not save completion report: {type(exc).__name__}", YELLOW))
+    print(col(f"Provider success: {reported_success} named / {matched} uniquely matched configured accounts.", DIM))
+    print(col(f"Named failed/uncertain: {len(rows) - reported_success}; "
+              "account verification remains independent.", DIM))
+    if (provider_counts["total_accounts"] is not None
+            and len(rows) != provider_counts["total_accounts"]):
+        print(col("Some account-level outcomes may be missing or duplicated in provider logs.", YELLOW))
+    return matched
+# ===== END FACE LOCK COMPLETION REPORT (V4.81.281) =====
+
+
 def _face_lock_poll_job(cfg, job_id, pre_balance=None, pre_effective=None):
     import time
     import re
@@ -57613,6 +57723,7 @@ def _face_lock_poll_job(cfg, job_id, pre_balance=None, pre_effective=None):
     interval = max(2, int(cfg.get("face_lock_poll_seconds", 5)))
     timeout = max(60, int(cfg.get("face_lock_timeout_seconds", 3600)))
     printed_logs = 0
+    observed_outcomes = {}
     start = time.time()
     while True:
         ok, code, data = _face_lock_call(cfg, "GET", f"/status/{job_id}", timeout=30)
@@ -57634,6 +57745,7 @@ def _face_lock_poll_job(cfg, job_id, pre_balance=None, pre_effective=None):
         other = int(data.get("other_failed", 0) or 0)
         print(f"  [{status}] {processed}/{total} — {succ} unlocked, {fail} failed, {other} other")
         logs = data.get("terminal_logs", []) or []
+        _face_lock_collect_outcomes(logs, observed_outcomes)
         for entry in logs[printed_logs:]:
             if entry.get("username"):
                 sym = "+" if entry.get("status") == "success" else "-"
@@ -57665,8 +57777,10 @@ def _face_lock_poll_job(cfg, job_id, pre_balance=None, pre_effective=None):
                         if abs(diff) < 0.005:
                             diff = 0.0
                         print(col(f"  Actual charged (from effective): ${diff:.2f}", GREEN if diff == 0 else YELLOW))
-            if status == "completed" and data.get("result_files"):
-                _face_lock_download_results(cfg, job_id, data["result_files"])
+            if status == "completed":
+                if data.get("result_files"):
+                    _face_lock_download_results(cfg, job_id, data["result_files"])
+                _face_lock_apply_success_results(cfg, job_id, data, observed_outcomes)
             return status
         if time.time() - start > timeout:
             print(col(f"Polling timeout after {timeout}s (job still {status}).", YELLOW))
@@ -57792,7 +57906,6 @@ def face_lock_menu(cfg):
                     job_id = jobs[int(sel) - 1].get("job_id", "")
                     if job_id:
                         _face_lock_poll_job(cfg, job_id)
-                        _face_lock_apply_success_results(cfg, job_id)
                 except Exception:
                     print(col("Invalid selection.", RED))
             pause()
@@ -57864,7 +57977,6 @@ def face_lock_menu(cfg):
             save_config(cfg)
             if input("Poll until complete? [Y/n]: ").strip().lower() in {"", "y", "yes"}:
                 _face_lock_poll_job(cfg, job_id, pre_balance=pre_balance, pre_effective=pre_effective)
-                _face_lock_apply_success_results(cfg, job_id)
             pause()
         elif ch == "8":
             if not has_key:
