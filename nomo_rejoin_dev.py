@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# V4.81.279 — full pet registry snapshot; isolated catalogue metadata sync.
+# V4.81.278 — additive observed pet catalogue; background device-level Cloudflare sync.
 # V4.81.258 — Advanced 3: Face Lock now submits to ZeroPoint (submit/status/active/cancel/balance/download); API key persisted.
 # V4.81.257 — Advanced 3: replace saved account table with read-only provider diagnostics.
 # V4.81.256 — Advanced 3: dedicated manual Face Lock status menu; shift old 3–13 to 4–14.
@@ -2412,7 +2414,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.277"
+__version__ = "V4.81.279"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8666,6 +8668,12 @@ def read_state(tab):
         pet_count = int(data.get("pet_count", 0))
         state_ts = int(data.get("ts", 0))
         age = now() - state_ts if state_ts > 0 else 999999
+        # V4.81.278: catalogue only; failures must not affect state/health.
+        try:
+            _pet_catalog_observe(data, age)
+            _pet_registry_queue(path, data, age)
+        except Exception:
+            pass
 
         private_keys = [
             "private_server_id", "privateServerId", "PrivateServerId",
@@ -27885,6 +27893,219 @@ def cloudflare_request(cfg, method, path, payload=None):
         return None, str(e)
 
 
+# ===== PET CATALOGUE SYNC (V4.81.278) =====
+# Collect only a set of species; no usernames, IDs, inventory quantities or weights.
+_PET_CATALOG_FILE = BASE_DIR / "pet_catalog_sync_v1.json"
+_PET_CATALOG_LOCK = threading.Lock()
+_PET_CATALOG_PENDING = set()
+_PET_CATALOG_KNOWN = set()
+_PET_CATALOG_STARTED = False
+
+def _pet_catalog_name(raw):
+    if not isinstance(raw, str):
+        return None
+    name = " ".join(raw.split())
+    if not 2 <= len(name) <= 100 or not name[0].isalnum():
+        return None
+    if any(not (c.isalnum() or c in " .’'()&-") for c in name):
+        return None
+    if name.casefold() in {"pet", "pets", "none", "unknown", "name", "rarity"}:
+        return None
+    return name
+
+def _pet_catalog_observe(data, age):
+    if (data.get("pet_catalog_schema") != 1 or not 0 <= age <= 180
+            or data.get("disconnected") or data.get("login_challenge")
+            or str(data.get("place_id")) not in {"126884695634066", "129954712878723"}):
+        return
+    names = data.get("pet_catalog")
+    if not isinstance(names, list) or len(names) > 5000:
+        return
+    # Thread never takes this lock during network/disk work.
+    with _PET_CATALOG_LOCK:
+        for raw in names:
+            name = _pet_catalog_name(raw)
+            if name is not None and name not in _PET_CATALOG_KNOWN:
+                if len(_PET_CATALOG_KNOWN) >= 10000:
+                    break
+                _PET_CATALOG_PENDING.add(name)
+                _PET_CATALOG_KNOWN.add(name)
+
+# ===== FULL PET REGISTRY (V4.81.279) =====
+_PET_REGISTRY_FILE = BASE_DIR / "pet_registry_sync_v2.json"
+_PET_REGISTRY_QUEUE = {}
+_PET_REGISTRY_DONE = set()
+
+def _pet_registry_queue(path, data, age):
+    if (data.get("pet_registry_ready") is not True or not 0 <= age <= 180
+            or data.get("disconnected") or data.get("login_challenge")
+            or str(data.get("place_id")) != "126884695634066"):
+        return
+    version = data.get("pet_registry_game_version")
+    if type(version) is not int or version < 0:
+        return
+    # Each path/version is read once; changed sessions may supply an updated file.
+    key = (str(path), str(data.get("job_id") or ""), version)
+    with _PET_CATALOG_LOCK:
+        if key not in _PET_REGISTRY_DONE and len(_PET_REGISTRY_QUEUE) < 128:
+            _PET_REGISTRY_QUEUE[key] = Path(str(path) + ".pet_registry.json")
+
+def _pet_registry_normalize(raw):
+    if not isinstance(raw, dict) or raw.get("version") != 2:
+        return None
+    v = raw.get("game_version")
+    pets, eggs, mutations = (raw.get(k) for k in ("pets", "eggs", "mutations"))
+    if (type(v) is not int or v < 0 or not isinstance(pets,list) or not 100 <= len(pets) <= 5000
+            or not isinstance(eggs,list) or not 1 <= len(eggs) <= 1000
+            or not isinstance(mutations,list) or not 1 <= len(mutations) <= 1000):
+        return None
+    def names(items):
+        return sorted({name for x in items if (name := _pet_catalog_name(x))})
+    egg_names, mutation_names = names(eggs), names(mutations)
+    # Normal is a valid neutral registry entry, not a mutation prefix.
+    if "Normal" in mutations and "Normal" not in mutation_names:
+        mutation_names.append("Normal")
+        mutation_names.sort()
+    if not egg_names or not mutation_names:
+        return None
+    egg_set = set(egg_names)
+    rows = {}
+    for p in pets:
+        if not isinstance(p,dict):
+            return None
+        name = _pet_catalog_name(p.get("name"))
+        rarity = p.get("rarity")
+        if not name or rarity not in {"Common","Uncommon","Rare","Legendary","Mythical","Divine","Prismatic"}:
+            return None
+        source = p.get("eggs")
+        if not isinstance(source,list) or len(source)>1000:
+            return None
+        key = name.casefold()
+        if key in rows:
+            return None
+        rows[key] = {"name":name,"rarity":rarity,"eggs":sorted(set(names(source)) & egg_set)}
+    total = raw.get("total_pet_entries")
+    if type(total) is not int or total < len(rows) or total > 10000:
+        return None
+    return {"version":2,"game_version":v,"pets":sorted(rows.values(),key=lambda p:p["name"]),
+            "eggs":egg_names,"mutations":mutation_names,"total_pet_entries":total,
+            "mapped_pets":sum(bool(p["eggs"]) for p in rows.values())}
+
+def _pet_registry_rank(snapshot):
+    return (snapshot["game_version"], len(snapshot["pets"]), snapshot["mapped_pets"],
+            len(snapshot["eggs"]),len(snapshot["mutations"])) if snapshot else (-1,0,0,0,0)
+
+def _pet_registry_sync_step(cfg, base, usable, state):
+    # Run only off the health loop, preserve previous valid snapshot if parsing fails.
+    with _PET_CATALOG_LOCK:
+        jobs = list(_PET_REGISTRY_QUEUE.items())
+        _PET_REGISTRY_QUEUE.clear()
+    snapshot = state.get("snapshot")
+    for key, path in jobs:
+        try:
+            if path.stat().st_size > 2_000_000:
+                continue
+            candidate = _pet_registry_normalize(_read_state_json_stable(path))
+            if candidate is None or candidate["game_version"] != key[2]:
+                continue
+            if _pet_registry_rank(candidate) >= _pet_registry_rank(snapshot):
+                snapshot = candidate
+            with _PET_CATALOG_LOCK:
+                if len(_PET_REGISTRY_DONE) >= 2048:
+                    _PET_REGISTRY_DONE.clear()
+                _PET_REGISTRY_DONE.add(key)
+        except Exception:
+            continue
+    if not snapshot:
+        return
+    digest = hashlib.sha256(json.dumps(snapshot,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+    previous = state.get("digest")
+    if digest != previous:
+        state.update(snapshot=snapshot,digest=digest)
+        save_json(_PET_REGISTRY_FILE, {k:v for k,v in state.items() if k!="next_try"})
+    if not usable or (state.get("sent_digest")==digest and state.get("destination")==base):
+        return
+    if time.monotonic() < state.get("next_try",0):
+        return
+    result, err = cloudflare_request(cfg,"POST","/pet-catalog/registry",snapshot)
+    if not err and isinstance(result,dict) and result.get("ok") is True:
+        state.update(sent_digest=digest,destination=base,next_try=0)
+        save_json(_PET_REGISTRY_FILE, {k:v for k,v in state.items() if k!="next_try"})
+    else:
+        state["next_try"] = time.monotonic()+3600
+# ===== END FULL PET REGISTRY =====
+
+
+
+def _pet_catalog_sync_loop():
+    # device-level durable outbox; acknowledgement is endpoint-specific
+    saved = load_json(_PET_CATALOG_FILE, {})
+    if not isinstance(saved, dict):
+        saved = {}
+    def load_names(key):
+        raw = saved.get(key)
+        return {n for x in raw[:10000] if (n := _pet_catalog_name(x))} if isinstance(raw, list) else set()
+    all_names = load_names("names")
+    sent = load_names("sent") & all_names
+    dest = str(saved.get("destination", ""))
+    next_try = 0
+    registry_state = load_json(_PET_REGISTRY_FILE,{})
+    if not isinstance(registry_state,dict):
+        registry_state = {}
+    registry_state["snapshot"] = _pet_registry_normalize(registry_state.get("snapshot"))
+    while True:
+        try:
+            with _PET_CATALOG_LOCK:
+                all_names.update(_PET_CATALOG_PENDING)
+                _PET_CATALOG_PENDING.clear()
+                _PET_CATALOG_KNOWN.update(all_names)
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            # The Hatcher/Booster may have its own backend on older installs.
+            if backend_provider(cfg) != "cloudflare" or is_placeholder_value(cfg.get("cloudflare_secret")):
+                cfg = load_json(HATCHER_CONFIG_FILE, DEFAULT_HATCHER_CONFIG)
+            base = cloudflare_base_url(cfg)
+            usable = (backend_provider(cfg) == "cloudflare" and base.startswith("https://")
+                      and not is_placeholder_value(cfg.get("cloudflare_secret")))
+            if usable and dest != base:
+                dest, sent, next_try = base, set(), 0
+            def persist():
+                save_json(_PET_CATALOG_FILE, {"names": sorted(all_names), "sent": sorted(sent), "destination": dest})
+            try:
+                _pet_registry_sync_step(cfg,base,usable,registry_state)
+            except Exception:
+                pass
+            pending = sorted(all_names - sent)
+            # Persist even offline, and never acknowledge before Worker confirmation.
+            current = {"names": sorted(all_names), "sent": sorted(sent), "destination": dest}
+            if current != saved:
+                persist()
+                saved = current
+            if usable and pending and time.monotonic() >= next_try:
+                batch = pending[:200]
+                data, err = cloudflare_request(cfg, "POST", "/pet-catalog/v1",
+                                               {"version": 1, "pets": [{"name": n} for n in batch]})
+                if not err and isinstance(data, dict) and data.get("ok") is True and data.get("accepted") == len(batch):
+                    sent.update(batch)
+                    persist()
+                    saved = {"names": sorted(all_names), "sent": sorted(sent), "destination": dest}
+                    next_try = time.monotonic() + 60
+                else:
+                    next_try = time.monotonic() + 3600
+        except Exception:
+            next_try = time.monotonic() + 3600
+        time.sleep(60)
+
+def _pet_catalog_start():
+    global _PET_CATALOG_STARTED
+    with _PET_CATALOG_LOCK:
+        if _PET_CATALOG_STARTED:
+            return
+        _PET_CATALOG_STARTED = True
+    threading.Thread(target=_pet_catalog_sync_loop, daemon=True, name="nomo-pet-catalog").start()
+
+# ===== END PET CATALOGUE SYNC (V4.81.278) =====
+
+
 def cloudflare_register_accounts(cfg, accounts):
     payload = {"accounts": list(accounts or [])}
     data, err = cloudflare_request(cfg, "POST", "/accounts/register", payload)
@@ -36620,7 +36841,7 @@ def compute_age(created_str):
 
 PET_COUNTER_FALLBACK_TEMPLATE = r'''--========================================================--
 --                    NOMO PET COUNTER
---       v3.19 SESSION + GARDEN UPGRADES
+--       v3.21 SESSION + FULL PET REGISTRY
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -36697,7 +36918,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.19-upgrades"
+Config.Version = "v3.21-pet-registry"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -37360,6 +37581,27 @@ local function divineList()
     return cachedList
 end
 
+-- V3.20: collect exact species names from the existing inventory scan.
+-- No extra DataService calls, no player identifiers, no inventory counts in catalogue.
+local catalogSeen, catalogSorted, catalogDirty = {}, {}, false
+local function observePetSpecies(name)
+    if type(name) ~= "string" or #name < 2 or #name > 100 then return end
+    name = name:match("^%s*(.-)%s*$")
+    if not name or #name < 2 or name:find("[%c]") then return end
+    if not catalogSeen[name] and #catalogSorted < 5000 then
+        catalogSeen[name] = true
+        table.insert(catalogSorted, name)
+        catalogDirty = true
+    end
+end
+local function observedPetCatalog()
+    if catalogDirty then
+        table.sort(catalogSorted)
+        catalogDirty = false
+    end
+    return catalogSorted
+end
+
 local function countPetsFromData(data)
     local petInv = data and data.PetsData and data.PetsData.PetInventory
     local petData = petInv and firstTable(petInv.Data, petInv.PetData, petInv.Inventory)
@@ -37373,8 +37615,13 @@ local function countPetsFromData(data)
     for _, entry in pairs(petData) do
         if entry ~= nil and entry ~= false then
             count += 1
+            local name = type(entry) == "table" and (entry.PetType or entry.PetName or entry.Species)
+            -- Prefer explicit species fields, never a pet nickname.
+            if type(entry) == "table" then
+                local pd = type(entry.PetData) == "table" and entry.PetData or {}
+                observePetSpecies(entry.PetType or entry.Species or pd.PetType or pd.Species)
+            end
             if details then
-                local name = type(entry) == "table" and (entry.PetType or entry.PetName or entry.Species)
                 if type(name) ~= "string" or name == "" then
                     details = nil
                 elseif allowed[name] == true then
@@ -37938,6 +38185,83 @@ local function gameSessionSignal()
     return "unknown"
 end
 
+-- V3.21: snapshot only catalogue metadata in the normal Garden.
+-- Runs separately from the heartbeat, does not copy game assets/descriptions.
+local registryReady, registryVersion = false, nil
+local function collectRegistry()
+    if tonumber(game.PlaceId) ~= 126884695634066 then return false end
+    local data = ReplicatedStorage:FindFirstChild("Data")
+    local registry = data and data:FindFirstChild("PetRegistry")
+    if not registry then return false end
+    local function readModule(name)
+        local module = registry:FindFirstChild(name)
+        if not module or not module:IsA("ModuleScript") then return nil end
+        local ok, value = pcall(require, module)
+        return ok and type(value) == "table" and value or nil
+    end
+    local list = readModule("PetList")
+    local eggs = readModule("PetEggs")
+    local mutations = readModule("PetMutationRegistry")
+    if not list or not eggs or not mutations or type(mutations.PetMutationToEnum) ~= "table" then return false end
+    local allowed = {Common=true, Uncommon=true, Rare=true, Legendary=true, Mythical=true, Divine=true, Prismatic=true}
+    local pets, byName, eggNames, mutationNames = {}, {}, {}, {}
+    local total, mapped = 0, 0
+    local function valid(name)
+        return type(name) == "string" and #name >= 2 and #name <= 100 and not name:find("[%c]")
+    end
+    for name, entry in pairs(list) do
+        total += 1
+        if valid(name) and type(entry) == "table" and allowed[entry.Rarity] then
+            local row = {name=name, rarity=entry.Rarity, eggs={}}
+            table.insert(pets, row)
+            byName[name] = row
+        end
+    end
+    -- Only use exact known pet names present inside the confirmed egg RarityData.
+    -- Do not infer percentages, unavailable eggs, or unconfirmed relationships.
+    for eggName, egg in pairs(eggs) do
+        if valid(eggName) and type(egg) == "table" and type(egg.RarityData) == "table" then
+            table.insert(eggNames, eggName)
+            local found, visited, nodes = {}, {}, 0
+            local function walk(item, depth)
+                if depth > 6 or nodes >= 3000 then return end
+                if type(item) == "string" then
+                    if byName[item] then found[item] = true end
+                elseif type(item) == "table" and not visited[item] then
+                    visited[item] = true
+                    for key, value in pairs(item) do
+                        nodes += 1
+                        if nodes > 3000 then break end
+                        if byName[key] then found[key] = true end
+                        walk(value, depth + 1)
+                    end
+                end
+            end
+            walk(egg.RarityData, 0)
+            for name in pairs(found) do table.insert(byName[name].eggs, eggName) end
+        end
+    end
+    for name, code in pairs(mutations.PetMutationToEnum) do
+        if valid(name) and type(code) == "string" then table.insert(mutationNames, name) end
+    end
+    if #pets < 100 or #eggNames == 0 or #mutationNames == 0 then return false end
+    for _, row in ipairs(pets) do
+        table.sort(row.eggs)
+        if #row.eggs > 0 then mapped += 1 end
+    end
+    table.sort(pets, function(a,b) return a.name < b.name end)
+    table.sort(eggNames)
+    table.sort(mutationNames)
+    local version = tonumber(game.PlaceVersion) or 0
+    local snapshot = {version=2, game_version=version, pets=pets, eggs=eggNames,
+        mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped}
+    safeMakeFolder(Config.WriteFolder)
+    local ok = safeWrite(Config.WriteFile .. ".pet_registry.json", HttpService:JSONEncode(snapshot))
+    if ok then registryReady, registryVersion = true, version end
+    return ok
+end
+
+
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
@@ -38008,6 +38332,10 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        pet_registry_ready = registryReady,
+        pet_registry_game_version = registryVersion,
+        pet_catalog_schema = 1,
+        pet_catalog = observedPetCatalog(), -- species observed in this session; not a full registry
         divine_counts = details,
         garden_coins = coins,
         garden_coin_source = coinSource,
@@ -38154,6 +38482,18 @@ print("========================================")
 
 -- Send fixed delayed edge clicks independently so state writing never waits for them.
 task.spawn(runLoadingEdgeClicks)
+
+-- Read catalogue once per Garden session, with bounded retries if still loading.
+task.spawn(function()
+    if tonumber(game.PlaceId) ~= 126884695634066 then return end
+    task.wait(15)
+    for attempt = 1, 3 do
+        if not Config.Enabled or Config.Stop then return end
+        local ok, ready = pcall(collectRegistry)
+        if ok and ready then return end
+        if attempt < 3 then task.wait(60) end
+    end
+end)
 
 -- Write immediately once so age starts refreshing.
 pcall(writeState)
@@ -39734,7 +40074,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            3,
+            5,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -40490,8 +40830,8 @@ def pet_counter_autoexec_source():
     embedded = _lua_long_string(PET_COUNTER_FALLBACK_TEMPLATE)
 
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 3
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.19
+-- NOMO Pet Counter loader revision 5
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.21
 
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -40507,6 +40847,7 @@ local function validCounterSource(text)
         and string.find(text, \"NOMO PET COUNTER\", 1, true) ~= nil
         and string.find(text, \"NOMO_PET_COUNTER\", 1, true) ~= nil
         and string.find(text, \"garden_upgrade_purchases\", 1, true) ~= nil -- V4.81.276
+        and string.find(text, \"pet_registry_ready\", 1, true) ~= nil -- V4.81.279
 end
 
 local function ensureCacheFolder()
@@ -40582,7 +40923,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.19\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.21\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
@@ -41640,7 +41981,7 @@ def autoexec_menu(cfg):
         ]
         draw_boxed_menu(rows, cfg)
         print("")
-        print(col("Pet Counter source: upgrade-aware GitHub/cache -> embedded v3.19", DIM))
+        print(col("Pet Counter source: upgrade-aware GitHub/cache -> embedded v3.21", DIM))
         choice = read_menu_choice("\nOption: ", valid={"0", "1", "2", "3", "4", "5", "6", "7"})
         if choice is None:
             print(col("Invalid option. Use one of the numbers shown.", RED))
@@ -57643,6 +57984,7 @@ def advanced_tools_menu(cfg):
 
 def main():
     cfg = load_config()
+    _pet_catalog_start()
     nomo_auto_repair_launchers_once(cfg)
     try:
         moved, cleanup_errors = cleanup_nomo_autoexec_backup_artifacts(cfg)

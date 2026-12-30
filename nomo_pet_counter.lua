@@ -1,6 +1,6 @@
 --========================================================--
 --                    NOMO PET COUNTER
---       v3.18 SESSION
+--       v3.21 SESSION + FULL PET REGISTRY
 --========================================================--
 -- Writes per-account state to:
 --   nomo_rejoiner/<username>_state.json
@@ -77,7 +77,7 @@ local Config = getgenv().NOMO_PET_COUNTER
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.18-session"
+Config.Version = "v3.21-pet-registry"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -740,6 +740,27 @@ local function divineList()
     return cachedList
 end
 
+-- V3.20: collect exact species names from the existing inventory scan.
+-- No extra DataService calls, no player identifiers, no inventory counts in catalogue.
+local catalogSeen, catalogSorted, catalogDirty = {}, {}, false
+local function observePetSpecies(name)
+    if type(name) ~= "string" or #name < 2 or #name > 100 then return end
+    name = name:match("^%s*(.-)%s*$")
+    if not name or #name < 2 or name:find("[%c]") then return end
+    if not catalogSeen[name] and #catalogSorted < 5000 then
+        catalogSeen[name] = true
+        table.insert(catalogSorted, name)
+        catalogDirty = true
+    end
+end
+local function observedPetCatalog()
+    if catalogDirty then
+        table.sort(catalogSorted)
+        catalogDirty = false
+    end
+    return catalogSorted
+end
+
 local function countPetsFromData(data)
     local petInv = data and data.PetsData and data.PetsData.PetInventory
     local petData = petInv and firstTable(petInv.Data, petInv.PetData, petInv.Inventory)
@@ -753,8 +774,13 @@ local function countPetsFromData(data)
     for _, entry in pairs(petData) do
         if entry ~= nil and entry ~= false then
             count += 1
+            local name = type(entry) == "table" and (entry.PetType or entry.PetName or entry.Species)
+            -- Prefer explicit species fields, never a pet nickname.
+            if type(entry) == "table" then
+                local pd = type(entry.PetData) == "table" and entry.PetData or {}
+                observePetSpecies(entry.PetType or entry.Species or pd.PetType or pd.Species)
+            end
             if details then
-                local name = type(entry) == "table" and (entry.PetType or entry.PetName or entry.Species)
                 if type(name) ~= "string" or name == "" then
                     details = nil
                 elseif allowed[name] == true then
@@ -965,6 +991,30 @@ local function ascensionCount(data)
     return nil
 end
 
+-- ===== GARDEN UPGRADE COUNTER (V4.81.276) =====
+local function gardenUpgradePurchases(data)
+    local stats = type(data) == "table" and data.GardenCoinShopStats
+    local raw = type(stats) == "table" and stats.LifetimePurchases
+    if type(raw) ~= "table" then return nil end
+    local result = {}
+    for _, key in ipairs({
+        "Egg Capacity",
+        "Pet Inventory Capacity",
+        "Pet Inventory Capacity +",
+        "Pet Inventory Capacity ++",
+        "Pet Inventory Capacity Deluxe",
+    }) do
+        local value = raw[key]
+        if value == nil then value = 0 end
+        if type(value) ~= "number" or value < 0 or value > 5 or value % 1 ~= 0 then
+            return nil
+        end
+        result[key] = value
+    end
+    return result
+end
+-- ===== END V4.81.276 =====
+
 local function gardenBalance(data)
     if type(data) ~= "table" then return end
     local function amount(v)
@@ -1017,7 +1067,9 @@ local function countPetsAndEggs()
         eggTotal += tonumber(amount) or 0
     end
 
-    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data), cooldownSeconds(data), gardenFunds(data), gardenBalance(data)
+    local coins, coinSource = gardenBalance(data)
+    return tonumber(petCount) or 0, eggTotal, eggs, details, ascensionCount(data),
+        cooldownSeconds(data), gardenFunds(data), coins, coinSource, gardenUpgradePurchases(data)
 end
 
 --========================================================--
@@ -1292,10 +1344,87 @@ local function gameSessionSignal()
     return "unknown"
 end
 
+-- V3.21: snapshot only catalogue metadata in the normal Garden.
+-- Runs separately from the heartbeat, does not copy game assets/descriptions.
+local registryReady, registryVersion = false, nil
+local function collectRegistry()
+    if tonumber(game.PlaceId) ~= 126884695634066 then return false end
+    local data = ReplicatedStorage:FindFirstChild("Data")
+    local registry = data and data:FindFirstChild("PetRegistry")
+    if not registry then return false end
+    local function readModule(name)
+        local module = registry:FindFirstChild(name)
+        if not module or not module:IsA("ModuleScript") then return nil end
+        local ok, value = pcall(require, module)
+        return ok and type(value) == "table" and value or nil
+    end
+    local list = readModule("PetList")
+    local eggs = readModule("PetEggs")
+    local mutations = readModule("PetMutationRegistry")
+    if not list or not eggs or not mutations or type(mutations.PetMutationToEnum) ~= "table" then return false end
+    local allowed = {Common=true, Uncommon=true, Rare=true, Legendary=true, Mythical=true, Divine=true, Prismatic=true}
+    local pets, byName, eggNames, mutationNames = {}, {}, {}, {}
+    local total, mapped = 0, 0
+    local function valid(name)
+        return type(name) == "string" and #name >= 2 and #name <= 100 and not name:find("[%c]")
+    end
+    for name, entry in pairs(list) do
+        total += 1
+        if valid(name) and type(entry) == "table" and allowed[entry.Rarity] then
+            local row = {name=name, rarity=entry.Rarity, eggs={}}
+            table.insert(pets, row)
+            byName[name] = row
+        end
+    end
+    -- Only use exact known pet names present inside the confirmed egg RarityData.
+    -- Do not infer percentages, unavailable eggs, or unconfirmed relationships.
+    for eggName, egg in pairs(eggs) do
+        if valid(eggName) and type(egg) == "table" and type(egg.RarityData) == "table" then
+            table.insert(eggNames, eggName)
+            local found, visited, nodes = {}, {}, 0
+            local function walk(item, depth)
+                if depth > 6 or nodes >= 3000 then return end
+                if type(item) == "string" then
+                    if byName[item] then found[item] = true end
+                elseif type(item) == "table" and not visited[item] then
+                    visited[item] = true
+                    for key, value in pairs(item) do
+                        nodes += 1
+                        if nodes > 3000 then break end
+                        if byName[key] then found[key] = true end
+                        walk(value, depth + 1)
+                    end
+                end
+            end
+            walk(egg.RarityData, 0)
+            for name in pairs(found) do table.insert(byName[name].eggs, eggName) end
+        end
+    end
+    for name, code in pairs(mutations.PetMutationToEnum) do
+        if valid(name) and type(code) == "string" then table.insert(mutationNames, name) end
+    end
+    if #pets < 100 or #eggNames == 0 or #mutationNames == 0 then return false end
+    for _, row in ipairs(pets) do
+        table.sort(row.eggs)
+        if #row.eggs > 0 then mapped += 1 end
+    end
+    table.sort(pets, function(a,b) return a.name < b.name end)
+    table.sort(eggNames)
+    table.sort(mutationNames)
+    local version = tonumber(game.PlaceVersion) or 0
+    local snapshot = {version=2, game_version=version, pets=pets, eggs=eggNames,
+        mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped}
+    safeMakeFolder(Config.WriteFolder)
+    local ok = safeWrite(Config.WriteFile .. ".pet_registry.json", HttpService:JSONEncode(snapshot))
+    if ok then registryReady, registryVersion = true, version end
+    return ok
+end
+
+
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
 
-    local okCount, a, b, c, details, ascensions, cooldown, funded, coins, coinSource = pcall(function()
+    local okCount, a, b, c, details, ascensions, cooldown, funded, coins, coinSource, upgrades = pcall(function()
         return countPetsAndEggs()
     end)
 
@@ -1362,9 +1491,14 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        pet_registry_ready = registryReady,
+        pet_registry_game_version = registryVersion,
+        pet_catalog_schema = 1,
+        pet_catalog = observedPetCatalog(), -- species observed in this session; not a full registry
         divine_counts = details,
         garden_coins = coins,
         garden_coin_source = coinSource,
+        garden_upgrade_purchases = upgrades, -- V4.81.276
         total_rebirths = ascensions,
         ascension_cooldown = cooldown,
         garden_funded = funded,
@@ -1507,6 +1641,18 @@ print("========================================")
 
 -- Send fixed delayed edge clicks independently so state writing never waits for them.
 task.spawn(runLoadingEdgeClicks)
+
+-- Read catalogue once per Garden session, with bounded retries if still loading.
+task.spawn(function()
+    if tonumber(game.PlaceId) ~= 126884695634066 then return end
+    task.wait(15)
+    for attempt = 1, 3 do
+        if not Config.Enabled or Config.Stop then return end
+        local ok, ready = pcall(collectRegistry)
+        if ok and ready then return end
+        if attempt < 3 then task.wait(60) end
+    end
+end)
 
 -- Write immediately once so age starts refreshing.
 pcall(writeState)
