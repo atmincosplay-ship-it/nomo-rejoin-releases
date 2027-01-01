@@ -85,7 +85,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.32-image-registry-probe"
+Config.Version = "v3.33-icon-catalogue"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -1683,6 +1683,13 @@ local function collectRegistry()
     pcall(imageRegistryProbe,list,eggs,data,registry)
     local allowed = {Common=true, Uncommon=true, Rare=true, Legendary=true, Mythical=true, Divine=true, Prismatic=true}
     local pets, byName, eggNames, mutationNames = {}, {}, {}, {}
+    -- V3.33 icon_catalogue_sync: use the screenshot-confirmed Icon field only.
+    local icons, iconCount = {pets={},eggs={}}, 0
+    local function captureIcon(target,name,value)
+        if type(value)~="string" then return end
+        local id=value:match("^rbxassetid://(%d+)$")
+        if id and #id<=15 and id:match("^[1-9]") then target[name]=id;iconCount=iconCount+1 end
+    end
     local total, mapped = 0, 0
     local function valid(name)
         return type(name) == "string" and #name >= 2 and #name <= 100 and not name:find("[%c]")
@@ -1691,6 +1698,7 @@ local function collectRegistry()
         total += 1
         if valid(name) and type(entry) == "table" and allowed[entry.Rarity] then
             local row = {name=name, rarity=entry.Rarity, eggs={}}
+            captureIcon(icons.pets,name,entry.Icon)
             table.insert(pets, row)
             byName[name] = row
             registryKnownPets[name]=true
@@ -1701,6 +1709,7 @@ local function collectRegistry()
     for eggName, egg in pairs(eggs) do
         if valid(eggName) and type(egg) == "table" and type(egg.RarityData) == "table" then
             table.insert(eggNames, eggName)
+            captureIcon(icons.eggs,eggName,egg.Icon)
             local found, visited, nodes = {}, {}, 0
             local function walk(item, depth)
                 if depth > 6 or nodes >= 3000 then return end
@@ -1791,7 +1800,7 @@ local function collectRegistry()
     table.sort(mutationNames)
     local version = tonumber(game.PlaceVersion) or 0
     local snapshot = {version=2, game_version=version, pets=pets, eggs=eggNames,
-        mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped}
+        mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped,icons=icons,icon_count=iconCount}
     webApiRegistrySnapshot=snapshot
     safeMakeFolder(Config.WriteFolder)
     local ok = safeWrite(Config.WriteFile .. ".pet_registry.json", HttpService:JSONEncode(snapshot))
@@ -2049,7 +2058,7 @@ local function webApiMeta()
     local r,o=webApiRegistrySnapshot,webApiOddsSnapshot
     if not r then return nil end
     return {game_version=r.game_version,pet_count=#r.pets,mapped_count=r.mapped_pets,egg_count=#r.eggs,
-        mutation_count=#r.mutations,odds_count=o and o.game_version==r.game_version and #o.eggs or nil}
+        mutation_count=#r.mutations,icon_count=r.icon_count or 0,odds_count=o and o.game_version==r.game_version and #o.eggs or nil}
 end
 local function webApiUpload(snapshot)
     local cfg,configError=webApiConfig()

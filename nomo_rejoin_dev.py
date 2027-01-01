@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
-# V4.81.292 — local image metadata probe; V4.81.291 odds reader retained.
+# V4.81.293 — sync verified pet/egg Icon IDs; previous odds and inventory preserved.
 # V4.81.287 — inventory collection and visible sync diagnostics.
 # V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
 # V4.81.285 — paste-only Web API linking.
@@ -2420,7 +2420,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.292"
+__version__ = "V4.81.293"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -28004,13 +28004,21 @@ def _pet_registry_normalize(raw):
     total = raw.get("total_pet_entries")
     if type(total) is not int or total < len(rows) or total > 10000:
         return None
+    icons = {"pets": {}, "eggs": {}}
+    raw_icons = raw.get("icons")
+    if isinstance(raw_icons, dict):
+        for category, allowed in (("pets", {r["name"] for r in rows.values()}), ("eggs", egg_set)):
+            source = raw_icons.get(category)
+            if isinstance(source, dict):
+                icons[category] = {n: aid for n, aid in source.items() if n in allowed and isinstance(aid, str) and re.fullmatch(r"[1-9][0-9]{0,14}", aid)}
+    icon_count = sum(len(x) for x in icons.values())
     return {"version":2,"game_version":v,"pets":sorted(rows.values(),key=lambda p:p["name"]),
             "eggs":egg_names,"mutations":mutation_names,"total_pet_entries":total,
-            "mapped_pets":sum(bool(p["eggs"]) for p in rows.values())}
+            "mapped_pets":sum(bool(p["eggs"]) for p in rows.values()),"icons":icons,"icon_count":icon_count}
 
 def _pet_registry_rank(snapshot):
     return (snapshot["game_version"], len(snapshot["pets"]), snapshot["mapped_pets"],
-            len(snapshot["eggs"]),len(snapshot["mutations"])) if snapshot else (-1,0,0,0,0)
+            len(snapshot["eggs"]),len(snapshot["mutations"]),snapshot.get("icon_count",0)) if snapshot else (-1,0,0,0,0,0)
 
 def _pet_registry_sync_step(cfg, base, usable, state):
     # Run only off the health loop, preserve previous valid snapshot if parsing fails.
@@ -28025,7 +28033,7 @@ def _pet_registry_sync_step(cfg, base, usable, state):
             candidate = _pet_registry_normalize(_read_state_json_stable(path))
             if candidate is None or (key[2] is not None and candidate["game_version"] != key[2]):
                 continue
-            if _pet_registry_rank(candidate) >= _pet_registry_rank(snapshot):
+            if _pet_registry_rank(candidate) >= _pet_registry_rank(snapshot) and (not snapshot or candidate["game_version"]>snapshot["game_version"] or candidate.get("icon_count",0)>=snapshot.get("icon_count",0)):
                 snapshot = candidate
             with _PET_CATALOG_LOCK:
                 if len(_PET_REGISTRY_DONE) >= 2048:
@@ -37093,7 +37101,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.32-image-registry-probe"
+Config.Version = "v3.33-icon-catalogue"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -38691,6 +38699,13 @@ local function collectRegistry()
     pcall(imageRegistryProbe,list,eggs,data,registry)
     local allowed = {Common=true, Uncommon=true, Rare=true, Legendary=true, Mythical=true, Divine=true, Prismatic=true}
     local pets, byName, eggNames, mutationNames = {}, {}, {}, {}
+    -- V3.33 icon_catalogue_sync: use the screenshot-confirmed Icon field only.
+    local icons, iconCount = {pets={},eggs={}}, 0
+    local function captureIcon(target,name,value)
+        if type(value)~="string" then return end
+        local id=value:match("^rbxassetid://(%d+)$")
+        if id and #id<=15 and id:match("^[1-9]") then target[name]=id;iconCount=iconCount+1 end
+    end
     local total, mapped = 0, 0
     local function valid(name)
         return type(name) == "string" and #name >= 2 and #name <= 100 and not name:find("[%c]")
@@ -38699,6 +38714,7 @@ local function collectRegistry()
         total += 1
         if valid(name) and type(entry) == "table" and allowed[entry.Rarity] then
             local row = {name=name, rarity=entry.Rarity, eggs={}}
+            captureIcon(icons.pets,name,entry.Icon)
             table.insert(pets, row)
             byName[name] = row
             registryKnownPets[name]=true
@@ -38709,6 +38725,7 @@ local function collectRegistry()
     for eggName, egg in pairs(eggs) do
         if valid(eggName) and type(egg) == "table" and type(egg.RarityData) == "table" then
             table.insert(eggNames, eggName)
+            captureIcon(icons.eggs,eggName,egg.Icon)
             local found, visited, nodes = {}, {}, 0
             local function walk(item, depth)
                 if depth > 6 or nodes >= 3000 then return end
@@ -38799,7 +38816,7 @@ local function collectRegistry()
     table.sort(mutationNames)
     local version = tonumber(game.PlaceVersion) or 0
     local snapshot = {version=2, game_version=version, pets=pets, eggs=eggNames,
-        mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped}
+        mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped,icons=icons,icon_count=iconCount}
     webApiRegistrySnapshot=snapshot
     safeMakeFolder(Config.WriteFolder)
     local ok = safeWrite(Config.WriteFile .. ".pet_registry.json", HttpService:JSONEncode(snapshot))
@@ -39057,7 +39074,7 @@ local function webApiMeta()
     local r,o=webApiRegistrySnapshot,webApiOddsSnapshot
     if not r then return nil end
     return {game_version=r.game_version,pet_count=#r.pets,mapped_count=r.mapped_pets,egg_count=#r.eggs,
-        mutation_count=#r.mutations,odds_count=o and o.game_version==r.game_version and #o.eggs or nil}
+        mutation_count=#r.mutations,icon_count=r.icon_count or 0,odds_count=o and o.game_version==r.game_version and #o.eggs or nil}
 end
 local function webApiUpload(snapshot)
     local cfg,configError=webApiConfig()
@@ -41912,8 +41929,8 @@ def pet_counter_autoexec_source(web_api=None):
                 f"getgenv().NOMO_WEB_API_KEY = {json.dumps(key)}\n"
             )
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 17
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.32
+-- NOMO Pet Counter loader revision 18
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.33
 {provision}
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -41941,6 +41958,7 @@ local function validCounterSource(text)
         and string.find(text, \"nested_egg_odds_reader\", 1, true) ~= nil -- V4.81.290
         and string.find(text, \"normalized_egg_odds_reader\", 1, true) ~= nil -- V4.81.291
         and string.find(text, \"image_registry_probe\", 1, true) ~= nil -- V4.81.292
+        and string.find(text, \"icon_catalogue_sync\", 1, true) ~= nil -- V4.81.293
 end
 
 local function ensureCacheFolder()
@@ -42016,7 +42034,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.32\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.33\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
