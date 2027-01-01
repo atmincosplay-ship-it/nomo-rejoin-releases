@@ -85,7 +85,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.28-shared-egg-reader"
+Config.Version = "v3.29-flat-egg-reader"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -821,6 +821,7 @@ local function getStackAmount(value)
                 if type(inner) == "table" then
                     raw = inner.Quantity or inner.quantity or inner.Amount or inner.amount
                         or inner.Count or inner.count or inner.Stack or inner.stack or inner.StackAmount
+                        or inner.Uses or inner.uses or inner.Value or inner.value
                     if raw ~= nil then break end
                 end
             end
@@ -879,11 +880,67 @@ local function scanEggInventoryTable(container, eggs, depth, visited)
     return found
 end
 
+-- Flat item records are used by the same live InventoryData service as
+-- the market inventory reader. Do not recursively inspect unrelated pet
+-- metadata: an egg of origin is not an owned egg.
+local function countFlatInventoryEggs(inventory)
+    if type(inventory) ~= "table" then return nil end
+    local function readRows(rows)
+        if type(rows) ~= "table" then return nil end
+        local counts, found = {}, false
+        local seen = {}
+        for _, row in pairs(rows) do
+            if type(row) == "table" and not seen[row] then
+                seen[row] = true
+                local inner = type(row.ItemData) == "table" and row.ItemData
+                    or type(row.Data) == "table" and row.Data or row
+                local kind = lower(tostring(row.ItemType or row.Type or inner.ItemType or ""))
+                kind = string.gsub(kind, "[%s_%-]", "")
+                local eggType = kind == "egg" or kind == "petegg" or kind == "hatchingegg"
+                    or kind == "peteggs" or kind == "eggs"
+                local excluded = kind == "pet" or kind == "seed" or kind == "fruit"
+                    or kind == "gear" or kind == "cosmetic" or kind == "plant"
+                local name
+                for _, item in ipairs({inner, row}) do
+                    for _, field in ipairs({"EggName","EggType","PetEggName","PetEggType","ItemName","Name","DisplayName"}) do
+                        local candidate = cleanInventoryEggName(item[field])
+                        -- Only trust a generic name in an egg-typed item or
+                        -- inventory row with a known egg catalogue name.
+                        if candidate and lower(candidate) ~= "fake egg"
+                            and (eggType or (not excluded and EGG_CATALOG[candidate])
+                                or (not excluded and kind == "" and field == "EggName")) then
+                            name = candidate
+                            break
+                        end
+                    end
+                    if name then break end
+                end
+                if name and not excluded and addEggCount(counts, name, getStackAmount(row)) then
+                    found = true
+                end
+            end
+        end
+        return found and counts or nil
+    end
+    -- Do not combine mirrors; prefer a nonempty recognized inventory.
+    local empty
+    for _, root in ipairs({inventory, inventory.Items or false, inventory.Data or false, inventory.Inventory or false}) do
+        local counts = readRows(root)
+        if counts then
+            if next(counts) then return counts end
+            empty = counts
+        end
+    end
+    return empty
+end
+
 local function countEggsFromData(data)
     if type(data) ~= "table" then return nil end
     local petsData = type(data.PetsData) == "table" and data.PetsData or {}
     local inventoryData = type(data.InventoryData) == "table" and data.InventoryData or {}
-    local seen, empty = {}, false
+    local flat = countFlatInventoryEggs(inventoryData)
+    if flat and next(flat) then return flat, "inventory" end
+    local seen, empty = {}, flat ~= nil
     -- Enumerate roots and fields separately so nil early candidates cannot
     -- terminate ipairs. Mirrors are alternatives, not additive inventories.
     for _, root in ipairs({petsData, data, inventoryData}) do
@@ -930,8 +987,8 @@ local function countPetsAndEggsFromTools(eggs)
 end
 
 local function readOwnEggInventory(data)
-    local counts = countEggsFromData(data)
-    if counts and next(counts) ~= nil then return counts, "data" end
+    local counts, source = countEggsFromData(data)
+    if counts and next(counts) ~= nil then return counts, source or "data" end
     -- The original Hatcher sees egg Tools even when DataService omits eggs.
     -- Never combine these counts with a non-empty data snapshot.
     local toolEggs = {}
@@ -1827,6 +1884,65 @@ getgenv().NOMO_WEB_API_STATUS=function()
 end
 -- ===== END NOMO WEB API =====
 
+-- Local-only, bounded schema diagnostic; no item IDs, player data values,
+-- request headers or credentials. No additional Worker requests.
+Config.EggSchemaLastWrite = nil
+local function writeEggInventorySchema(data)
+    if Config.EggSchemaLastWrite and os.clock()-Config.EggSchemaLastWrite < 300 then return end
+    Config.EggSchemaLastWrite = os.clock()
+    local function fields(t)
+        local out = {}
+        if type(t) ~= "table" then return out end
+        local n = 0
+        for k,v in pairs(t) do
+            if type(k) == "string" and #k <= 48 and k:match("^[A-Za-z][A-Za-z_]*$")
+                and not nameHasAny(k, {"secret","cookie","password","token","key","auth","session","user","email"}) then
+                out[k] = type(v)
+                n = n+1
+                if n >= 80 then break end
+            end
+        end
+        return out
+    end
+    local function describe(t)
+        local result = {kind=type(t), fields=fields(t), samples={}, rows=0}
+        local seen = {}
+        if type(t) ~= "table" then return result end
+        for _,row in pairs(t) do
+            result.rows = result.rows+1
+            if type(row) == "table" then
+                local kind = tostring(row.ItemType or row.Type or "")
+                -- Only game category labels, not raw item contents.
+                local safeKind = kind:match("^[A-Za-z_]+$") and #kind<=24 and kind or "other"
+                if safeKind == "" then safeKind = "untyped" end
+                local rowFields=fields(row)
+                local itemFields=fields(row.ItemData)
+                local parts={}
+                for key in pairs(rowFields) do table.insert(parts,key) end
+                for key in pairs(itemFields) do table.insert(parts,"ItemData."..key) end
+                table.sort(parts)
+                local signature=safeKind..":"..table.concat(parts,",")
+                if not seen[signature] and #result.samples < 16 then
+                    seen[signature]=true
+                    table.insert(result.samples,{item_type=safeKind,fields=rowFields,item_data=itemFields,data=fields(row.Data)})
+                end
+            end
+        end
+        return result
+    end
+    local inv=type(data.InventoryData)=="table" and data.InventoryData or {}
+    local pd=type(data.PetsData)=="table" and data.PetsData or {}
+    local report={counter=Config.Version,place_id=tostring(game.PlaceId),root_fields=fields(data),pets_data_fields=fields(pd),
+        inventory=describe(data.InventoryData),inventory_items=describe(inv.Items),inventory_data=describe(inv.Data),
+        egg_roots={}}
+    for _,field in ipairs({"PetEggInventory","EggInventory","PetEggs","Eggs","EggsData","EggData"}) do
+        for index,root in ipairs({data,pd,inv}) do
+            if root[field]~=nil then report.egg_roots[tostring(index).."."..field]=describe(root[field]) end
+        end
+    end
+    safeWrite(Config.WriteFile..".egg_inventory_schema.json",HttpService:JSONEncode(report))
+end
+
 local function collectOwnInventory()
     if game.PlaceId~=126884695634066 and game.PlaceId~=129954712878723 then inventoryCollectStatus="wrong_place";return false end
     local signal=gameSessionSignal()
@@ -1849,6 +1965,7 @@ local function collectOwnInventory()
         eggSource = source or "unknown"
         return counts
     end)
+    if eggs==nil then pcall(writeEggInventorySchema,data) end
     local gear=readCategory(function()return invStacks(invUnwrap(invTable(data.GearInventory,type(data.GearData)=="table" and data.GearData.GearInventory or nil,type(data.InventoryData)=="table" and data.InventoryData.GearInventory or nil)),"gear")end)
     local currency=readCategory(function()return invCurrency(data)end)
     inventoryCollectStatus=("pets:%s eggs:%s gear:%s currency:%s"):format(pets and "ok" or "unknown",eggs and eggSource or "unknown",gear and "ok" or "unknown",currency and "ok" or "unknown")
@@ -1937,6 +2054,7 @@ local function buildState()
         inventory_snapshot_ts = inventorySnapshotTs,
         inventory_collect_status = inventoryCollectStatus,
         inventory_shared_egg_reader = true,
+        inventory_flat_egg_reader = true,
         web_api_auto_link = true,
         web_api_paste_key = true,
         web_api_ack_ts = webApiAckStamp,
