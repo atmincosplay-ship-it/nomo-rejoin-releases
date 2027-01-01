@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
-# V4.81.281 — restore provider completion reporting; preserve verified account restrictions.
+# V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
+# V4.81.285 — paste-only Web API linking.
 # V4.81.280 — early Garden catalogue, updater header, Face Lock polling crash fix.
 # V4.81.279 — full pet registry snapshot; isolated catalogue metadata sync.
 # V4.81.278 — additive observed pet catalogue; background device-level Cloudflare sync.
@@ -2417,7 +2418,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.281"
+__version__ = "V4.81.286"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8675,6 +8676,7 @@ def read_state(tab):
         try:
             _pet_catalog_observe(data, age)
             _pet_registry_queue(path, data, age)
+            _inventory_queue(path, data, age)
         except Exception:
             pass
 
@@ -28047,6 +28049,113 @@ def _pet_registry_sync_step(cfg, base, usable, state):
 
 
 
+# ===== OWN INVENTORY / HATCH ODDS SYNC V4.81.282 =====
+_INVENTORY_JOBS = {}
+_INVENTORY_SENT = {}
+_INVENTORY_RETRY = {}
+_EGG_ODDS_JOBS = {}
+_EGG_ODDS_SENT = set()
+
+def _inventory_queue(path, data, age):
+    if not 0 <= age <= 180 or data.get("disconnected") or data.get("login_challenge"):
+        return
+    uid = str(data.get("user_id") or "")
+    if not uid.isdigit() or not 1 <= len(uid) <= 20:
+        return
+    if str(data.get("place_id")) not in {"126884695634066","129954712878723"}:
+        return
+    stamp=data.get("inventory_snapshot_ts")
+    with _PET_CATALOG_LOCK:
+        if type(stamp) is int and 0 <= now()-stamp <= 900 and len(_INVENTORY_JOBS)<256:
+            previous=_INVENTORY_JOBS.get(uid)
+            if previous is None or stamp>=previous[0]:
+                _INVENTORY_JOBS[uid]=(stamp,Path(str(path)+".inventory.json"),str(data.get("username") or ""))
+        if data.get("egg_odds_ready") is True and str(data.get("place_id"))=="126884695634066":
+            version=data.get("pet_registry_game_version")
+            if type(version) is int and version>=0 and len(_EGG_ODDS_JOBS)<128:
+                _EGG_ODDS_JOBS[(str(path),version)]=Path(str(path)+".egg_odds.json")
+
+def _inventory_sync_step(cfg, base, usable):
+    if not usable:
+        return
+    with _PET_CATALOG_LOCK:
+        jobs=list(_INVENTORY_JOBS.items())
+        odds=list(_EGG_ODDS_JOBS.items())
+    # A bounded batch per minute. Failed upload retries without blocking the game loop.
+    uploads=0
+    for uid,(stamp,path,username) in jobs:
+        key=(base,uid)
+        if _INVENTORY_SENT.get(key,0)>=stamp or time.monotonic()<_INVENTORY_RETRY.get(key,0):
+            continue
+        if uploads>=8:
+            break
+        try:
+            if not 0 <= now()-stamp <= 900 or path.stat().st_size>1_000_000:
+                continue
+            if now()-stamp<60:
+                continue
+            try:
+                heartbeat=_read_state_json_stable(Path(str(path).removesuffix(".inventory.json")))
+                if (str(heartbeat.get("user_id") or "")==uid
+                    and heartbeat.get("web_api_ack_ts")==stamp
+                    and str(heartbeat.get("web_api_origin") or "").rstrip("/")==base.rstrip("/")):
+                    _INVENTORY_SENT[key]=stamp
+                    continue
+            except Exception:
+                pass
+            payload=_read_state_json_stable(path)
+            if (not isinstance(payload,dict) or payload.get("version")!=1 or str(payload.get("uid"))!=uid
+                or payload.get("ts")!=stamp or str(payload.get("username","")).casefold()!=username.casefold()):
+                continue
+            # Only explicitly collected categories, never send state.json or other raw data.
+            allowed=("version","uid","username","ts","place_id","weight_mode","pets","eggs","gear","currency")
+            payload={k:payload[k] for k in allowed if k in payload}
+            result,err=cloudflare_request(cfg,"POST","/inventory/update",payload)
+            uploads+=1
+            if not err and isinstance(result,dict) and result.get("ok") is True:
+                _INVENTORY_SENT[key]=stamp
+                _INVENTORY_RETRY.pop(key,None)
+            else:
+                _INVENTORY_RETRY[key]=time.monotonic()+300
+        except Exception:
+            _INVENTORY_RETRY[key]=time.monotonic()+60
+    with _PET_CATALOG_LOCK:
+        for uid,(stamp,_,_) in list(_INVENTORY_JOBS.items()):
+            if now()-stamp>900 or _INVENTORY_SENT.get((base,uid),0)>=stamp:
+                _INVENTORY_JOBS.pop(uid,None)
+    for (path,version),file in odds[:8]:
+        try:
+            if file.stat().st_size>1_000_000: continue
+            try:
+                heartbeat=_read_state_json_stable(Path(path))
+                if (heartbeat.get("web_api_odds_version")==version
+                    and str(heartbeat.get("web_api_origin") or "").rstrip("/")==base.rstrip("/")):
+                    with _PET_CATALOG_LOCK:
+                        _EGG_ODDS_JOBS.pop((path,version),None)
+                    continue
+            except Exception:
+                pass
+            payload=_read_state_json_stable(file)
+            if not isinstance(payload,dict) or payload.get("version")!=1 or payload.get("game_version")!=version: continue
+            payload={k:payload[k] for k in ("version","game_version","eggs","unavailable") if k in payload}
+            digest=hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+            key=(base,digest)
+            if key not in _EGG_ODDS_SENT:
+                retry=("odds",base)
+                if time.monotonic()<_INVENTORY_RETRY.get(retry,0): continue
+                result,err=cloudflare_request(cfg,"POST","/pet-catalog/egg-odds",payload)
+                if err or not isinstance(result,dict) or result.get("ok") is not True:
+                    _INVENTORY_RETRY[retry]=time.monotonic()+300
+                    continue
+                if len(_EGG_ODDS_SENT)>=512: _EGG_ODDS_SENT.clear()
+                _EGG_ODDS_SENT.add(key)
+            with _PET_CATALOG_LOCK:
+                _EGG_ODDS_JOBS.pop((path,version),None)
+        except Exception:
+            continue
+# ===== END INVENTORY / HATCH ODDS SYNC =====
+
+
 def _pet_catalog_sync_loop():
     # device-level durable outbox; acknowledgement is endpoint-specific
     saved = load_json(_PET_CATALOG_FILE, {})
@@ -28082,6 +28191,7 @@ def _pet_catalog_sync_loop():
                 save_json(_PET_CATALOG_FILE, {"names": sorted(all_names), "sent": sorted(sent), "destination": dest})
             try:
                 _pet_registry_sync_step(cfg,base,usable,registry_state)
+                _inventory_sync_step(cfg,base,usable)
             except Exception:
                 pass
             pending = sorted(all_names - sent)
@@ -36738,7 +36848,7 @@ def set_enabled_package_set(cfg, selected):
     sync_hatcher_profiles_with_tabs(cfg, hcfg)
 
 
-def refresh_usernames_for_packages(cfg, packages):
+def refresh_usernames_for_packages(cfg, packages, *, resolved_out=None):
     original_tabs = [dict(t) for t in cfg.get("tabs", []) if t.get("package")]
     resolved = {}
     changed = False
@@ -36824,6 +36934,8 @@ def refresh_usernames_for_packages(cfg, packages):
         save_config(cfg)
     if non_delta_changed:
         save_hatcher_config(non_delta_hcfg)
+    if resolved_out is not None:
+        resolved_out.update(resolved)
     if resolved:
         _show_conflicts(_account_conflicts(
             {"package": pkg, "username": name, "user_id": uid}
@@ -36926,9 +37038,17 @@ getgenv().NOMO_GAG_COUNTER = getgenv().NOMO_PET_COUNTER
 
 local Config = getgenv().NOMO_PET_COUNTER
 
+-- ===== WEB API SETUP (same key for all of your accounts) =====
+-- Paste the private key from GAG Workspace > Inventory > Web API here,
+-- OR set getgenv().NOMO_WEB_API_KEY before loading this script.
+-- Never publish a script containing your private key.
+local NOMO_WEB_API_KEY = ""
+local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
+-- ===== END WEB API SETUP =====
+
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.22-pet-registry"
+Config.Version = "v3.26-paste-api"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -37569,7 +37689,8 @@ local function getLiveData()
 end
 
 local function firstTable(...)
-    for _, value in ipairs({...}) do
+    for i=1,select("#",...) do
+        local value=select(i,...)
         if type(value) == "table" then
             return value
         end
@@ -38198,6 +38319,10 @@ end
 -- V3.22: start catalogue collection immediately in the normal Garden.
 -- Runs separately from the heartbeat, does not copy game assets/descriptions.
 local registryReady, registryVersion = false, nil
+local registryMutationNames = {}
+local registryKnownPets = {}
+local eggOddsReady = false
+local webApiRegistrySnapshot, webApiOddsSnapshot = nil, nil
 local function collectRegistry()
     if tonumber(game.PlaceId) ~= 126884695634066 then return false end
     local data = ReplicatedStorage:FindFirstChild("Data")
@@ -38225,6 +38350,7 @@ local function collectRegistry()
             local row = {name=name, rarity=entry.Rarity, eggs={}}
             table.insert(pets, row)
             byName[name] = row
+            registryKnownPets[name]=true
         end
     end
     -- Only use exact known pet names present inside the confirmed egg RarityData.
@@ -38251,8 +38377,80 @@ local function collectRegistry()
             for name in pairs(found) do table.insert(byName[name].eggs, eggName) end
         end
     end
+
+    -- Recognize only an explicit, complete distribution; never infer odds from
+    -- rarity names or arbitrary numbers. Unknown shapes are reported as unavailable.
+    local odds, missing, schema = {}, {}, {}
+    for _, eggName in ipairs(eggNames) do
+        local rarityData = eggs[eggName].RarityData
+        local rows, seen, totalChance, validOdds, scaleField = {}, {}, 0, true, nil
+        if eggName ~= "Fake Egg" then
+            local outcomeData=rarityData
+            -- A single explicit outcome wrapper is safe to unwrap; tiered distributions
+            -- with separate rarity chance are deliberately not guessed.
+            if countTable(rarityData)==1 and type(rarityData.Pets)=="table" then outcomeData=rarityData.Pets
+            elseif countTable(rarityData)==1 and type(rarityData.Outcomes)=="table" then outcomeData=rarityData.Outcomes end
+            for key, entry in pairs(outcomeData) do
+                local species = byName[key] and key or (type(entry)=="table" and (entry.PetType or entry.PetName or entry.Species or entry.Name))
+                local chance, field
+                if byName[key] and type(entry)=="number" then chance,field=entry,"RarityDataNumeric"
+                elseif type(entry)=="table" then
+                    for _, f in ipairs({"HatchChance","Chance","Probability","Percentage","HatchWeight"}) do
+                        if type(entry[f])=="number" then
+                            if field then validOdds=false; break end
+                            chance, field=entry[f],f
+                        end
+                    end
+                end
+                if not byName[species] or not chance or chance~=chance or chance<=0 or chance>1e9 or seen[species] or (scaleField and scaleField~=field) then
+                    validOdds=false; break
+                end
+                scaleField=field
+                seen[species]=true
+                totalChance+=chance
+                table.insert(rows,{pet=species,chance=chance})
+            end
+            local matched=0
+            for _, pet in ipairs(pets) do
+                for _, source in ipairs(pet.eggs) do if source==eggName then matched+=1;break end end
+            end
+            local normalized=scaleField=="HatchWeight" or math.abs(totalChance-100)<0.001 or math.abs(totalChance-1)<0.00001
+            if validOdds and normalized and #rows>0 and #rows==matched and totalChance>0 then
+                for _, row in ipairs(rows) do row.chance=row.chance*100/totalChance end
+                table.sort(rows,function(a,b)return a.pet<b.pet end)
+                table.insert(odds,{egg=eggName,outcomes=rows,field=scaleField})
+            else
+                table.insert(missing,eggName)
+                -- Schema-only diagnostic: known egg/species names, field names and types.
+                -- Excludes arbitrary values, raw module tables and all account data.
+                if #schema<30 then
+                    local samples={}
+                    for k,v in pairs(rarityData) do
+                        if #samples>=4 then break end
+                        local fields={}
+                        if type(v)=="table" then
+                            for field,item in pairs(v) do
+                                if type(field)=="string" and #field<=80 and #fields<20 then
+                                    table.insert(fields,field..":"..type(item))
+                                end
+                            end
+                            table.sort(fields)
+                        end
+                        table.insert(samples,{key=byName[k] and k or type(k),value_type=type(v),fields=fields})
+                    end
+                    table.insert(schema,{egg=eggName,samples=samples})
+                end
+            end
+        end
+    end
+    table.sort(odds,function(a,b)return a.egg<b.egg end)
+    table.sort(missing)
+    webApiOddsSnapshot={version=1,game_version=tonumber(game.PlaceVersion) or 0,eggs=odds,unavailable=missing}
+    local oddsOk=safeWrite(Config.WriteFile..".egg_odds.json",HttpService:JSONEncode(webApiOddsSnapshot))
+    if oddsOk then eggOddsReady=true end
+    safeWrite(Config.WriteFile..".egg_odds_schema.json",HttpService:JSONEncode({version=1,game_version=tonumber(game.PlaceVersion) or 0,unavailable=schema}))
     for name, code in pairs(mutations.PetMutationToEnum) do
-        if valid(name) and type(code) == "string" then table.insert(mutationNames, name) end
+        if valid(name) and type(code) == "string" then table.insert(mutationNames, name);registryMutationNames[code]=name end
     end
     if #pets < 100 or #eggNames == 0 or #mutationNames == 0 then return false end
     for _, row in ipairs(pets) do
@@ -38265,12 +38463,347 @@ local function collectRegistry()
     local version = tonumber(game.PlaceVersion) or 0
     local snapshot = {version=2, game_version=version, pets=pets, eggs=eggNames,
         mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped}
+    webApiRegistrySnapshot=snapshot
     safeMakeFolder(Config.WriteFolder)
     local ok = safeWrite(Config.WriteFile .. ".pet_registry.json", HttpService:JSONEncode(snapshot))
     if ok then registryReady, registryVersion = true, version end
-    return ok
+    return ok or webApiRegistrySnapshot~=nil
 end
 
+
+-- ===== INVENTORY SNAPSHOT V3.23 =====
+-- Own local account only. No raw data, IDs of individual pets, secrets or configs.
+local inventorySnapshotTs = 0
+local function invName(v)
+    if type(v) ~= "string" or #v < 1 or #v > 100 or v:find("[%c]") then return nil end
+    return v
+end
+local function invNum(v, max, integer)
+    if type(v) ~= "number" or v ~= v or v < 0 or v > max or (integer and v % 1 ~= 0) then return nil end
+    return v
+end
+local function invTable(...)
+    for i=1,select("#",...) do
+        local v=select(i,...)
+        if type(v)=="table" then return v end
+    end
+end
+local function invField(entry, fields)
+    if type(entry)~="table" then return nil end
+    for _, field in ipairs(fields) do
+        if entry[field]~=nil then return entry[field] end
+        if type(entry.PetData)=="table" and entry.PetData[field]~=nil then return entry.PetData[field] end
+    end
+end
+local function invUnwrap(t)
+    if type(t)~="table" then return nil end
+    return invTable(t.Data,t.Inventory,t.Items,t)
+end
+local function invOwnPets(data)
+    local pd=type(data.PetsData)=="table" and data.PetsData or {}
+    local petInv=type(pd.PetInventory)=="table" and pd.PetInventory or {}
+    local raw=invTable(petInv.Data,petInv.PetData,petInv.Inventory)
+    if not raw then return nil end
+    local rows={}
+    local active=invTable(pd.EquippedPets,pd.ActivePets)
+    local activeIDs,activeRecognized={},false
+    if active then
+        activeRecognized=true
+        for k,v in pairs(active) do
+            local id
+            if type(k)=="string" and raw[k]~=nil and v==true then id=k
+            elseif type(v)=="string" and raw[v]~=nil then id=v
+            elseif type(v)=="table" then
+                local u=v.UUID or v.PetUUID or v.Uuid
+                if type(u)=="string" and raw[u]~=nil then id=u end
+            end
+            if not id then activeRecognized=false;break end
+            activeIDs[id]=true
+        end
+    end
+    for id, entry in pairs(raw) do
+        if entry~=false then
+            if #rows>=5000 or type(entry)~="table" then return nil end
+            local species=invName(invField(entry,{"PetType","Species"}))
+            local fallback=invName(invField(entry,{"PetName"}))
+            if not species and fallback and registryKnownPets[fallback] then species=fallback end
+            if not species then return nil end
+            local rawWeight=invNum(invField(entry,{"BaseWeight","BaseWeightKg","BaseWeightKG","BaseWeight_kg","BaseWeightInKg"}),1000000,false)
+            local mutation=invName(invField(entry,{"MutationType","Mutation"}))
+            -- Some editions use an enum; only map it through the registry when known.
+            if mutation and registryMutationNames and registryMutationNames[mutation] then mutation=registryMutationNames[mutation] end
+            local equipped=invField(entry,{"IsEquipped","Equipped","IsActive"})
+            local favorite=invField(entry,{"IsFavorite","Favorite","Favorited"})
+            local row={pet=species,age=invNum(invField(entry,{"Level","Age","PetAge"}),100000,true),
+                kg=rawWeight and math.floor(rawWeight*110+1e-7)/100 or nil,mutation=mutation,
+                source_egg=invName(invField(entry,{"HatchedFrom","EggType","SourceEgg"}))}
+            if type(equipped)=="boolean" then row.equipped=equipped elseif activeRecognized then row.equipped=activeIDs[id]==true end
+            if type(favorite)=="boolean" then row.favorite=favorite end
+            table.insert(rows,row)
+        end
+    end
+    return rows
+end
+local function invQuantity(v)
+    if type(v)=="number" then return invNum(v,1000000000000,true) end
+    if type(v)~="table" then return nil end
+    return invNum(v.Quantity or v.Amount or v.Count or v.Stack or v.Uses,1000000000000,true)
+end
+local function invStacks(raw,kind)
+    if type(raw)~="table" then return nil end
+    local out={}
+    for key,value in pairs(raw) do
+        local name,amount
+        if type(value)=="table" then
+            if kind=="eggs" then name=invName(value.EggName or value.EggType or value.PetEggName)
+            else name=invName(value.GearName or value.GearType or value.ItemName) end
+            amount=invQuantity(value)
+            if name and amount==nil then amount=1 end
+        end
+        if not name and type(key)=="string" then
+            if kind=="eggs" then name=normalizeEggCatalogName(key)
+            elseif type(value)=="number" or (type(value)=="table" and invQuantity(value)~=nil) then name=invName(key) end
+            amount=invQuantity(value)
+        end
+        if not name or amount==nil then return nil end
+        if kind=="eggs" and not normalizeEggCatalogName(name) then return nil end
+        if amount>0 then out[name]=(out[name] or 0)+amount end
+    end
+    return out
+end
+local function invCurrency(data)
+    local out={}
+    local function add(key,v)
+        if type(key)~="string" or not key:match("^[%a][%w _-]*$") or #key>80 then return end
+        local low=lower(key)
+        if not (low=="sheckles" or low=="tokens" or low=="chi" or low=="fairypoints" or low:find("coin",1,true) or low:find("token",1,true) or low:find("currency",1,true) or low:find("points",1,true)) then return end
+        if type(v)=="table" then v=v.Balance or v.Amount or v.Value or v.Count end
+        local n=invNum(v,1e100,false)
+        if n~=nil and out[key]==nil then out[key]=n end
+    end
+    for _,key in ipairs({"Sheckles","Tokens","Chi","FairyPoints","GardenCoins"}) do add(key,data[key]) end
+    for _,root in ipairs({"CurrencyData","Currencies","EventCurrencies","SpecialCurrency","Wallet","GardenCoinData"}) do
+        local t=data[root]
+        if type(t)=="table" then for k,v in pairs(t) do add(k,v) end end
+    end
+    for k,v in pairs(data) do if type(v)=="number" then add(k,v) end end
+    if next(out)==nil then return nil end
+    return out
+end
+-- ===== NOMO WEB API V3.24 =====
+-- Restricted uploader; only an account-specific upload token is accepted.
+local webApiAckStamp, webApiOrigin, webApiRegistryVersion, webApiOddsVersion = 0, "", nil, nil
+local webApiStatus, webApiNextTry, webApiFailures = "not_configured", 0, 0
+local webApiLastSig, webApiPreviousTs, webApiIdentity = nil, nil, nil
+local webApiCatalogueChecked, webApiCatalogueCheckAt = nil, 0
+local webApiAutoSession, webApiAutoIdentity, webApiAutoNext, webApiAutoGardenChecked = nil, nil, 0, false
+local function webApiReadConfig(filename)
+    if type(readfile)~="function" then return nil end
+    local ok,raw=pcall(readfile,Config.WriteFolder.."/"..filename)
+    if not ok or type(raw)~="string" or #raw>8192 then return nil end
+    local decoded,value=pcall(function()return HttpService:JSONDecode(raw)end)
+    return decoded and type(value)=="table" and value or nil
+end
+local function webApiHostValid(host)
+    return type(host)=="string" and #host<=200 and host:match("^https://[%w%.%-]+$") and host:find("%.")
+end
+local function webApiManualConfig(cfg)
+    local uid=tostring(LocalPlayer.UserId)
+    if type(cfg)~="table" or cfg.enabled==false or cfg.version~=1 or tostring(cfg.uid)~=uid then return nil end
+    if not webApiHostValid(cfg.origin) or type(cfg.key)~="string" or #cfg.key~=72 or not cfg.key:match("^nomo_up_[0-9a-f]+$") then return nil end
+    return {origin=cfg.origin,key=cfg.key,uid=uid,catalogue=cfg.catalogue==true,automatic=cfg.automatic==true}
+end
+local function webApiRequest(cfg,route,body)
+    local http
+    if type(request)=="function" then http=request
+    elseif type(http_request)=="function" then http=http_request
+    elseif type(syn)=="table" and type(syn.request)=="function" then http=syn.request
+    end
+    -- Use namespaced executor adapters without making the upload key a query parameter.
+    if not http then
+        local env=getgenv()
+        if type(env.http)=="table" and type(env.http.request)=="function" then http=env.http.request
+        elseif type(env.fluxus)=="table" and type(env.fluxus.request)=="function" then http=env.fluxus.request end
+    end
+    if not http then return nil,"request_unavailable" end
+    local encoded=HttpService:JSONEncode(body)
+    if #encoded>1000000 then return nil,"payload_too_large" end
+    local ok,result=pcall(http,{Url=cfg.origin..route,Method="POST",Headers={
+        ["Content-Type"]="application/json",[route=="/web-api/enroll" and "X-Nomo-Enroll-Key" or "X-Nomo-Upload-Key"]=cfg.key},Body=encoded,Redirect=false})
+    if not ok or type(result)~="table" then return nil,"network_error" end
+    local code=tonumber(result.StatusCode or result.Status) or 0
+    local raw=result.Body or result.body
+    if type(raw)~="string" or #raw>100000 then return nil,"http_"..tostring(code) end
+    local parsed,value=pcall(function()return HttpService:JSONDecode(raw)end)
+    if not parsed or type(value)~="table" then return nil,"http_"..tostring(code) end
+    if code<200 or code>=300 or value.ok~=true then
+        local err=type(value.error)=="string" and value.error:match("^[%w_%-]+$") and value.error or "http_"..tostring(code)
+        return nil,err,tonumber(value.retry_after)
+    end
+    return value
+end
+local function webApiConfig()
+    local uid=tostring(LocalPlayer.UserId)
+    -- Paste-only setup: private global override or the key at the top of this file.
+    -- All accounts use the same enrollment key; the Worker issues scoped tokens silently.
+    local pasted=getgenv().NOMO_WEB_API_KEY
+    if type(pasted)~="string" or pasted=="" then pasted=NOMO_WEB_API_KEY end
+    local cfg
+    if type(pasted)=="string" and pasted~="" then
+        cfg={version=2,enabled=true,origin=getgenv().NOMO_WEB_API_WORKER or NOMO_WEB_API_WORKER,enrollment_key=pasted}
+    else
+        -- Backward compatibility only; no JSON setup is required in paste mode.
+        if type(Config.WebAPI)=="table" then return webApiManualConfig(Config.WebAPI),"invalid_manual_config" end
+        local manual=webApiReadConfig("web_api_"..uid..".json")
+        if manual then return webApiManualConfig(manual),"invalid_manual_config" end
+        cfg=Config.WebAPIAuto
+        if type(cfg)~="table" then cfg=webApiReadConfig("web_api_auto.json") end
+    end
+    if not cfg then return nil,"not_configured" end
+    if cfg.enabled==false or cfg.version~=2 or not webApiHostValid(cfg.origin)
+        or type(cfg.enrollment_key)~="string" or #cfg.enrollment_key~=76
+        or not cfg.enrollment_key:match("^nomo_enroll_[0-9a-f]+$") then return nil,"invalid_auto_config" end
+    local identity=cfg.origin.."|"..cfg.enrollment_key
+    if identity~=webApiAutoIdentity then
+        webApiAutoIdentity=identity;webApiAutoSession=nil;webApiAutoNext=0;webApiAutoGardenChecked=false
+    end
+    if not webApiAutoSession then
+        local cached=webApiManualConfig(webApiReadConfig("web_api_auto_"..uid..".json"))
+        if cached and cached.origin==cfg.origin and cached.automatic then webApiAutoSession=cached end
+    end
+    -- A Trade World enrolment may later enter Garden and become the publisher.
+    -- One check per Garden session; cache the account token for all normal reports.
+    local gardenCheck=game.PlaceId==126884695634066 and not webApiAutoGardenChecked
+    if webApiAutoSession and (not gardenCheck or os.time()<webApiAutoNext) then return webApiAutoSession end
+    if os.time()<webApiAutoNext then return nil,webApiStatus end
+    local res,err,retry=webApiRequest({origin=cfg.origin,key=cfg.enrollment_key},"/web-api/enroll",{
+        version=1,uid=uid,username=LocalPlayer.Name,place_id=tostring(game.PlaceId)})
+    if not res then
+        webApiAutoNext=os.time()+math.max(300,math.min(3600,tonumber(retry) or 900))
+        -- A previously enrolled credential can continue reporting. A revoked key
+        -- remains rejected by the report endpoint; enrollment cannot resurrect it.
+        if webApiAutoSession then return webApiAutoSession end
+        return nil,err or "enroll_failed"
+    end
+    local raw={version=1,enabled=true,uid=uid,origin=cfg.origin,key=res.key,catalogue=res.catalogue==true,automatic=true}
+    local linked=webApiManualConfig(raw)
+    if res.uid~=uid or not linked then return nil,"invalid_enroll_ack" end
+    webApiAutoSession=linked;webApiAutoGardenChecked=game.PlaceId==126884695634066;webApiAutoNext=0
+    safeMakeFolder(Config.WriteFolder)
+    safeWrite(Config.WriteFolder.."/web_api_auto_"..uid..".json",HttpService:JSONEncode(raw))
+    return linked
+end
+local function webApiCanonical(v)
+    if type(v)~="table" then return HttpService:JSONEncode(v) end
+    local keys={}
+    for k in pairs(v) do table.insert(keys,k) end
+    table.sort(keys,function(a,b)return tostring(a)<tostring(b) end)
+    local out={}
+    for _,k in ipairs(keys) do table.insert(out,HttpService:JSONEncode(tostring(k))..":"..webApiCanonical(v[k])) end
+    return "{"..table.concat(out,",").."}"
+end
+local function webApiSignature(snapshot)
+    local rows={}
+    if type(snapshot.pets)=="table" then
+        for _,r in ipairs(snapshot.pets) do table.insert(rows,webApiCanonical(r)) end
+        table.sort(rows)
+    end
+    return webApiCanonical({username=snapshot.username,place_id=snapshot.place_id,pets_known=snapshot.pets~=nil,
+        pets=rows,eggs=snapshot.eggs,gear=snapshot.gear,currency=snapshot.currency})
+end
+local function webApiMeta()
+    local r,o=webApiRegistrySnapshot,webApiOddsSnapshot
+    if not r then return nil end
+    return {game_version=r.game_version,pet_count=#r.pets,mapped_count=r.mapped_pets,egg_count=#r.eggs,
+        mutation_count=#r.mutations,odds_count=o and o.game_version==r.game_version and #o.eggs or nil}
+end
+local function webApiUpload(snapshot)
+    local cfg,configError=webApiConfig()
+    if not cfg then webApiStatus=configError or "not_configured";webApiOrigin="";return end
+    local identity=cfg.origin.."|"..cfg.key
+    if identity~=webApiIdentity then
+        webApiIdentity=identity;webApiLastSig=nil;webApiPreviousTs=nil;webApiNextTry=0;webApiFailures=0
+        webApiCatalogueChecked=nil;webApiCatalogueCheckAt=0;webApiAckStamp=0;webApiRegistryVersion=nil;webApiOddsVersion=nil
+    end
+    webApiOrigin=cfg.origin
+    if os.time()<webApiNextTry then return end
+    local sig=webApiSignature(snapshot)
+    local body={version=1,uid=cfg.uid}
+    if sig==webApiLastSig and webApiPreviousTs then body.previous_ts=webApiPreviousTs else body.inventory=snapshot end
+    local meta=(cfg.catalogue or cfg.automatic) and webApiMeta() or nil
+    local metaKey=meta and webApiCanonical(meta) or nil
+    if meta and (metaKey~=webApiCatalogueChecked or os.time()-webApiCatalogueCheckAt>=21600) then body.catalogue_meta=meta end
+    local result,err,retry=webApiRequest(cfg,"/web-api/report",body)
+    if not result then
+        if err=="need_snapshot" then webApiLastSig=nil;webApiPreviousTs=nil end
+        webApiFailures=math.min(webApiFailures+1,5)
+        webApiNextTry=os.time()+math.max(math.min(tonumber(retry) or 0,3600),math.min(300*2^(webApiFailures-1),3600))
+        if err=="unauthorized" or err=="account_mismatch" then webApiNextTry=os.time()+3600 end
+        webApiStatus=err or "report_failed";return
+    end
+    if type(result.accepted_ts)~="number" then webApiStatus="invalid_ack";return end
+    webApiAckStamp=snapshot.ts;webApiPreviousTs=result.accepted_ts;webApiLastSig=sig
+    webApiFailures=0;webApiNextTry=0;webApiStatus="synced"
+    local needs=result.catalogue_needed
+    if cfg.automatic and type(result.catalogue_scope)=="boolean" then
+        cfg.catalogue=result.catalogue_scope
+        if meta and not cfg.catalogue then webApiCatalogueChecked=metaKey;webApiCatalogueCheckAt=os.time()
+        elseif cfg.catalogue and type(needs)~="table" then webApiCatalogueChecked=nil end
+    end
+    if meta and type(needs)=="table" then
+        local publish={version=1,uid=cfg.uid}
+        if needs.registry then publish.registry=webApiRegistrySnapshot else webApiRegistryVersion=meta.game_version end
+        if needs.odds then publish.odds=webApiOddsSnapshot elseif meta.odds_count~=nil then webApiOddsVersion=meta.game_version end
+        if publish.registry or publish.odds then
+            local ack,why=webApiRequest(cfg,"/web-api/catalogue",publish)
+            if ack then
+                if ack.registry then webApiRegistryVersion=meta.game_version end
+                if ack.odds then webApiOddsVersion=meta.game_version end
+                webApiCatalogueChecked=metaKey;webApiCatalogueCheckAt=os.time()
+            else webApiStatus="catalogue_"..tostring(why or "failed") end
+        else webApiCatalogueChecked=metaKey;webApiCatalogueCheckAt=os.time() end
+    end
+end
+getgenv().NOMO_WEB_API_LINK=function(key,origin)
+    if type(key)~="string" or #key~=76 or not key:match("^nomo_enroll_[0-9a-f]+$") then return false,"invalid_api_key" end
+    if origin~=nil and not webApiHostValid(origin) then return false,"invalid_worker_origin" end
+    getgenv().NOMO_WEB_API_KEY=key
+    if origin then getgenv().NOMO_WEB_API_WORKER=origin end
+    webApiStatus="link_pending"
+    -- Next regular inventory scan links automatically; no parallel uploads.
+    return true,"Will link on the next inventory scan"
+end
+getgenv().NOMO_WEB_API_STATUS=function()
+    local status={status=webApiStatus,origin=webApiOrigin,uid=tostring(LocalPlayer.UserId),
+        last_ack_ts=webApiAckStamp,next_retry_ts=webApiNextTry,registry_version=webApiRegistryVersion,odds_version=webApiOddsVersion}
+    print("[NOMO WEB API] "..HttpService:JSONEncode(status))
+    return status
+end
+-- ===== END NOMO WEB API =====
+
+local function collectOwnInventory()
+    if game.PlaceId~=126884695634066 and game.PlaceId~=129954712878723 then return false end
+    local signal=gameSessionSignal()
+    if signal=="no_game" or signal=="loading" or #serviceTexts>0 then return false end
+    local data=getLiveData()
+    if type(data)~="table" then return false end
+    local pd=type(data.PetsData)=="table" and data.PetsData or {}
+    local pets=invOwnPets(data)
+    local eggs=invStacks(invUnwrap(invTable(pd.PetEggInventory,pd.EggInventory,data.PetEggInventory,data.EggInventory,pd.PetEggs,pd.Eggs,data.PetEggs,data.Eggs)),"eggs")
+    local gear=invStacks(invUnwrap(invTable(data.GearInventory,type(data.GearData)=="table" and data.GearData.GearInventory or nil,type(data.InventoryData)=="table" and data.InventoryData.GearInventory or nil)),"gear")
+    local currency=invCurrency(data)
+    if pets==nil and eggs==nil and gear==nil and currency==nil then return false end
+    local stamp=os.time()
+    local snapshot={version=1,uid=tostring(LocalPlayer.UserId),username=LocalPlayer.Name,ts=stamp,place_id=tostring(game.PlaceId),
+        weight_mode="age1_base",pets=pets,eggs=eggs,gear=gear,currency=currency}
+    local ok=safeWrite(Config.WriteFile..".inventory.json",HttpService:JSONEncode(snapshot))
+    if ok then inventorySnapshotTs=stamp end
+    -- Direct reporting runs from the collected snapshot even without filesystem support.
+    local sent=pcall(webApiUpload,snapshot)
+    if not sent then webApiStatus="client_error" end
+    return ok or webApiAckStamp==stamp
+end
+-- ===== END INVENTORY SNAPSHOT =====
 
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
@@ -38342,6 +38875,15 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        inventory_snapshot_ts = inventorySnapshotTs,
+        web_api_auto_link = true,
+        web_api_paste_key = true,
+        web_api_ack_ts = webApiAckStamp,
+        web_api_origin = webApiOrigin,
+        web_api_registry_version = webApiRegistryVersion,
+        web_api_odds_version = webApiOddsVersion,
+        web_api_status = webApiStatus,
+        egg_odds_ready = eggOddsReady,
         pet_registry_fast_start = true, -- V4.81.280 loader capability
         pet_registry_ready = registryReady,
         pet_registry_game_version = registryVersion,
@@ -38505,6 +39047,15 @@ task.spawn(function()
         if not Config.Enabled or Config.Stop then return end
         local ok, ready = pcall(collectRegistry)
         if ok and ready then return end
+    end
+end)
+
+-- Inventory runs outside the two-second heartbeat; retry only when data is missing.
+task.spawn(function()
+    task.wait(math.random(1,12))
+    while Config.Enabled and not Config.Stop do
+        local ok, ready=pcall(collectOwnInventory)
+        task.wait(ok and ready and 300 or (webApiStatus~="not_configured" and 300 or 15))
     end
 end)
 
@@ -40093,7 +40644,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            6,
+            11,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -40127,7 +40678,8 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
                         continue
                     _write_nomo_autoexec_text(
                         path,
-                        source_fn(),
+                        (source_fn(_web_api_loader_credentials(old))
+                         if tag == "pet-counter" else source_fn()),
                         backup_tag=f"pre-{tag}-rev{target_revision}",
                     )
                     changed += 1
@@ -40137,7 +40689,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
 
 
 MARKET_LOADER_AUTOEXEC_TEMPLATE = r'''-- NOMO Market / GAG loader
--- NOMO Market loader revision 8
+-- NOMO Market loader revision 10
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -40838,7 +41390,85 @@ def _lua_long_string(text):
     raise ValueError("unable to create safe Lua long string")
 
 
-def pet_counter_autoexec_source():
+# ===== OPTION 13 SHARED WEB API AUTO-PROVISION (V4.81.286) =====
+def _web_api_validate_loader_credentials(origin, key):
+    origin, key = str(origin or ""), str(key or "")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]{1,192}", origin) or "." not in origin[8:]:
+        return None
+    if not re.fullmatch(r"nomo_enroll_[0-9a-f]{64}", key):
+        return None
+    return origin, key
+
+
+def _web_api_loader_credentials(source):
+    """Recover only a previous NOMO provisioned block, never arbitrary Lua."""
+    head = str(source or "")[:1600]
+    match = re.search(
+        r'^-- NOMO WEB API AUTO-PROVISIONED\n'
+        r'getgenv\(\)\.NOMO_WEB_API_WORKER = "([^"\n]+)"\n'
+        r'getgenv\(\)\.NOMO_WEB_API_KEY = "([^"\n]+)"\n',
+        head, re.M,
+    )
+    return _web_api_validate_loader_credentials(*match.groups()) if match else None
+
+
+def _web_api_install_credentials(cfg, resolved):
+    """Fetch the SAME restricted enrollment key once per setup batch.
+    Existing Worker v5.7 preserves its allowlist on later download calls.
+    Add newly verified selected UIDs without replacing the current publisher.
+    Never write or print the admin secret into a Lua loader.
+    """
+    origin = cloudflare_base_url(cfg)
+    if not _web_api_validate_loader_credentials(origin, "nomo_enroll_" + "0" * 64):
+        return None, "Worker URL missing or invalid"
+    if is_placeholder_value(cfg.get("cloudflare_secret")):
+        return None, "NOMO backend credentials unavailable"
+    uids = sorted({str(uid) for _, uid in resolved.values()
+                   if re.fullmatch(r"[1-9][0-9]{0,19}", str(uid or ""))})
+    try:
+        result, err = cloudflare_request(cfg, "POST", "/web-api/auto", {
+            "action": "download", "extra_uids": uids, "publisher_uid": "",
+        })
+        if err or not isinstance(result, dict) or result.get("ok") is not True or not result.get("enabled"):
+            return None, "Worker Web API unavailable; check Worker v5.7 / D1 migration"
+        credentials = _web_api_validate_loader_credentials(origin, result.get("enrollment_key"))
+        if not credentials:
+            return None, "Worker did not return a valid shared key"
+        allowed = result.get("extra_uids")
+        if not isinstance(allowed, list):
+            return None, "Worker returned invalid auto-link settings"
+        missing = set(uids) - set(allowed)
+        if missing:
+            # Older Worker download is deliberately non-destructive. Merge only
+            # verified selected UIDs; keep all previous extra UIDs and publisher.
+            merged = sorted(set(allowed) | missing)
+            if len(merged) > 500:
+                return credentials, "Key fetched; additional UID limit reached"
+            saved, err = cloudflare_request(cfg, "POST", "/web-api/auto", {
+                "action": "save", "extra_uids": merged,
+                "publisher_uid": result.get("publisher_uid") or "",
+            })
+            if err or not isinstance(saved, dict) or saved.get("ok") is not True or not missing.issubset(set(saved.get("extra_uids") or [])):
+                return credentials, "Key fetched; some selected UIDs could not be added"
+        return credentials, f"Shared key obtained; {len(uids)} verified account UID(s) allowed"
+    except Exception:
+        return None, "Web API provisioning unavailable; previous local key retained if present"
+
+
+def _web_api_install_for_path(path, credentials, *, preserve=True, origin=""):
+    if credentials or not preserve:
+        return credentials
+    try:
+        previous = _web_api_loader_credentials(path.read_text(encoding="utf-8"))
+        if previous and (not origin or previous[0] == origin):
+            return previous
+    except (OSError, UnicodeError):
+        pass
+    return None
+# ===== END V4.81.286 =====
+
+
+def pet_counter_autoexec_source(web_api=None):
     """Build upgrade-aware remote -> per-UID last-good -> embedded AutoExec loader.
 
     V4.81.20 only promotes a remote counter to cache after it compiles and its
@@ -40848,10 +41478,20 @@ def pet_counter_autoexec_source():
     remote_url = json.dumps(NOMO_PET_COUNTER_URL)
     embedded = _lua_long_string(PET_COUNTER_FALLBACK_TEMPLATE)
 
+    provision = ""
+    if web_api:
+        checked = _web_api_validate_loader_credentials(*web_api)
+        if checked:
+            origin, key = checked
+            provision = (
+                "-- NOMO WEB API AUTO-PROVISIONED\n"
+                f"getgenv().NOMO_WEB_API_WORKER = {json.dumps(origin)}\n"
+                f"getgenv().NOMO_WEB_API_KEY = {json.dumps(key)}\n"
+            )
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 6
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.22
-
+-- NOMO Pet Counter loader revision 11
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.26
+{provision}
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local COUNTER_URL = {remote_url}
@@ -40868,6 +41508,10 @@ local function validCounterSource(text)
         and string.find(text, \"garden_upgrade_purchases\", 1, true) ~= nil -- V4.81.276
         and string.find(text, \"pet_registry_ready\", 1, true) ~= nil -- V4.81.279
         and string.find(text, \"pet_registry_fast_start\", 1, true) ~= nil -- V4.81.280
+        and string.find(text, \"inventory_snapshot_ts\", 1, true) ~= nil -- V4.81.282
+        and string.find(text, \"web_api_ack_ts\", 1, true) ~= nil -- V4.81.283
+        and string.find(text, \"web_api_auto_link\", 1, true) ~= nil -- V4.81.284
+        and string.find(text, \"web_api_paste_key\", 1, true) ~= nil -- V4.81.285
 end
 
 local function ensureCacheFolder()
@@ -40943,7 +41587,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.21\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.26\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
@@ -41370,7 +42014,11 @@ def autoexec_view_files(cfg):
         if err:
             print(col(err, RED))
         else:
-            lines = content.splitlines()
+            lines = [
+                'getgenv().NOMO_WEB_API_KEY = "[hidden]"'
+                if re.match(r'^getgenv\(\)\.NOMO_WEB_API_KEY\s*=', line) else line
+                for line in content.splitlines()
+            ]
             if not lines:
                 print(col("<empty file>", YELLOW))
             else:
@@ -41443,18 +42091,21 @@ def autoexec_install_pet_counter(cfg):
     clear()
     banner("PET COUNTER TEMPLATE", cfg)
     print(col("File: " + AUTOEXEC_PET_COUNTER_FILE, BOLD))
-    counter_source = pet_counter_autoexec_source()
-    print(counter_source.rstrip())
-    print("")
-    print(col("This creates a separate file and does not overwrite nomo_autoexec.lua.", DIM))
-    _write_autoexec_script(
-        selected,
-        path_mode,
-        AUTOEXEC_PET_COUNTER_FILE,
-        counter_source,
-        cfg,
-        replace_prompt=False,
-    )
+    packages = [str(tab.get("package") or "") for tab in selected]
+    resolved = {}
+    if not cfg.get("local_rejoin_only"):
+        for pkg in packages:
+            name, uid = get_username_from_package_api(pkg)
+            if name and uid:
+                resolved[pkg] = (name, uid)
+        credentials, status = _web_api_install_credentials(cfg, resolved)
+    else:
+        credentials, status = None, "Existing Lua key preserved; use Option 13 for new provisioning"
+    print(col(status, CYAN if credentials else YELLOW))
+    results = _setup_install_counter_for_packages(cfg, packages, path_mode, web_api=credentials)
+    for pkg, ok, note in results:
+        print(f"  {short_pkg(pkg):<10} {col('OK' if ok else 'FAILED', GREEN if ok else RED)}  {note}")
+    pause()
 
 
 def autoexec_install_market_loader(cfg):
@@ -48944,7 +49595,7 @@ def _print_setup_legacy_autoexec_cleanup(results):
     )
 
 
-def _setup_install_counter_for_packages(cfg, packages, path_mode):
+def _setup_install_counter_for_packages(cfg, packages, path_mode, *, web_api=None, preserve_web_api=True):
     tabs_by_pkg = {str(t.get("package") or ""): t for t in autoexec_tabs(cfg)}
     selected_tabs = [tabs_by_pkg[p] for p in packages if p in tabs_by_pkg]
     results = []
@@ -48964,15 +49615,19 @@ def _setup_install_counter_for_packages(cfg, packages, path_mode):
             if key in written:
                 ok, note = written[key]
                 ok_count += 1 if ok else 0
-                notes.append(f"shared global file: {path}" if ok else note)
+                notes.append(f"shared global file: {note}" if ok else note)
                 continue
 
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                _write_nomo_autoexec_text(path, pet_counter_autoexec_source())
-                written[key] = (True, f"saved: {path}")
+                creds = _web_api_install_for_path(path, web_api, preserve=preserve_web_api,
+                                                   origin=cloudflare_base_url(cfg))
+                source = pet_counter_autoexec_source(creds)
+                _write_nomo_autoexec_text(path, source)
+                note = f"saved: {path} | Web API: {'embedded' if creds else 'not provisioned'}"
+                written[key] = (True, note)
                 ok_count += 1
-                notes.append(f"saved: {path}")
+                notes.append(note)
             except Exception as exc:
                 note = str(exc)
                 written[key] = (False, note)
@@ -50062,7 +50717,7 @@ def new_redfinger_setup_wizard(cfg=None):
     role_label = "LOCAL REJOIN ONLY" if role == "local" else role.upper()
     if ascension:
         role_label = "ASCENSION"
-        print("Dedicated device setup disables reporting and enables only selected packages.")
+        print("Dedicated device setup disables legacy Termux reporting; direct Lua inventory sync is enabled.")
         print("Stop other rejoiners first. Cloud setup creates missing EXO File1 files with empty teams.")
 
     clear()
@@ -50094,7 +50749,7 @@ def new_redfinger_setup_wizard(cfg=None):
 
     if ascension:
         print("Selected: " + ", ".join(selected))
-        print("Only these clones will be enabled. Reporting stays off.")
+        print("Only these clones will be enabled. Legacy Termux reporting stays off; direct Lua sync is automatic.")
         print("Setup stops selected clones, applies layout and installs Hatching settings including gifts.")
         if not _setup_yes_no(f"Apply Ascension setup to {len(selected)} clones?", default=True):
             return
@@ -50153,7 +50808,8 @@ def new_redfinger_setup_wizard(cfg=None):
 
     clear()
     banner("SETUP: USERNAMES", cfg)
-    refresh_usernames_for_packages(cfg, selected)
+    web_api_resolved = {}
+    refresh_usernames_for_packages(cfg, selected, resolved_out=web_api_resolved)
     cfg = load_config()
 
     clear()
@@ -50262,7 +50918,21 @@ def new_redfinger_setup_wizard(cfg=None):
     tabs_by_pkg = {str(t.get("package") or ""): t for t in autoexec_tabs(cfg)}
     selected_tabs = [tabs_by_pkg[p] for p in selected if p in tabs_by_pkg]
     _print_autoexec_full_paths(selected_tabs, cfg, "Pet Counter destination path(s)")
-    counter_results = _setup_install_counter_for_packages(cfg, selected, "1")
+    # ===== OPTION 13 NO-PASTE WEB API (V4.81.286) =====
+    # Ascension keeps legacy Termux reporter disabled, but direct Lua is enabled.
+    # Explicit Local Rejoin Only (role 4) remains local-only.
+    web_api_enabled = role != "local" or ascension
+    web_api, web_api_setup_status = None, "Disabled (Local Rejoin Only)"
+    if web_api_enabled:
+        web_api, web_api_setup_status = _web_api_install_credentials(cfg, web_api_resolved)
+        unresolved = len(set(selected) - set(web_api_resolved))
+        if unresolved:
+            web_api_setup_status += f"; {unresolved} account UID(s) unresolved (existing registered UIDs can still link)"
+    print(col("Direct Web API: " + web_api_setup_status, GREEN if web_api else YELLOW))
+    counter_results = _setup_install_counter_for_packages(
+        cfg, selected, "1", web_api=web_api, preserve_web_api=web_api_enabled,
+    )
+    # ===== END V4.81.286 =====
 
     booster_probe_results = []
     if role == "booster":
@@ -50629,6 +51299,7 @@ def new_redfinger_setup_wizard(cfg=None):
 
     print("")
     print(col("Pet Counter:", BOLD))
+    print("  Direct Web API: " + web_api_setup_status)
     for pkg, ok, note in counter_results:
         print(f"  {short_pkg(pkg):<10} {col('OK' if ok else 'FAILED', GREEN if ok else RED)}  {note}")
 
