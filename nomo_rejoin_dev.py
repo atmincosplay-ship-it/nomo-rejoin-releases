@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
+# V4.81.294 — manual Option 17 EXO/Pandora settings publishing from a selected account.
 # V4.81.293 — sync verified pet/egg Icon IDs; previous odds and inventory preserved.
 # V4.81.287 — inventory collection and visible sync diagnostics.
 # V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
@@ -2420,7 +2421,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.293"
+__version__ = "V4.81.294"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -34672,16 +34673,21 @@ def _exo_scrub_master_pet_identity(obj):
     return result
 
 
-def _exo_build_identity_safe_master(master_obj, existing_obj=None):
+def _exo_build_identity_safe_master(master_obj, existing_obj=None, *, settings_only=False):
     """Master wins everywhere except per-account pet UUID/team identity."""
-    result = _exo_scrub_master_pet_identity(master_obj)
+    result = _cfgpub_scrub(master_obj) if settings_only else _exo_scrub_master_pet_identity(master_obj)
     preserved = {}
 
     if isinstance(existing_obj, dict):
         preserved = _exo_collect_pet_identity(existing_obj)
+        if settings_only:
+            preserved.update(_cfgpub_local_private(existing_obj))
+            # A private parent already retains the full value, including nested teams.
+            preserved = {path: value for path, value in preserved.items()
+                         if not any(path[:n] in preserved for n in range(1, len(path)))}
         for path, value in preserved.items():
             # Never overwrite a normal setting with a legacy team path.
-            node = master_obj
+            node = result if settings_only else master_obj
             for index, key in enumerate(path):
                 if key not in node:
                     break
@@ -34838,7 +34844,8 @@ def _verify_exotic_install_plan(manifest, plan):
                 # Reconstruct from the master and the pre-write snapshot only.
                 # Target-only team paths (including their parents) are intentional.
                 preserved = snapshots.get(suffix, {}) or {}
-                merged = _exo_scrub_master_pet_identity(expected)
+                settings_only = parsed.get("groups.json", {}).get("nomoSettingsOnly") is True
+                merged = _cfgpub_scrub(expected) if settings_only else _exo_scrub_master_pet_identity(expected)
                 for path, value in preserved.items():
                     _exo_set_path(merged, path, value)
                 difference = _exo_first_difference(merged, actual)
@@ -35168,7 +35175,8 @@ def install_exotic_master_plan(manifest, plan):
             target = exo_dir / f"{uid}{suffix}"
             existing_obj = file1 if suffix == "file1.json" else _exo_load_json_file(target)
             try:
-                final_obj, preserved = _exo_build_identity_safe_master(master_obj, existing_obj)
+                final_obj, preserved = _exo_build_identity_safe_master(master_obj, existing_obj,
+                    settings_only=parsed.get("groups.json", {}).get("nomoSettingsOnly") is True)
             except ValueError as exc:
                 return False, f"{target.name}: {exc}. Nothing written.", []
 
@@ -35535,6 +35543,478 @@ def _pandora_menu(cfg, cloud=False):
     print(f"Verified {count} changed files. Selected packages remain stopped.")
 
 
+# ===== TERMUX CONFIG PUBLISH (V4.81.294) =====
+# Manual, read-only source selection. Never uploads a workspace or session file.
+_CFGPUB_MAX_FILE = 4_000_000
+_CFGPUB_ROLE_FILES = ("file1_default.json", "file1_hatching.json", "file1_market.json")
+_CFGPUB_EXO_ALLOWED = {"groups.json", *_CFGPUB_ROLE_FILES, "file2.json", "filesession.json", "gag2.json"}
+_CFGPUB_PANDORA_PRIVATE = re.compile(r"key|webhook|discord|secret|password|cookie|license|paste config|^selectedPets$|^_ts$|^Dropdown_Core Team_Core Team Pets$", re.I)
+
+def _cfgpub_private_key(key):
+    name = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    return (name in {"key", "token", "auth", "authorization", "cookie", "username", "userid", "uid", "accountid",
+                     "accountname", "session", "sessionid", "account", "selectedpets", "petuuid", "ts", "apikey", "accesskey"}
+            or any(x in name for x in ("password", "secret", "cookie", "apikey", "accesskey", "authtoken",
+                                       "authorization", "accesstoken", "refreshtoken", "sessiontoken",
+                                       "licensekey", "webhook", "discord", "privatekey", "publishingkey", "publishkey",
+                                       "roblosecurity", "privateserver", "serverlink", "sessionid", "credential",
+                                       "pasteconfig", "executorKey".lower(), "logintoken", "premiumkey", "identitytoken", "authkey", "sessionkey", "clientsecret", "clientid", "accesscode", "license", "apiaccess", "authentication"))
+            or name.endswith(("token", "secret", "password", "cookie", "license", "apikey", "sessionkey")))
+
+def _cfgpub_private_value(value):
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    return (_exo_is_uuid_string(v) or bool(re.search(
+        r"(?i)(?:_\|WARNING:|\.ROBLOSECURITY|discord(?:app)?\.com/api/webhooks|"
+        r"\b(?:bearer|basic)\s+[A-Za-z0-9+/=._-]{8,}|(?:[?&](?:token|key|secret|code|privateServerLinkCode)=)|"
+        r"\bnomo_up_[A-Za-z0-9_-]+|\bnomo_enroll_[A-Za-z0-9_-]+)", v))
+        or bool(re.fullmatch(r"[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}", v))
+        or bool(re.fullmatch(r"[A-Za-z0-9_+/=-]{40,}", v)))
+
+def _cfgpub_list_private(items, pandora=False):
+    for item in items:
+        if _cfgpub_private_value(item):
+            return True
+        if isinstance(item, list) and _cfgpub_list_private(item, pandora):
+            return True
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if (_cfgpub_private_key(key) or (pandora and _CFGPUB_PANDORA_PRIVATE.search(key))
+                        or _exo_is_uuid_string(key) or _cfgpub_private_value(value)):
+                    return True
+                if isinstance(value, (dict, list)) and _cfgpub_list_private([value], pandora):
+                    return True
+    return False
+
+def _cfgpub_scrub(obj, pandora=False, stats=None, path=()):
+    """Remove private values, not the entire account's settings. Counts only."""
+    if stats is None:
+        stats = {"removed": 0}
+    out = {}
+    for key, val in obj.items():
+        child = path + (key,)
+        if (_cfgpub_private_key(key) or (pandora and _CFGPUB_PANDORA_PRIVATE.search(key))
+                or _exo_is_uuid_string(key) or _cfgpub_private_value(val)
+                or _exo_pet_identity_container(child, val)
+                or (isinstance(val, list) and _cfgpub_list_private(val, pandora))):
+            stats["removed"] += 1
+            continue
+        out[key] = _cfgpub_scrub(val, pandora, stats, child) if isinstance(val, dict) else copy.deepcopy(val)
+    return out
+
+def _cfgpub_local_private(obj, path=()):
+    """For settings-only EXO bundles, restore local private paths on install."""
+    out = {}
+    if not isinstance(obj, dict):
+        return out
+    for key, val in obj.items():
+        child = path + (key,)
+        if (_cfgpub_private_key(key) or _exo_is_uuid_string(key) or _cfgpub_private_value(val)
+                or (isinstance(val, list) and _cfgpub_list_private(val))):
+            out[child] = copy.deepcopy(val)
+        elif isinstance(val, dict):
+            out.update(_cfgpub_local_private(val, child))
+    return out
+
+def _cfgpub_read_doc(root, relative):
+    root = Path(root)
+    if not root.is_absolute():
+        raise ValueError("Executor Workspace path is unresolved.")
+    parts = Path(relative).parts
+    if not parts or any(x in ("..", "/", "") for x in parts):
+        raise ValueError("Invalid config path.")
+    path = root.joinpath(*parts)
+    anchor = root.resolve()
+    if path.resolve() != anchor.joinpath(*parts):
+        raise ValueError("Config path redirects outside its selected Workspace.")
+    cursor = root
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("Config path contains a symbolic link.")
+    if not path.is_file():
+        raise ValueError("Missing " + str(relative) + ". Open and save the script settings once.")
+    before = path.stat()
+    if before.st_size > _CFGPUB_MAX_FILE:
+        raise ValueError("Config exceeds the supported size: " + path.name)
+    with path.open("rb") as handle:
+        raw = handle.read(_CFGPUB_MAX_FILE + 1)
+    after = path.stat()
+    if (len(raw) != before.st_size or len(raw) > _CFGPUB_MAX_FILE or
+            (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size)):
+        raise ValueError("Config changed while reading. Save settings and retry.")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"), parse_constant=lambda x: (_ for _ in ()).throw(ValueError()))
+        if not isinstance(data, dict) or not data:
+            raise ValueError()
+    except (ValueError, UnicodeError, RecursionError):
+        raise ValueError("Invalid settings JSON: " + path.name) from None
+    return data, (root, relative, hashlib.sha256(raw).hexdigest())
+
+def _cfgpub_verify_source(records):
+    for root, path, digest in records:
+        _, check = _cfgpub_read_doc(root, path)
+        if check[2] != digest:
+            raise ValueError("Source settings changed since preview. Reopen upload to review the latest settings.")
+
+def _cfgpub_source(cfg, title, need_uid=True):
+    chosen = choose_packages_common(cfg, title, multi=False, installed_only=True,
+                                    include_discovered=False, configured_only=True, allow_all=False)
+    if not chosen:
+        return None
+    pkg = chosen[0]
+    tab = _tabs_by_package_for_workspace(cfg).get(pkg) or {}
+    root = _executor_workspace_root_for_tab(tab)
+    user = str(tab.get("user_name") or tab.get("username") or "").strip()
+    if not root or not Path(root).is_absolute() or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", user):
+        raise ValueError("Check the selected account username and executor Workspace in NOMO.")
+    # Resolve UID from exact owned local state/cached identity, not the first file.
+    uid = ""
+    state_path = str(tab.get("stat_file") or tab.get("state_file") or "").strip()
+    if state_path:
+        try:
+            state = _read_state_json_stable(Path(state_path))
+            if isinstance(state, dict):
+                reported = str(state.get("username") or "").strip()
+                if reported and reported.casefold() != user.casefold():
+                    raise RuntimeError("Selected account does not match its NOMO state report. Refresh the account identity first.")
+                if reported:
+                    uid = str(state.get("user_id") or "")
+        except (ValueError, OSError):
+            pass
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", uid):
+        cache = load_cookie_cache()
+        entry = cache.get(pkg, {}) if isinstance(cache, dict) else {}
+        if isinstance(entry, dict) and str(entry.get("username") or "").casefold() == user.casefold():
+            uid = str(entry.get("user_id") or entry.get("userID") or "")
+    if need_uid and not re.fullmatch(r"[1-9][0-9]{0,19}", uid):
+        raise ValueError("Selected account UID not available. Let its normal NOMO state report sync first.")
+    return {"pkg": pkg, "username": user, "uid": uid, "root": Path(root)}
+
+def _cfgpub_exo_doc(source, suffix):
+    if suffix not in ("file1.json", "file2.json", "gag2.json"):
+        raise ValueError("Unsupported EXO settings file.")
+    return _cfgpub_read_doc(source["root"], "exotichub99/" + source["uid"] + suffix)
+
+def _cfgpub_registry(cfg):
+    registry = _hatcher_registry_cfg(cfg, load_hatcher_config())
+    base = cloudflare_base_url(registry)
+    if is_placeholder_value(base):
+        base = DEFAULT_CLOUDFLARE_WORKER_URL
+    from urllib.parse import urlsplit
+    parsed = urlsplit(base)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.path not in ("", "/")
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError("Check the HTTPS Worker origin in your existing NOMO config.")
+    registry["cloudflare_worker_url"] = base.rstrip("/")
+    if is_placeholder_value(registry.get("cloudflare_secret")):
+        raise ValueError("Set the existing NOMO admin secret in your Cloudflare configuration first.")
+    return registry
+
+def _cfgpub_http(registry, route, *, archive=None, publish_secret=None):
+    """One explicit request; never redirect credentials, auto retry POST, or print response body."""
+    if route not in ("/exo/config", "/pandora/config"):
+        raise ValueError("Unsupported cloud config route.")
+    hold = _cloudflare_active_hold_message()
+    if hold:
+        raise ValueError("Cloudflare cooldown active. Try again later.")
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    is_post = archive is not None
+    headers = {"Content-Type": "application/json", "User-Agent": "nomo-rejoin/config-publish"}
+    headers["X-Nomo-Publish" if is_post else "X-Nomo-Secret"] = publish_secret if is_post else str(registry["cloudflare_secret"])
+    payload = json.dumps({"archive": archive}, ensure_ascii=False).encode("utf-8") if is_post else None
+    req = urllib.request.Request(cloudflare_base_url(registry) + route, data=payload,
+                                 headers=headers, method="POST" if is_post else "GET")
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=25) as res:
+            raw = res.read(2_000_001)
+            if len(raw) > 2_000_000:
+                raise ValueError("Cloud config response exceeds size limit.")
+            return res.status, json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            _cloudflare_set_rate_limit_hold("Config cloud HTTP 429")
+        if exc.code == 404 and not is_post:
+            try:
+                return 404, json.loads(exc.read(2048))
+            except (ValueError, OSError):
+                pass
+        return exc.code, {}
+    except (OSError, ValueError, TimeoutError):
+        raise ValueError("Cloud request unconfirmed. Check latest version before attempting another upload." if is_post
+                         else "Could not read latest cloud config. No upload sent.") from None
+
+def _cfgpub_latest(registry, route):
+    status, data = _cfgpub_http(registry, route)
+    if status == 404 and isinstance(data, dict) and data.get("error") == "Version unavailable":
+        return 0, None
+    if (status != 200 or not isinstance(data, dict) or data.get("ok") is not True
+            or type(data.get("version")) is not int or data["version"] <= 0 or not isinstance(data.get("archive"), str)):
+        raise ValueError(f"Could not read current cloud version (HTTP {status}). No upload sent.")
+    return data["version"], data["archive"]
+
+def _cfgpub_unpack_exo(archive):
+    import io
+    if not isinstance(archive, str) or len(archive) > 1_400_000:
+        raise ValueError("Existing EXO cloud archive is invalid.")
+    try:
+        raw = base64.b64decode(archive, validate=True)
+        with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+            names = bundle.namelist()
+            if (len(names) != len(set(names)) or not set(names) <= _CFGPUB_EXO_ALLOWED or
+                    not {"groups.json", *_CFGPUB_ROLE_FILES} <= set(names) or
+                    sum(f.file_size for f in bundle.infolist()) > 16_000_000):
+                raise ValueError()
+            docs = {name: json.loads(bundle.read(name)) for name in names}
+        if not all(isinstance(doc, dict) for doc in docs.values()):
+            raise ValueError()
+        return docs
+    except (ValueError, OSError, zipfile.BadZipFile, RuntimeError):
+        raise ValueError("Existing EXO cloud archive is invalid. No upload sent.") from None
+
+def _cfgpub_pack_exo(docs):
+    import io
+    import tempfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+        for name, data in docs.items():
+            bundle.writestr(name, json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+    raw = buf.getvalue()
+    with tempfile.NamedTemporaryFile(suffix=".zip") as temp:
+        temp.write(raw)
+        temp.flush()
+        ok, why, _ = _read_exotic_master_manifest(temp.name)
+        if not ok:
+            raise ValueError("Prepared EXO config invalid: " + why)
+    result = base64.b64encode(raw).decode("ascii")
+    if len(result) > 1_400_000:
+        raise ValueError("Prepared EXO config is too large for Cloudflare.")
+    return result
+
+def _cfgpub_role(source, groups):
+    local = _load_exo_uid_groups()
+    uid = source["uid"]
+    if uid in local["hatching"]:
+        return "hatching"
+    if uid in local["market"]:
+        return "market"
+    if uid in _normalize_exo_uid_set(groups.get("hatching", [])):
+        return "hatching"
+    if uid in _normalize_exo_uid_set(groups.get("market", [])):
+        return "market"
+    return ""
+
+def _cfgpub_choose_role(source, groups):
+    default = _cfgpub_role(source, groups)
+    print("Source:", source["username"], "•", short_pkg(source["pkg"]))
+    print("1. Hatching template   2. Market template   0. Cancel")
+    raw = input("Update which File1 role" + (f" [ENTER={default}]" if default else "") + "? ").strip()
+    return {"1": "hatching", "2": "market", "": default}.get(raw, "")
+
+def _cfgpub_exo_prepare(cfg, docs, source, role):
+    stats = {"removed": 0}
+    records = []
+    first, stamp = _cfgpub_exo_doc(source, "file1.json")
+    records.append(stamp)
+    first = _cfgpub_scrub(first, stats=stats)
+    if not first:
+        raise ValueError("Selected EXO File1 has no shareable settings.")
+    if docs is None:
+        other_role = "market" if role == "hatching" else "hatching"
+        print("No EXO master exists. Select the source for the other role to initialize both safely.")
+        other = _cfgpub_source(cfg, "INITIAL EXO MASTER: SELECT " + other_role.upper() + " ACCOUNT")
+        if not other:
+            return None
+        if other["uid"] == source["uid"]:
+            raise ValueError("First publish needs distinct Hatching and Market source accounts.")
+        known = _cfgpub_role(other, {})
+        if known and known != other_role:
+            raise ValueError("Second account is assigned to the wrong role in local UID groups.")
+        print("Other role source:", other["username"], "→", other_role)
+        second, stamp = _cfgpub_exo_doc(other, "file1.json")
+        records.append(stamp)
+        second = _cfgpub_scrub(second, stats=stats)
+        if not second:
+            raise ValueError("Second EXO File1 has no shareable settings.")
+        group = _load_exo_uid_groups()
+        group = {k: set(group[k]) for k in ("hatching", "market")}
+        for chosen_role, uid in ((role, source["uid"]), (other_role, other["uid"])):
+            for g in group.values(): g.discard(uid)
+            group[chosen_role].add(uid)
+        hatching, market = sorted(group["hatching"]), sorted(group["market"])
+        docs = {"groups.json": {"schemaVersion": 1, "hatching": hatching, "market": market,
+                "all": sorted(set(hatching + market)), "ungrouped": [], "hatchingAuto": False, "marketAuto": True},
+                "file1_default.json": first, f"file1_{role}.json": first, f"file1_{other_role}.json": second}
+    else:
+        # Existing cloud role config and groups survive, except private fields.
+        docs = copy.deepcopy(docs)
+        docs[f"file1_{role}.json"] = first
+    # Groups carry only validated UID ownership metadata, not arbitrary old fields.
+    old_groups = docs["groups.json"]
+    safe_groups = {}
+    for name in ("hatching", "market", "all", "ungrouped", "excluded"):
+        values = old_groups.get(name, [])
+        if not isinstance(values, list) or not all(re.fullmatch(r"[1-9][0-9]{0,19}", str(v)) for v in values):
+            raise ValueError("Existing EXO UID groups are invalid. No upload sent.")
+        safe_groups[name] = list(dict.fromkeys(str(v) for v in values))
+    for name in ("hatchingAuto", "marketAuto"):
+        if name in old_groups:
+            if type(old_groups[name]) is not bool:
+                raise ValueError("Existing EXO group flags are invalid.")
+            safe_groups[name] = old_groups[name]
+    safe_groups.update(schemaVersion=1, nomoSettingsOnly=True)
+    if old_groups.get("groupingMode") == "hatching_usernames_rest_market":
+        raise ValueError("Unsupported legacy EXO group format. No upload sent.")
+    docs["groups.json"] = safe_groups
+    docs.pop("filesession.json", None)  # Never distribute runtime/session state.
+    updated = [f"file1_{role}.json"]
+    print("Optional shared File2 / GAG2 settings affect BOTH roles.")
+    if input("Also update available shared settings from this source? [y/N] ").strip().lower() in ("y", "yes"):
+        for suffix in ("file2.json", "gag2.json"):
+            path = source["root"] / "exotichub99" / (source["uid"] + suffix)
+            if not path.exists() and not path.is_symlink():
+                continue
+            data, stamp = _cfgpub_exo_doc(source, suffix)
+            records.append(stamp)
+            docs[suffix] = _cfgpub_scrub(data, stats=stats)
+            if not docs[suffix]:
+                raise ValueError("No shareable settings in " + suffix)
+            updated.append(suffix)
+    for name in list(docs):
+        if name != "groups.json":
+            docs[name] = _cfgpub_scrub(docs[name], stats=stats)
+            if not docs[name]:
+                raise ValueError("No shareable settings in " + name)
+    return _cfgpub_pack_exo(docs), records, stats, updated
+
+def _cfgpub_pandora_prepare(source):
+    records, files, stats = [], {}, {"removed": 0}
+    for name, relative in _PANDORA_FILES.items():
+        path = str(Path("PandoruyHub") / "GAG" / source["username"] / relative)
+        raw, stamp = _cfgpub_read_doc(source["root"], path)
+        records.append(stamp)
+        files[name] = _cfgpub_scrub(raw, pandora=True, stats=stats)
+    doc = {"format": "pandora-hatch-config", "v": 1, "files": files}
+    _pandora_validate(doc)
+    archive = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if len(archive) > 400_000:
+        raise ValueError("Prepared Pandora config exceeds Cloudflare's size limit.")
+    return archive, records, stats, list(files)
+
+def _cfgpub_hidden_key(prompt):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt).strip()
+        except (getpass.GetPassWarning, EOFError):
+            raise ValueError("Hidden input unavailable. Use an interactive Termux session.") from None
+
+def _cfgpub_key_path():
+    return Path.home() / ".nomo" / "config-publish-keys.json"
+
+def _cfgpub_saved_key(origin):
+    path = _cfgpub_key_path()
+    try:
+        if path.is_symlink() or path.parent.is_symlink() or path.stat().st_mode & 0o077:
+            return ""
+        value = json.loads(path.read_text()).get(origin, "")
+        return value if isinstance(value, str) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+def _cfgpub_save_key(origin, key):
+    import tempfile
+    path = _cfgpub_key_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.is_symlink() or (path.exists() and path.stat().st_mode & 0o077):
+        raise OSError("Unsafe private key storage")
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(saved, dict):
+        raise OSError("Invalid saved key storage")
+    saved[origin] = key
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            os.chmod(tmp, 0o600)
+            json.dump(saved, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def _cfgpub_menu(cfg, pandora=False):
+    label = "Pandora" if pandora else "EXO"
+    route = "/pandora/config" if pandora else "/exo/config"
+    source = _cfgpub_source(cfg, "UPLOAD " + label.upper() + " CONFIG: SELECT SOURCE ACCOUNT", need_uid=not pandora)
+    if not source:
+        return
+    registry = _cfgpub_registry(cfg)
+    origin = cloudflare_base_url(registry)
+    rev, previous = _cfgpub_latest(registry, route)
+    if pandora:
+        prepared = _cfgpub_pandora_prepare(source)
+    else:
+        docs = _cfgpub_unpack_exo(previous) if previous is not None else None
+        role = _cfgpub_choose_role(source, docs["groups.json"] if docs else {})
+        if not role:
+            return
+        prepared = _cfgpub_exo_prepare(cfg, docs, source, role)
+    if prepared is None:
+        return
+    archive, records, stats, updated = prepared
+    print("\nUPLOAD PREVIEW —", label)
+    print("Source:", source["username"], "•", short_pkg(source["pkg"]))
+    print("Worker:", origin)
+    print("Current cloud version:", f"v{rev}" if rev else "none")
+    print("Updated settings:", ", ".join(updated))
+    print("Private/identity fields omitted:", stats["removed"])
+    if not pandora:
+        print("Use V4.81.294+ on receiving devices to preserve their local private EXO fields.")
+    print("Archive size:", len(archive.encode("utf-8")), "bytes")
+    print("Source files are read-only. No script restart or automatic local install.")
+    print("The latest cloud version will change; existing auto-pull devices may apply it on their normal next pull.")
+    print("Worker retains the last five versions. Review the role/shared scope before continuing.")
+    if input("Publish this config? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("Cancelled. No upload sent.")
+        return
+    key = _cfgpub_saved_key(origin) or str(registry["cloudflare_secret"])
+    can_save = False
+    _cfgpub_verify_source(records)
+    if _cfgpub_latest(registry, route) != (rev, previous):
+        raise ValueError("Cloud version changed since preview. Review it again before uploading.")
+    status, result = _cfgpub_http(registry, route, archive=archive, publish_secret=key)
+    if status in (401, 403):
+        print("Publish authorization differs from the saved admin key or saved publish key.")
+        key = _cfgpub_hidden_key("Existing Worker publish secret (blank cancels): ")
+        if not key:
+            return
+        can_save = True
+        _cfgpub_verify_source(records)
+        if _cfgpub_latest(registry, route) != (rev, previous):
+            raise ValueError("Cloud version changed since preview. Review it again.")
+        status, result = _cfgpub_http(registry, route, archive=archive, publish_secret=key)
+    if (status != 200 or not isinstance(result, dict) or result.get("ok") is not True
+            or type(result.get("version")) is not int or result["version"] <= rev):
+        raise ValueError(f"Publish unconfirmed (HTTP {status}). Check the latest cloud version before retrying.")
+    print(col(f"Published {label} cloud v{result['version']}. Pull with Option 17 → " + ("12" if pandora else "10") + ".", GREEN))
+    if can_save and input("Remember this publish secret in private Termux storage? [y/N] ").strip().lower() in ("y", "yes"):
+        try:
+            _cfgpub_save_key(origin, key)
+            print("Publish secret saved for this Worker.")
+        except (ValueError, OSError):
+            print("Published successfully; could not save publish secret privately.")
+# ===== END TERMUX CONFIG PUBLISH (V4.81.294) =====
+
+
 def workspace_zip_tools_menu(cfg):
     symbols_ok, symbols_note = _exo_option17_runtime_symbol_check()
     if not symbols_ok:
@@ -35564,12 +36044,22 @@ def workspace_zip_tools_menu(cfg):
         print("10. Pull EXO cloud version and preview offline install")
         print("11. Import Pandora Hatcher settings from Download/pandora.json")
         print("12. Pull Pandora cloud version and apply offline")
+        print("13. Upload EXO config from selected account to Cloudflare")
+        print("14. Upload Pandora config from selected account to Cloudflare")
         print("0. Back")
         drain_stdin()
         choice = clean_terminal_input(input("\nChoose: "))
 
         if choice == "0":
             return
+
+        if choice in ("13", "14"):
+            try:
+                _cfgpub_menu(cfg, pandora=choice == "14")
+            except (ValueError, OSError, RuntimeError, RecursionError) as exc:
+                print(col(str(exc), RED))
+            pause()
+            continue
 
         if choice in ("11", "12"):
             try:
