@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
+# V4.81.295 — preserve cloud-managed EXO gifting on Option 17 uploads; atomic version guard.
 # V4.81.294 — manual Option 17 EXO/Pandora settings publishing from a selected account.
 # V4.81.293 — sync verified pet/egg Icon IDs; previous odds and inventory preserved.
 # V4.81.287 — inventory collection and visible sync diagnostics.
@@ -2421,7 +2422,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.294"
+__version__ = "V4.81.295"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -35587,6 +35588,36 @@ def _cfgpub_list_private(items, pandora=False):
                     return True
     return False
 
+# ===== EXO GIFT LIST NAME PRESERVATION (V4.81.295) =====
+def _cfgpub_valid_exo_gift_list(path, value):
+    """Known EXO recipient/species selections are names, not credential keys.
+
+    Preserve legitimate names such as Cookie-themed pets or a username
+    containing 'secret' when stored in a boolean map or a name-only list.
+    Never bypass private-value checks or preserve arbitrary nested objects.
+    """
+    if path not in (("giftpets", "allow_player_targets"), ("giftpets", "allow_pet_list")):
+        return False
+    if isinstance(value, dict):
+        if any(type(v) is not bool for v in value.values()):
+            return False
+        names = value.keys()
+    elif isinstance(value, list):
+        names = value
+    else:
+        return False
+    for name in names:
+        if not isinstance(name, str) or _cfgpub_private_value(name):
+            return False
+        if path[-1] == "allow_player_targets":
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,20}", name):
+                return False
+        elif not (2 <= len(name) <= 100) or re.search(r"[\x00-\x1f\x7f]", name) or name in {"__proto__", "constructor", "prototype"} or re.search(r"(?i)https?://", name):
+            return False
+    return True
+# ===== END EXO GIFT LIST NAME PRESERVATION (V4.81.295) =====
+
+
 def _cfgpub_scrub(obj, pandora=False, stats=None, path=()):
     """Remove private values, not the entire account's settings. Counts only."""
     if stats is None:
@@ -35594,6 +35625,9 @@ def _cfgpub_scrub(obj, pandora=False, stats=None, path=()):
     out = {}
     for key, val in obj.items():
         child = path + (key,)
+        if not pandora and _cfgpub_valid_exo_gift_list(child, val):
+            out[key] = copy.deepcopy(val)
+            continue
         if (_cfgpub_private_key(key) or (pandora and _CFGPUB_PANDORA_PRIVATE.search(key))
                 or _exo_is_uuid_string(key) or _cfgpub_private_value(val)
                 or _exo_pet_identity_container(child, val)
@@ -35610,6 +35644,11 @@ def _cfgpub_local_private(obj, path=()):
         return out
     for key, val in obj.items():
         child = path + (key,)
+        # A known gift selection contains names, not per-account credentials.
+        # Do not restore an older recipient/species merely because its name
+        # resembles a private key. The published cloud list must win.
+        if _cfgpub_valid_exo_gift_list(child, val):
+            continue
         if (_cfgpub_private_key(key) or _exo_is_uuid_string(key) or _cfgpub_private_value(val)
                 or (isinstance(val, list) and _cfgpub_list_private(val))):
             out[child] = copy.deepcopy(val)
@@ -35712,10 +35751,12 @@ def _cfgpub_registry(cfg):
         raise ValueError("Set the existing NOMO admin secret in your Cloudflare configuration first.")
     return registry
 
-def _cfgpub_http(registry, route, *, archive=None, publish_secret=None):
+def _cfgpub_http(registry, route, *, archive=None, publish_secret=None, expected_version=None):
     """One explicit request; never redirect credentials, auto retry POST, or print response body."""
-    if route not in ("/exo/config", "/pandora/config"):
+    if route not in ("/exo/config", "/pandora/config") and not (route == "/exo/config?history=1" and archive is None):
         raise ValueError("Unsupported cloud config route.")
+    if expected_version is not None and (archive is None or type(expected_version) is not int or not 0 <= expected_version <= 9007199254740991):
+        raise ValueError("Invalid expected cloud version.")
     hold = _cloudflare_active_hold_message()
     if hold:
         raise ValueError("Cloudflare cooldown active. Try again later.")
@@ -35725,7 +35766,10 @@ def _cfgpub_http(registry, route, *, archive=None, publish_secret=None):
     is_post = archive is not None
     headers = {"Content-Type": "application/json", "User-Agent": "nomo-rejoin/config-publish"}
     headers["X-Nomo-Publish" if is_post else "X-Nomo-Secret"] = publish_secret if is_post else str(registry["cloudflare_secret"])
-    payload = json.dumps({"archive": archive}, ensure_ascii=False).encode("utf-8") if is_post else None
+    body = {"archive": archive}
+    if expected_version is not None:
+        body["expectedVersion"] = expected_version
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if is_post else None
     req = urllib.request.Request(cloudflare_base_url(registry) + route, data=payload,
                                  headers=headers, method="POST" if is_post else "GET")
     try:
@@ -35814,6 +35858,31 @@ def _cfgpub_choose_role(source, groups):
     raw = input("Update which File1 role" + (f" [ENTER={default}]" if default else "") + "? ").strip()
     return {"1": "hatching", "2": "market", "": default}.get(raw, "")
 
+# ===== CLOUD GIFT PRESERVATION (V4.81.295) =====
+def _cfgpub_preserve_exo_gifts(incoming, published):
+    """Existing cloud giftpets is authoritative, including empty or absent lists."""
+    merged = copy.deepcopy(incoming)
+    if "giftpets" in published:
+        merged["giftpets"] = copy.deepcopy(published["giftpets"])
+    else:
+        # The existing cloud template has no gifting block. Do not introduce
+        # account-local gifting implicitly when refreshing other settings.
+        merged.pop("giftpets", None)
+    return merged
+
+
+def _cfgpub_require_exo_conditional(registry, revision):
+    """Refuse an EXO upload if the Worker cannot guard concurrent Gift Groups writes."""
+    status, data = _cfgpub_http(registry, "/exo/config?history=1")
+    if (status != 200 or not isinstance(data, dict) or data.get("ok") is not True
+            or data.get("conditional_publish") is not True
+            or type(data.get("latest")) is not int):
+        raise ValueError("EXO upload requires the existing GAG Workspace V10.46+ Worker for atomic Gift Groups protection.")
+    if data["latest"] != revision:
+        raise ValueError("Cloud version changed during preparation. Reload and try again.")
+# ===== END CLOUD GIFT PRESERVATION (V4.81.295) =====
+
+
 def _cfgpub_exo_prepare(cfg, docs, source, role):
     stats = {"removed": 0}
     records = []
@@ -35822,6 +35891,7 @@ def _cfgpub_exo_prepare(cfg, docs, source, role):
     first = _cfgpub_scrub(first, stats=stats)
     if not first:
         raise ValueError("Selected EXO File1 has no shareable settings.")
+    existing_master = docs is not None
     if docs is None:
         other_role = "market" if role == "hatching" else "hatching"
         print("No EXO master exists. Select the source for the other role to initialize both safely.")
@@ -35849,9 +35919,12 @@ def _cfgpub_exo_prepare(cfg, docs, source, role):
                 "all": sorted(set(hatching + market)), "ungrouped": [], "hatchingAuto": False, "marketAuto": True},
                 "file1_default.json": first, f"file1_{role}.json": first, f"file1_{other_role}.json": second}
     else:
-        # Existing cloud role config and groups survive, except private fields.
+        # Refresh only the requested role's non-gifting settings. The existing
+        # cloud giftpets block (including absence/empty values) takes precedence.
         docs = copy.deepcopy(docs)
-        docs[f"file1_{role}.json"] = first
+        role_file = f"file1_{role}.json"
+        docs[role_file] = _cfgpub_preserve_exo_gifts(first, docs[role_file])
+        print("Gifting: existing cloud Gift Groups preserved automatically.")
     # Groups carry only validated UID ownership metadata, not arbitrary old fields.
     old_groups = docs["groups.json"]
     safe_groups = {}
@@ -35879,7 +35952,8 @@ def _cfgpub_exo_prepare(cfg, docs, source, role):
                 continue
             data, stamp = _cfgpub_exo_doc(source, suffix)
             records.append(stamp)
-            docs[suffix] = _cfgpub_scrub(data, stats=stats)
+            shared = _cfgpub_scrub(data, stats=stats)
+            docs[suffix] = _cfgpub_preserve_exo_gifts(shared, docs.get(suffix, {})) if existing_master else shared
             if not docs[suffix]:
                 raise ValueError("No shareable settings in " + suffix)
             updated.append(suffix)
@@ -35963,6 +36037,9 @@ def _cfgpub_menu(cfg, pandora=False):
     if pandora:
         prepared = _cfgpub_pandora_prepare(source)
     else:
+        # The V10.46+ Worker supports expectedVersion. Check its capability
+        # before preparing, so an older Worker cannot silently ignore it.
+        _cfgpub_require_exo_conditional(registry, rev)
         docs = _cfgpub_unpack_exo(previous) if previous is not None else None
         role = _cfgpub_choose_role(source, docs["groups.json"] if docs else {})
         if not role:
@@ -35978,7 +36055,8 @@ def _cfgpub_menu(cfg, pandora=False):
     print("Updated settings:", ", ".join(updated))
     print("Private/identity fields omitted:", stats["removed"])
     if not pandora:
-        print("Use V4.81.294+ on receiving devices to preserve their local private EXO fields.")
+        print("Gift Groups:", "existing cloud settings preserved" if previous is not None else "initial master uses both selected accounts")
+        print("Use V4.81.295+ on receiving devices for full cloud gift name handling and private-field preservation.")
     print("Archive size:", len(archive.encode("utf-8")), "bytes")
     print("Source files are read-only. No script restart or automatic local install.")
     print("The latest cloud version will change; existing auto-pull devices may apply it on their normal next pull.")
@@ -35991,7 +36069,10 @@ def _cfgpub_menu(cfg, pandora=False):
     _cfgpub_verify_source(records)
     if _cfgpub_latest(registry, route) != (rev, previous):
         raise ValueError("Cloud version changed since preview. Review it again before uploading.")
-    status, result = _cfgpub_http(registry, route, archive=archive, publish_secret=key)
+    post_args = {"archive": archive, "publish_secret": key}
+    if not pandora:
+        post_args["expected_version"] = rev
+    status, result = _cfgpub_http(registry, route, **post_args)
     if status in (401, 403):
         print("Publish authorization differs from the saved admin key or saved publish key.")
         key = _cfgpub_hidden_key("Existing Worker publish secret (blank cancels): ")
@@ -36001,7 +36082,10 @@ def _cfgpub_menu(cfg, pandora=False):
         _cfgpub_verify_source(records)
         if _cfgpub_latest(registry, route) != (rev, previous):
             raise ValueError("Cloud version changed since preview. Review it again.")
-        status, result = _cfgpub_http(registry, route, archive=archive, publish_secret=key)
+        post_args["publish_secret"] = key
+        status, result = _cfgpub_http(registry, route, **post_args)
+    if not pandora and status == 409:
+        raise ValueError("Cloud version changed during publication. Gift Groups protected; reload and review before uploading again.")
     if (status != 200 or not isinstance(result, dict) or result.get("ok") is not True
             or type(result.get("version")) is not int or result["version"] <= rev):
         raise ValueError(f"Publish unconfirmed (HTTP {status}). Check the latest cloud version before retrying.")
