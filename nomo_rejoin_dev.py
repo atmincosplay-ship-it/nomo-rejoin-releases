@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
-# V4.81.291 — verified ItemOdd / NormalizedOdd / TotalOdds hatch probabilities.
+# V4.81.292 — local image metadata probe; V4.81.291 odds reader retained.
 # V4.81.287 — inventory collection and visible sync diagnostics.
 # V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
 # V4.81.285 — paste-only Web API linking.
@@ -2420,7 +2420,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.291"
+__version__ = "V4.81.292"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -37093,7 +37093,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.31-normalized-egg-odds"
+Config.Version = "v3.32-image-registry-probe"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -38574,6 +38574,104 @@ local function decodeEggOdds(rarityData, byName, expected)
     return decoded,why
 end
 
+-- V3.32 image_registry_probe: metadata only; no image downloads or uploads.
+local imageProbeWritten=false
+local function imageRegistryProbe(list,eggs,data,registry)
+    if imageProbeWritten then return end
+    local function cleanName(n)
+        return type(n)=="string" and #n>0 and #n<=100 and not n:find("[%c]")
+    end
+    local function wanted(k)
+        local n=k:lower():gsub("[^a-z]","")
+        return n:find("image",1,true) or n:find("icon",1,true) or n:find("thumbnail",1,true)
+            or n:find("texture",1,true) or n:find("sprite",1,true) or n:find("asset",1,true)
+            or n:find("render",1,true) or n:find("decal",1,true)
+    end
+    local function candidate(v)
+        if type(v)=="number" and v==v and v>=1 and v<=1e16 and v%1==0 then
+            return string.format("%.0f",v)
+        end
+        if type(v)~="string" or #v>250 then return nil end
+        if v:match("^%d+$") or v:match("^rbxassetid://%d+$")
+            or v:match("^rbxthumb://type=[%w]+&id=%d+&w=%d+&h=%d+$")
+            or v:match("^rbxasset://[%w%._/%-]+$")
+            or v:match("^https?://www%.roblox%.com/asset/%?id=%d+$")
+            or v:match("^https?://assetdelivery%.roblox%.com/v1/asset/%?id=%d+$") then return v end
+        return nil
+    end
+    local function inspectEntries(entries,priority)
+        local names={}
+        for name,entry in pairs(entries) do
+            if cleanName(name) and type(entry)=="table" then table.insert(names,name) end
+        end
+        table.sort(names,function(a,b)
+            local x,y=priority[a] or 100,priority[b] or 100
+            if x~=y then return x<y end
+            return a<b
+        end)
+        local result={entry_count=#names,inspected=0,entries_with_candidates=0,fields={},samples={}}
+        for i=1,math.min(#names,1000) do
+            local name=names[i]
+            local fields,found,visited,seen={}, {}, {},0
+            local function walk(t,prefix,depth,parentWanted)
+                if depth>2 or visited[t] or seen>=160 then return end
+                visited[t]=true
+                local keys={}
+                for k in pairs(t) do
+                    if cleanName(k) then table.insert(keys,k) end
+                end
+                table.sort(keys)
+                for _,k in ipairs(keys) do
+                    if seen>=160 then break end
+                    seen=seen+1
+                    local v=t[k]
+                    local path=prefix=="" and k or prefix.."."..k
+                    local fieldWanted=wanted(k) or parentWanted
+                    if i<=12 then table.insert(fields,{path=path,value_type=type(v)}) end
+                    if fieldWanted then
+                        local asset=candidate(v)
+                        if asset and #found<16 then table.insert(found,{path=path,candidate=asset}) end
+                    end
+                    -- Avoid walking large ability/drop tables. Image-related tables
+                    -- and small display metadata are sufficient for this probe.
+                    if type(v)=="table" and depth<2 and (fieldWanted or k:lower():find("display",1,true) or k:lower():find("visual",1,true)) then
+                        walk(v,path,depth+1,fieldWanted)
+                    end
+                end
+            end
+            walk(entries[name],"",0,false)
+            result.inspected=result.inspected+1
+            if #found>0 then
+                result.entries_with_candidates=result.entries_with_candidates+1
+                for _,f in ipairs(found) do
+                    result.fields[f.path]=(result.fields[f.path] or 0)+1
+                end
+            end
+            if i<=12 then table.insert(result.samples,{name=name,fields=fields,candidates=found}) end
+        end
+        return result
+    end
+    local function modules(root,label)
+        local out={}
+        if not root then return out end
+        for _,child in ipairs(root:GetChildren()) do
+            if #out>=60 then break end
+            local n=child.Name
+            if cleanName(n) and (label=="PetRegistry" or n:lower():find("gear",1,true) or n:lower():find("item",1,true) or n:lower():find("egg",1,true) or n:lower():find("icon",1,true) or n:lower():find("image",1,true)) then
+                table.insert(out,{name=n,class=child.ClassName})
+            end
+        end
+        return out
+    end
+    local report={version=1,game_version=tonumber(game.PlaceVersion) or 0,
+        note="Candidate metadata only; numeric values are not verified thumbnails.",
+        pets=inspectEntries(list,{["Bald Eagle"]=1,["Glacier Turtle"]=2,["Christmas Kitsune"]=3,["Peryton"]=4,["Seal"]=5,["Dog"]=6,["Mimic Octopus"]=7}),
+        eggs=inspectEntries(eggs,{["Common Egg"]=1,["Anti Bee Egg"]=2,["Bug Egg"]=3,["Legendary Egg"]=4}),
+        pet_registry_children=modules(registry,"PetRegistry"),data_module_candidates=modules(data,"Data")}
+    safeMakeFolder(Config.WriteFolder)
+    imageProbeWritten=safeWrite(Config.WriteFile..".image_catalog_schema.json",HttpService:JSONEncode(report))==true
+end
+
 local function collectRegistry()
     if tonumber(game.PlaceId) ~= 126884695634066 then return false end
     local data = ReplicatedStorage:FindFirstChild("Data")
@@ -38589,6 +38687,8 @@ local function collectRegistry()
     local eggs = readModule("PetEggs")
     local mutations = readModule("PetMutationRegistry")
     if not list or not eggs or not mutations or type(mutations.PetMutationToEnum) ~= "table" then return false end
+    -- Isolate diagnostic failures from the working odds and inventory readers.
+    pcall(imageRegistryProbe,list,eggs,data,registry)
     local allowed = {Common=true, Uncommon=true, Rare=true, Legendary=true, Mythical=true, Divine=true, Prismatic=true}
     local pets, byName, eggNames, mutationNames = {}, {}, {}, {}
     local total, mapped = 0, 0
@@ -41812,8 +41912,8 @@ def pet_counter_autoexec_source(web_api=None):
                 f"getgenv().NOMO_WEB_API_KEY = {json.dumps(key)}\n"
             )
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 16
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.31
+-- NOMO Pet Counter loader revision 17
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.32
 {provision}
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -41840,6 +41940,7 @@ local function validCounterSource(text)
         and string.find(text, \"inventory_flat_egg_reader\", 1, true) ~= nil -- V4.81.289
         and string.find(text, \"nested_egg_odds_reader\", 1, true) ~= nil -- V4.81.290
         and string.find(text, \"normalized_egg_odds_reader\", 1, true) ~= nil -- V4.81.291
+        and string.find(text, \"image_registry_probe\", 1, true) ~= nil -- V4.81.292
 end
 
 local function ensureCacheFolder()
@@ -41915,7 +42016,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.31\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.32\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
