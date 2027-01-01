@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
-# V4.81.290 — nested rarity-table hatch probabilities.
+# V4.81.291 — verified ItemOdd / NormalizedOdd / TotalOdds hatch probabilities.
 # V4.81.287 — inventory collection and visible sync diagnostics.
 # V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
 # V4.81.285 — paste-only Web API linking.
@@ -2420,7 +2420,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.290"
+__version__ = "V4.81.291"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -37093,7 +37093,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.30-nested-egg-odds"
+Config.Version = "v3.31-normalized-egg-odds"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -38451,6 +38451,47 @@ local function decodeEggOdds(rarityData, byName, expected)
     local function close(a,b)
         return math.abs(a-b)<=math.max(0.00001,math.abs(b)*0.00001)
     end
+    -- Live 3560 registry, verified from user diagnostic:
+    -- RarityData.Items[pet].ItemOdd is relative weight;
+    -- .NormalizedOdd is already percentage; RarityData.TotalOdds
+    -- is the sum of raw ItemOdd, NOT necessarily 100.
+    -- Example: Common Egg raw 10+10+10 = 30, each normalized to 33.333...
+    if type(rarityData.Items)=="table" and rarityData.TotalOdds~=nil then
+        local items,total=rarityData.Items,rarityData.TotalOdds
+        local hasLiveOdds=false
+        for _,entry in pairs(items) do
+            if type(entry)=="table" and (entry.NormalizedOdd~=nil or entry.ItemOdd~=nil) then
+                hasLiveOdds=true;break
+            end
+        end
+        if hasLiveOdds then
+            if not finite(total) then return nil,"invalid_total_odds" end
+            local rows,seen,rawSum,pctSum={}, {},0,0
+            for pet,entry in pairs(items) do
+                -- Never discard egg/non-pet outcomes and re-normalize the
+                -- remainder: doing so overstates actual pet hatch chances.
+                if type(pet)~="string" or not byName[pet] or not expected[pet]
+                    or type(entry)~="table" or seen[pet] then
+                    return nil,"unrecognized_or_mixed_outcome"
+                end
+                local raw,pct=entry.ItemOdd,entry.NormalizedOdd
+                if not finite(raw) or not finite(pct) or pct>100
+                    or not close(pct,100*raw/total) then
+                    return nil,"normalized_odds_mismatch"
+                end
+                seen[pet]=true;rawSum=rawSum+raw;pctSum=pctSum+pct
+                table.insert(rows,{pet=pet,chance=pct})
+            end
+            for pet in pairs(expected) do if not seen[pet] then return nil,"missing_expected_pet" end end
+            if #rows==0 or #rows>100 or not close(rawSum,total) or not close(pctSum,100) then
+                return nil,"incomplete_live_distribution"
+            end
+            table.sort(rows,function(a,b)return a.pet<b.pet end)
+            -- Existing Worker protocol permits the Percentage label. Actual
+            -- game NormalizedOdd values are passed through without rounding.
+            return {outcomes=rows,field="Percentage",raw_field="NormalizedOdd",wrapper="Items"}
+        end
+    end
     local function declaredTotal(t)
         local total=nil
         for key,n in pairs(t) do
@@ -39154,6 +39195,7 @@ local function buildState()
         inventory_shared_egg_reader = true,
         inventory_flat_egg_reader = true,
         nested_egg_odds_reader = true,
+        normalized_egg_odds_reader = true,
         web_api_auto_link = true,
         web_api_paste_key = true,
         web_api_ack_ts = webApiAckStamp,
@@ -40925,7 +40967,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            15,
+            16,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -41770,8 +41812,8 @@ def pet_counter_autoexec_source(web_api=None):
                 f"getgenv().NOMO_WEB_API_KEY = {json.dumps(key)}\n"
             )
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 15
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.30
+-- NOMO Pet Counter loader revision 16
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.31
 {provision}
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -41797,6 +41839,7 @@ local function validCounterSource(text)
         and string.find(text, \"inventory_shared_egg_reader\", 1, true) ~= nil -- V4.81.288
         and string.find(text, \"inventory_flat_egg_reader\", 1, true) ~= nil -- V4.81.289
         and string.find(text, \"nested_egg_odds_reader\", 1, true) ~= nil -- V4.81.290
+        and string.find(text, \"normalized_egg_odds_reader\", 1, true) ~= nil -- V4.81.291
 end
 
 local function ensureCacheFolder()
@@ -41872,7 +41915,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.30\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.31\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
