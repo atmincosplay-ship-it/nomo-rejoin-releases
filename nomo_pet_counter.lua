@@ -85,7 +85,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.29-flat-egg-reader"
+Config.Version = "v3.30-nested-egg-odds"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -1421,6 +1421,110 @@ local registryMutationNames = {}
 local registryKnownPets = {}
 local eggOddsReady = false
 local webApiRegistrySnapshot, webApiOddsSnapshot = nil, nil
+-- V3.30: RarityData may contain a named pet map plus a total weight.
+-- The game catalogue, not a guessed rarity percentage or pet weight, is the
+-- source. Validate the entire distribution before publishing any probability.
+local function decodeEggOdds(rarityData, byName, expected)
+    if type(rarityData)~="table" then return nil,"not_table" end
+    local fields={
+        {"HatchChance","HatchChance"},{"Chance","Chance"},{"Probability","Probability"},
+        {"Percentage","Percentage"},{"HatchWeight","HatchWeight"},
+        {"Weight","HatchWeight"},{"ItemWeight","HatchWeight"},{"RarityWeight","HatchWeight"},
+        {"ChanceWeight","HatchWeight"},{"Odds","Chance"},
+        {"DropChance","Chance"},{"HatchProbability","Probability"},
+        {"Percent","Percentage"},{"Rarity","HatchWeight"},
+    }
+    local totalNames={TotalWeight=true,TotalChance=true,TotalProbability=true,TotalPercentage=true,
+        TotalRarityWeight=true,TotalRarity=true,TotalOdds=true,TotalWeights=true,Total=true,Sum=true,
+        TotalChanceWeight=true,TotalItemWeight=true,WeightTotal=true}
+    local function finite(n)
+        return type(n)=="number" and n==n and n>0 and n<math.huge and n<=1e12
+    end
+    local function close(a,b)
+        return math.abs(a-b)<=math.max(0.00001,math.abs(b)*0.00001)
+    end
+    local function declaredTotal(t)
+        local total=nil
+        for key,n in pairs(t) do
+            if totalNames[key] then
+                if not finite(n) or (total and not close(total,n)) then return nil,false end
+                total=n
+            end
+        end
+        return total,true
+    end
+    local function readMap(map, outerTotal)
+        local ownTotal,totalsOk=declaredTotal(map)
+        if not totalsOk or (outerTotal and ownTotal and not close(outerTotal,ownTotal)) then return nil,"conflicting_total" end
+        local declared=ownTotal or outerTotal
+        local function candidate(rawField,wireField,numeric)
+            local rows,seen,sum={}, {},0
+            for key, entry in pairs(map) do
+                if not totalNames[key] then
+                    local species=byName[key] and key or (type(entry)=="table" and (entry.PetType or entry.PetName or entry.Species or entry.Name))
+                    local chance=numeric and entry or (type(entry)=="table" and entry[rawField])
+                    if not byName[species] or not expected[species] or seen[species] or not finite(chance) then return nil end
+                    if rawField=="Rarity" and not declared then return nil end
+                    seen[species]=true;sum=sum+chance
+                    table.insert(rows,{pet=species,chance=chance})
+                end
+            end
+            if #rows==0 or #rows>100 then return nil end
+            for species in pairs(expected) do if not seen[species] then return nil end end
+            if declared and not close(sum,declared) then return nil end
+            -- Generic weight fields are only meaningful in the verified rarity
+            -- map. Without a declared total accept only a normal 1/100 total.
+            local rawWeight=rawField=="HatchWeight" or rawField=="Weight" or rawField=="ItemWeight"
+                or rawField=="RarityWeight" or rawField=="ChanceWeight" or rawField=="Rarity"
+            if not declared and rawField~="HatchWeight" and not close(sum,100) and not close(sum,1) then return nil end
+            if not rawWeight and not numeric and not close(sum,100) and not close(sum,1) then return nil end
+            if numeric and declared and not close(sum,100) and not close(sum,1) then wireField="HatchWeight" end
+            for _, row in ipairs(rows) do row.chance=row.chance*100/sum end
+            table.sort(rows,function(a,b)return a.pet<b.pet end)
+            return {outcomes=rows,field=wireField,raw_field=rawField or "numeric"}
+        end
+        local candidates={}
+        local direct=candidate(nil,"RarityDataNumeric",true)
+        if direct then table.insert(candidates,direct) end
+        for _,spec in ipairs(fields) do
+            local c=candidate(spec[1],spec[2],false)
+            if c then table.insert(candidates,c) end
+        end
+        if #candidates==0 then return nil,"no_complete_probability_field" end
+        -- Multiple explicit representations are allowed only when they
+        -- describe the same distribution (e.g. Weight and Chance).
+        local first=candidates[1]
+        for i=2,#candidates do
+            local other=candidates[i]
+            for j,row in ipairs(first.outcomes) do
+                if row.pet~=other.outcomes[j].pet or not close(row.chance,other.outcomes[j].chance) then
+                    return nil,"ambiguous_probability_fields"
+                end
+            end
+        end
+        return first
+    end
+    local direct,reason=readMap(rarityData,nil)
+    if direct then return direct end
+    -- Screenshot-confirmed shape: one nested map of pet records and one
+    -- numeric metadata field. Also accept the old Pets/Outcomes wrapper.
+    -- Do not guess tiered distributions or ignore extra outcome maps.
+    local wrapper,wrapperName,tableCount= nil,nil,0
+    for k,v in pairs(rarityData) do
+        if type(v)=="table" then
+            wrapper=v;wrapperName=k;tableCount=tableCount+1
+        elseif not totalNames[k] then
+            return nil,"unrecognized_wrapper_metadata"
+        end
+    end
+    if tableCount~=1 or type(wrapperName)~="string" or byName[wrapperName] then return nil,reason end
+    local declared,ok=declaredTotal(rarityData)
+    if not ok then return nil,"invalid_wrapper_total" end
+    local decoded,why=readMap(wrapper,declared)
+    if decoded then decoded.wrapper=wrapperName end
+    return decoded,why
+end
+
 local function collectRegistry()
     if tonumber(game.PlaceId) ~= 126884695634066 then return false end
     local data = ReplicatedStorage:FindFirstChild("Data")
@@ -1476,77 +1580,63 @@ local function collectRegistry()
         end
     end
 
-    -- Recognize only an explicit, complete distribution; never infer odds from
-    -- rarity names or arbitrary numbers. Unknown shapes are reported as unavailable.
+    -- Decode only complete distributions. An invalid egg cannot block other eggs.
     local odds, missing, schema = {}, {}, {}
+    local priority={["Anti Bee Egg"]=1,["Common Egg"]=2,["Rare Egg"]=3,["Legendary Egg"]=4,["Bug Egg"]=5}
+    table.sort(eggNames,function(a,b)
+        local x,y=priority[a] or 100,priority[b] or 100
+        if x~=y then return x<y end
+        return a<b
+    end)
+    local function diagnosticShape(t,depth,budget,visited)
+        local out={}
+        if type(t)~="table" or depth>3 or visited[t] then return out end
+        visited[t]=true
+        local keys={}
+        for k in pairs(t) do
+            if type(k)=="string" and #k<=100 and not k:find("[%c]") then table.insert(keys,k)
+            elseif type(k)=="number" and k>=1 and k<=100 and k%1==0 then table.insert(keys,k) end
+        end
+        table.sort(keys,function(a,b)return tostring(a)<tostring(b) end)
+        for _,k in ipairs(keys) do
+            if budget.n>=300 then break end
+            budget.n=budget.n+1
+            local v=t[k]
+            local row={key=tostring(k),value_type=type(v)}
+            -- These are static game-registry fields only: record finite
+            -- numeric metadata and known pet key names, never account state.
+            if type(v)=="number" and v==v and math.abs(v)<=1e12 then row.number=v
+            elseif type(v)=="table" and depth<3 then row.fields=diagnosticShape(v,depth+1,budget,visited) end
+            table.insert(out,row)
+        end
+        return out
+    end
     for _, eggName in ipairs(eggNames) do
-        local rarityData = eggs[eggName].RarityData
-        local rows, seen, totalChance, validOdds, scaleField = {}, {}, 0, true, nil
         if eggName ~= "Fake Egg" then
-            local outcomeData=rarityData
-            -- A single explicit outcome wrapper is safe to unwrap; tiered distributions
-            -- with separate rarity chance are deliberately not guessed.
-            if countTable(rarityData)==1 and type(rarityData.Pets)=="table" then outcomeData=rarityData.Pets
-            elseif countTable(rarityData)==1 and type(rarityData.Outcomes)=="table" then outcomeData=rarityData.Outcomes end
-            for key, entry in pairs(outcomeData) do
-                local species = byName[key] and key or (type(entry)=="table" and (entry.PetType or entry.PetName or entry.Species or entry.Name))
-                local chance, field
-                if byName[key] and type(entry)=="number" then chance,field=entry,"RarityDataNumeric"
-                elseif type(entry)=="table" then
-                    for _, f in ipairs({"HatchChance","Chance","Probability","Percentage","HatchWeight"}) do
-                        if type(entry[f])=="number" then
-                            if field then validOdds=false; break end
-                            chance, field=entry[f],f
-                        end
-                    end
-                end
-                if not byName[species] or not chance or chance~=chance or chance<=0 or chance>1e9 or seen[species] or (scaleField and scaleField~=field) then
-                    validOdds=false; break
-                end
-                scaleField=field
-                seen[species]=true
-                totalChance+=chance
-                table.insert(rows,{pet=species,chance=chance})
+            local rarityData=eggs[eggName].RarityData
+            local expected={}
+            for _,pet in ipairs(pets) do
+                for _,source in ipairs(pet.eggs) do if source==eggName then expected[pet.name]=true;break end end
             end
-            local matched=0
-            for _, pet in ipairs(pets) do
-                for _, source in ipairs(pet.eggs) do if source==eggName then matched+=1;break end end
-            end
-            local normalized=scaleField=="HatchWeight" or math.abs(totalChance-100)<0.001 or math.abs(totalChance-1)<0.00001
-            if validOdds and normalized and #rows>0 and #rows==matched and totalChance>0 then
-                for _, row in ipairs(rows) do row.chance=row.chance*100/totalChance end
-                table.sort(rows,function(a,b)return a.pet<b.pet end)
-                table.insert(odds,{egg=eggName,outcomes=rows,field=scaleField})
+            local decoded,why=decodeEggOdds(rarityData,byName,expected)
+            if decoded then
+                table.insert(odds,{egg=eggName,outcomes=decoded.outcomes,field=decoded.field})
             else
                 table.insert(missing,eggName)
-                -- Schema-only diagnostic: known egg/species names, field names and types.
-                -- Excludes arbitrary values, raw module tables and all account data.
                 if #schema<30 then
-                    local samples={}
-                    for k,v in pairs(rarityData) do
-                        if #samples>=4 then break end
-                        local fields={}
-                        if type(v)=="table" then
-                            for field,item in pairs(v) do
-                                if type(field)=="string" and #field<=80 and #fields<20 then
-                                    table.insert(fields,field..":"..type(item))
-                                end
-                            end
-                            table.sort(fields)
-                        end
-                        table.insert(samples,{key=byName[k] and k or type(k),value_type=type(v),fields=fields})
-                    end
-                    table.insert(schema,{egg=eggName,samples=samples})
+                    table.insert(schema,{egg=eggName,reason=why or "unknown",fields=diagnosticShape(rarityData,0,{n=0},{})})
                 end
             end
         end
     end
     table.sort(odds,function(a,b)return a.egg<b.egg end)
     table.sort(missing)
-    webApiOddsSnapshot={version=1,game_version=tonumber(game.PlaceVersion) or 0,eggs=odds,unavailable=missing}
-    local oddsOk=safeWrite(Config.WriteFile..".egg_odds.json",HttpService:JSONEncode(webApiOddsSnapshot))
-    if oddsOk then eggOddsReady=true end
-    safeWrite(Config.WriteFile..".egg_odds_schema.json",HttpService:JSONEncode({version=1,game_version=tonumber(game.PlaceVersion) or 0,unavailable=schema}))
+    local oddsSnapshot={version=1,game_version=tonumber(game.PlaceVersion) or 0,eggs=odds,unavailable=missing}
+    local oddsOk=safeWrite(Config.WriteFile..".egg_odds.json",HttpService:JSONEncode(oddsSnapshot))
+    eggOddsReady=oddsOk and #odds>0
+    -- An empty report is not ready and should not replace a useful catalogue.
+    webApiOddsSnapshot=#odds>0 and oddsSnapshot or nil
+    safeWrite(Config.WriteFile..".egg_odds_schema.json",HttpService:JSONEncode({version=2,game_version=tonumber(game.PlaceVersion) or 0,decoded_count=#odds,unavailable_count=#missing,unavailable=schema}))
     for name, code in pairs(mutations.PetMutationToEnum) do
         if valid(name) and type(code) == "string" then table.insert(mutationNames, name);registryMutationNames[code]=name end
     end
@@ -2055,6 +2145,7 @@ local function buildState()
         inventory_collect_status = inventoryCollectStatus,
         inventory_shared_egg_reader = true,
         inventory_flat_egg_reader = true,
+        nested_egg_odds_reader = true,
         web_api_auto_link = true,
         web_api_paste_key = true,
         web_api_ack_ts = webApiAckStamp,
@@ -2063,6 +2154,7 @@ local function buildState()
         web_api_odds_version = webApiOddsVersion,
         web_api_status = webApiStatus,
         egg_odds_ready = eggOddsReady,
+        egg_odds_count = webApiOddsSnapshot and #webApiOddsSnapshot.eggs or 0,
         egg_odds_game_version = webApiOddsSnapshot and webApiOddsSnapshot.game_version or nil,
         pet_registry_fast_start = true, -- V4.81.280 loader capability
         pet_registry_ready = registryReady,
