@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
+# V4.81.288 — shared Hatcher and Web API egg reader.
 # V4.81.287 — inventory collection and visible sync diagnostics.
 # V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
 # V4.81.285 — paste-only Web API linking.
@@ -2419,7 +2420,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.287"
+__version__ = "V4.81.288"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -37092,7 +37093,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.27-inventory-diagnostics"
+Config.Version = "v3.28-shared-egg-reader"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -37808,139 +37809,144 @@ local function countPetsFromData(data)
     return count, details
 end
 
+-- Both Hatcher and Web API use this one egg reader. Names are canonical
+-- egg item names, never wrapper keys like PetEggInventory or EggData.
 local function cleanInventoryEggName(value)
-    local name = normalizeEggCatalogName(value)
-    if name then
-        return name
-    end
+    return type(value) == "string" and normalizeEggCatalogName(value) or nil
+end
 
-    value = tostring(value or "")
-    value = string.gsub(value, "%s*%[x%d+%]%s*", "")
-    value = string.gsub(value, "%s*%b[]%s*", "")
-    value = string.gsub(value, "^%s+", "")
-    value = string.gsub(value, "%s+$", "")
-    value = string.gsub(value, "%s+", " ")
-    if value ~= "" and string.find(lower(value), "egg", 1, true) then
-        return value
+local function getStackAmount(value)
+    if value == false or value == nil then return nil end
+    if value == true then return 1 end
+    local raw = value
+    if type(value) == "table" then
+        raw = value.Quantity or value.quantity or value.Amount or value.amount
+            or value.Count or value.count or value.Stack or value.stack
+            or value.StackAmount or value.Uses or value.uses or value.Value or value.value
+        if raw == nil then
+            for _, field in ipairs({"Data","ItemData","EggData","Properties","Info"}) do
+                local inner = value[field]
+                if type(inner) == "table" then
+                    raw = inner.Quantity or inner.quantity or inner.Amount or inner.amount
+                        or inner.Count or inner.count or inner.Stack or inner.stack or inner.StackAmount
+                    if raw ~= nil then break end
+                end
+            end
+            if raw == nil then return 1 end
+        end
+    end
+    local amount = tonumber(raw)
+    if amount and amount == amount and amount >= 0 and amount <= 1000000000000 and amount % 1 == 0 then
+        return amount
     end
     return nil
 end
 
-local function getStackAmount(value)
-    if type(value) == "number" then
-        return math.max(0, math.floor(value))
-    end
-    if type(value) ~= "table" then
-        return 1
-    end
-
-    local amount = value.Quantity or value.quantity or value.Amount or value.amount
-        or value.Count or value.count or value.Stack or value.stack
-        or value.Uses or value.uses or value.Value or value.value
-    amount = tonumber(amount)
-    if amount and amount > 0 then
-        return math.floor(amount)
-    end
-    return 1
-end
-
 local function addEggCount(eggs, name, amount)
     name = cleanInventoryEggName(name)
-    amount = tonumber(amount) or 0
-    if not name or amount <= 0 then
-        return false
-    end
-
+    if not name or type(amount) ~= "number" or amount < 0 then return false end
     addEggCatalogName(name)
-    eggs[name] = (eggs[name] or 0) + math.floor(amount)
+    if amount > 0 then eggs[name] = (eggs[name] or 0) + amount end
     return true
 end
 
 local function scanEggInventoryTable(container, eggs, depth, visited)
-    if type(container) ~= "table" or depth > 4 then
-        return 0
-    end
-    if visited[container] then
-        return 0
-    end
+    if type(container) ~= "table" or depth > 6 or visited[container] then return 0 end
     visited[container] = true
-
     local found = 0
     for key, value in pairs(container) do
-        local keyName = type(key) == "string" and cleanInventoryEggName(key) or nil
-        if keyName then
-            if addEggCount(eggs, keyName, getStackAmount(value)) then
-                found += 1
-            end
-        elseif type(value) == "table" then
+        local keyName = cleanInventoryEggName(key)
+        if keyName and addEggCount(eggs, keyName, getStackAmount(value)) then
+            found += 1
+        elseif type(value) == "table" and not visited[value] then
             local itemName = value.EggName or value.EggType or value.eggName or value.eggType
                 or value.ItemName or value.itemName or value.Name or value.name
                 or value.Type or value.type or value.PetEggName or value.petEggName
+            -- A UUID record can store the species inside its data wrapper,
+            -- with the actual stack quantity on the outer record.
+            if not cleanInventoryEggName(itemName) then
+                for _, field in ipairs({"Data","ItemData","EggData","Properties","Info"}) do
+                    local item = value[field]
+                    if type(item) == "table" then
+                        local candidate = item.EggName or item.EggType or item.PetEggName or item.ItemName or item.Name or item.Type
+                        if cleanInventoryEggName(candidate) then
+                            itemName = candidate
+                            break
+                        end
+                    end
+                end
+            end
             if addEggCount(eggs, itemName, getStackAmount(value)) then
+                visited[value] = true
                 found += 1
             else
                 found += scanEggInventoryTable(value, eggs, depth + 1, visited)
             end
         end
     end
-
     return found
 end
 
-local function countEggsFromData(data, eggs)
-    if type(data) ~= "table" then
-        return false
-    end
-
-    local petsData = data.PetsData or {}
-    local candidates = {
-        petsData.PetEggInventory and petsData.PetEggInventory.Data,
-        petsData.PetEggInventory,
-        petsData.EggInventory and petsData.EggInventory.Data,
-        petsData.EggInventory,
-        petsData.PetEggs,
-        petsData.Eggs,
-        data.PetEggInventory and data.PetEggInventory.Data,
-        data.PetEggInventory,
-        data.EggInventory and data.EggInventory.Data,
-        data.EggInventory,
-        data.PetEggs,
-        data.Eggs,
-        data.EggsData,
-        data.EggData,
-    }
-
-    local found = 0
-    local visited = {}
-    for _, candidate in ipairs(candidates) do
-        found += scanEggInventoryTable(candidate, eggs, 0, visited)
-    end
-
-    return found > 0
-end
-
-local function countPetsAndEggsFromTools(eggs)
-    local petsSeen = {}
-
-    for _, container in ipairs(getContainers()) do
-        local children = {}
-
-        pcall(function()
-            children = container:GetChildren()
-        end)
-
-        for _, inst in ipairs(children) do
-            if looksLikePet(inst) then
-                petsSeen[getUniqueId(inst)] = true
-            elseif looksLikeEgg(inst) then
-                local eggName = getEggName(inst)
-                addEggCatalogName(eggName)
-                eggs[eggName] = (eggs[eggName] or 0) + 1
+local function countEggsFromData(data)
+    if type(data) ~= "table" then return nil end
+    local petsData = type(data.PetsData) == "table" and data.PetsData or {}
+    local inventoryData = type(data.InventoryData) == "table" and data.InventoryData or {}
+    local seen, empty = {}, false
+    -- Enumerate roots and fields separately so nil early candidates cannot
+    -- terminate ipairs. Mirrors are alternatives, not additive inventories.
+    for _, root in ipairs({petsData, data, inventoryData}) do
+        for _, field in ipairs({"PetEggInventory","EggInventory","PetEggs","Eggs","EggsData","EggData"}) do
+            local candidate = root[field]
+            if type(candidate) == "table" and not seen[candidate] then
+                seen[candidate] = true
+                local counts = {}
+                local found = scanEggInventoryTable(candidate, counts, 0, {})
+                if next(counts) ~= nil then return counts end
+                if found > 0 or next(candidate) == nil then empty = true end
+                for _, wrapper in ipairs({"Data","Inventory","Items"}) do
+                    local inner = candidate[wrapper]
+                    if type(inner) == "table" and next(inner) == nil then empty = true end
+                end
             end
         end
     end
+    if empty then return {} end
+    return nil
+end
 
+local function countPetsAndEggsFromTools(eggs)
+    local petsSeen, eggsSeen = {}, {}
+    for _, container in ipairs(getContainers()) do
+        local children = {}
+        pcall(function() children = container:GetChildren() end)
+        for _, inst in ipairs(children) do
+            if looksLikePet(inst) then
+                petsSeen[getUniqueId(inst)] = true
+            elseif eggs and inst:IsA("Tool") and looksLikeEgg(inst) and not eggsSeen[inst] then
+                eggsSeen[inst] = true
+                local eggName = cleanInventoryEggName(getEggName(inst))
+                local amount = getAttr(inst, {"Quantity","quantity","Amount","amount","Count","count","Stack","StackAmount"})
+                if amount == nil then
+                    amount = tostring(inst.Name):match("%[x(%d+)%]")
+                end
+                if amount == nil then amount = 1 end
+                addEggCount(eggs, eggName, getStackAmount(amount))
+            end
+        end
+    end
     return countTable(petsSeen)
+end
+
+local function readOwnEggInventory(data)
+    local counts = countEggsFromData(data)
+    if counts and next(counts) ~= nil then return counts, "data" end
+    -- The original Hatcher sees egg Tools even when DataService omits eggs.
+    -- Never combine these counts with a non-empty data snapshot.
+    local toolEggs = {}
+    local petCount = countPetsAndEggsFromTools(toolEggs)
+    if next(toolEggs) ~= nil then return toolEggs, "tools", petCount end
+    if counts then return counts, "data", petCount end
+    return nil, "unknown", petCount
 end
 
 local resetSeconds, resetLookupAt = nil, nil
@@ -38069,13 +38075,12 @@ local function countPetsAndEggs()
 
     local data = getLiveData()
     local petCount, details = countPetsFromData(data)
-    local dataEggsOk = countEggsFromData(data, eggs)
-
-    if petCount == nil or not dataEggsOk then
-        local toolPetCount = countPetsAndEggsFromTools(eggs)
-        if petCount == nil then
-            petCount = toolPetCount
-        end
+    local ownEggs, _, toolPetCount = readOwnEggInventory(data)
+    if ownEggs then
+        for name, amount in pairs(ownEggs) do eggs[name] = amount end
+    end
+    if petCount == nil then
+        petCount = toolPetCount or countPetsAndEggsFromTools(nil)
     end
 
     local eggTotal = 0
@@ -38846,19 +38851,15 @@ local function collectOwnInventory()
         return ok and type(value)=="table" and value or nil
     end
     local pets=readCategory(function()return invOwnPets(data)end)
+    local eggSource = "unknown"
     local eggs=readCategory(function()
-        local raw=invUnwrap(invTable(pd.PetEggInventory,pd.EggInventory,data.PetEggInventory,data.EggInventory,pd.PetEggs,pd.Eggs,data.PetEggs,data.Eggs,data.EggsData,data.EggData))
-        local result=invStacks(raw,"eggs")
-        if result then return result end
-        -- Reuse the normal counter's recursive egg reader for nested inventories.
-        -- Positive recognized stacks are required; don't invent an empty inventory.
-        local recovered={}
-        if scanEggInventoryTable(raw,recovered,0,{})>0 then return recovered end
-        return nil
+        local counts, source = readOwnEggInventory(data)
+        eggSource = source or "unknown"
+        return counts
     end)
     local gear=readCategory(function()return invStacks(invUnwrap(invTable(data.GearInventory,type(data.GearData)=="table" and data.GearData.GearInventory or nil,type(data.InventoryData)=="table" and data.InventoryData.GearInventory or nil)),"gear")end)
     local currency=readCategory(function()return invCurrency(data)end)
-    inventoryCollectStatus=("pets:%s eggs:%s gear:%s currency:%s"):format(pets and "ok" or "unknown",eggs and "ok" or "unknown",gear and "ok" or "unknown",currency and "ok" or "unknown")
+    inventoryCollectStatus=("pets:%s eggs:%s gear:%s currency:%s"):format(pets and "ok" or "unknown",eggs and eggSource or "unknown",gear and "ok" or "unknown",currency and "ok" or "unknown")
     if pets==nil and eggs==nil and gear==nil and currency==nil then return false end
     local stamp=os.time()
     local snapshot={version=1,uid=tostring(LocalPlayer.UserId),username=LocalPlayer.Name,ts=stamp,place_id=tostring(game.PlaceId),
@@ -38943,6 +38944,7 @@ local function buildState()
         pet_count = petCount,
         inventory_snapshot_ts = inventorySnapshotTs,
         inventory_collect_status = inventoryCollectStatus,
+        inventory_shared_egg_reader = true,
         web_api_auto_link = true,
         web_api_paste_key = true,
         web_api_ack_ts = webApiAckStamp,
@@ -40713,7 +40715,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            12,
+            13,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -41558,8 +41560,8 @@ def pet_counter_autoexec_source(web_api=None):
                 f"getgenv().NOMO_WEB_API_KEY = {json.dumps(key)}\n"
             )
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 12
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.27
+-- NOMO Pet Counter loader revision 13
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.28
 {provision}
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -41582,6 +41584,7 @@ local function validCounterSource(text)
         and string.find(text, \"web_api_auto_link\", 1, true) ~= nil -- V4.81.284
         and string.find(text, \"web_api_paste_key\", 1, true) ~= nil -- V4.81.285
         and string.find(text, \"inventory_collect_status\", 1, true) ~= nil -- V4.81.287
+        and string.find(text, \"inventory_shared_egg_reader\", 1, true) ~= nil -- V4.81.288
 end
 
 local function ensureCacheFolder()
@@ -41657,7 +41660,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.27\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.28\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end

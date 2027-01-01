@@ -75,9 +75,17 @@ getgenv().NOMO_GAG_COUNTER = getgenv().NOMO_PET_COUNTER
 
 local Config = getgenv().NOMO_PET_COUNTER
 
+-- ===== WEB API SETUP (same key for all of your accounts) =====
+-- Paste the private key from GAG Workspace > Inventory > Web API here,
+-- OR set getgenv().NOMO_WEB_API_KEY before loading this script.
+-- Never publish a script containing your private key.
+local NOMO_WEB_API_KEY = ""
+local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
+-- ===== END WEB API SETUP =====
+
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.22-pet-registry"
+Config.Version = "v3.28-shared-egg-reader"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -718,7 +726,8 @@ local function getLiveData()
 end
 
 local function firstTable(...)
-    for _, value in ipairs({...}) do
+    for i=1,select("#",...) do
+        local value=select(i,...)
         if type(value) == "table" then
             return value
         end
@@ -792,139 +801,144 @@ local function countPetsFromData(data)
     return count, details
 end
 
+-- Both Hatcher and Web API use this one egg reader. Names are canonical
+-- egg item names, never wrapper keys like PetEggInventory or EggData.
 local function cleanInventoryEggName(value)
-    local name = normalizeEggCatalogName(value)
-    if name then
-        return name
-    end
+    return type(value) == "string" and normalizeEggCatalogName(value) or nil
+end
 
-    value = tostring(value or "")
-    value = string.gsub(value, "%s*%[x%d+%]%s*", "")
-    value = string.gsub(value, "%s*%b[]%s*", "")
-    value = string.gsub(value, "^%s+", "")
-    value = string.gsub(value, "%s+$", "")
-    value = string.gsub(value, "%s+", " ")
-    if value ~= "" and string.find(lower(value), "egg", 1, true) then
-        return value
+local function getStackAmount(value)
+    if value == false or value == nil then return nil end
+    if value == true then return 1 end
+    local raw = value
+    if type(value) == "table" then
+        raw = value.Quantity or value.quantity or value.Amount or value.amount
+            or value.Count or value.count or value.Stack or value.stack
+            or value.StackAmount or value.Uses or value.uses or value.Value or value.value
+        if raw == nil then
+            for _, field in ipairs({"Data","ItemData","EggData","Properties","Info"}) do
+                local inner = value[field]
+                if type(inner) == "table" then
+                    raw = inner.Quantity or inner.quantity or inner.Amount or inner.amount
+                        or inner.Count or inner.count or inner.Stack or inner.stack or inner.StackAmount
+                    if raw ~= nil then break end
+                end
+            end
+            if raw == nil then return 1 end
+        end
+    end
+    local amount = tonumber(raw)
+    if amount and amount == amount and amount >= 0 and amount <= 1000000000000 and amount % 1 == 0 then
+        return amount
     end
     return nil
 end
 
-local function getStackAmount(value)
-    if type(value) == "number" then
-        return math.max(0, math.floor(value))
-    end
-    if type(value) ~= "table" then
-        return 1
-    end
-
-    local amount = value.Quantity or value.quantity or value.Amount or value.amount
-        or value.Count or value.count or value.Stack or value.stack
-        or value.Uses or value.uses or value.Value or value.value
-    amount = tonumber(amount)
-    if amount and amount > 0 then
-        return math.floor(amount)
-    end
-    return 1
-end
-
 local function addEggCount(eggs, name, amount)
     name = cleanInventoryEggName(name)
-    amount = tonumber(amount) or 0
-    if not name or amount <= 0 then
-        return false
-    end
-
+    if not name or type(amount) ~= "number" or amount < 0 then return false end
     addEggCatalogName(name)
-    eggs[name] = (eggs[name] or 0) + math.floor(amount)
+    if amount > 0 then eggs[name] = (eggs[name] or 0) + amount end
     return true
 end
 
 local function scanEggInventoryTable(container, eggs, depth, visited)
-    if type(container) ~= "table" or depth > 4 then
-        return 0
-    end
-    if visited[container] then
-        return 0
-    end
+    if type(container) ~= "table" or depth > 6 or visited[container] then return 0 end
     visited[container] = true
-
     local found = 0
     for key, value in pairs(container) do
-        local keyName = type(key) == "string" and cleanInventoryEggName(key) or nil
-        if keyName then
-            if addEggCount(eggs, keyName, getStackAmount(value)) then
-                found += 1
-            end
-        elseif type(value) == "table" then
+        local keyName = cleanInventoryEggName(key)
+        if keyName and addEggCount(eggs, keyName, getStackAmount(value)) then
+            found += 1
+        elseif type(value) == "table" and not visited[value] then
             local itemName = value.EggName or value.EggType or value.eggName or value.eggType
                 or value.ItemName or value.itemName or value.Name or value.name
                 or value.Type or value.type or value.PetEggName or value.petEggName
+            -- A UUID record can store the species inside its data wrapper,
+            -- with the actual stack quantity on the outer record.
+            if not cleanInventoryEggName(itemName) then
+                for _, field in ipairs({"Data","ItemData","EggData","Properties","Info"}) do
+                    local item = value[field]
+                    if type(item) == "table" then
+                        local candidate = item.EggName or item.EggType or item.PetEggName or item.ItemName or item.Name or item.Type
+                        if cleanInventoryEggName(candidate) then
+                            itemName = candidate
+                            break
+                        end
+                    end
+                end
+            end
             if addEggCount(eggs, itemName, getStackAmount(value)) then
+                visited[value] = true
                 found += 1
             else
                 found += scanEggInventoryTable(value, eggs, depth + 1, visited)
             end
         end
     end
-
     return found
 end
 
-local function countEggsFromData(data, eggs)
-    if type(data) ~= "table" then
-        return false
-    end
-
-    local petsData = data.PetsData or {}
-    local candidates = {
-        petsData.PetEggInventory and petsData.PetEggInventory.Data,
-        petsData.PetEggInventory,
-        petsData.EggInventory and petsData.EggInventory.Data,
-        petsData.EggInventory,
-        petsData.PetEggs,
-        petsData.Eggs,
-        data.PetEggInventory and data.PetEggInventory.Data,
-        data.PetEggInventory,
-        data.EggInventory and data.EggInventory.Data,
-        data.EggInventory,
-        data.PetEggs,
-        data.Eggs,
-        data.EggsData,
-        data.EggData,
-    }
-
-    local found = 0
-    local visited = {}
-    for _, candidate in ipairs(candidates) do
-        found += scanEggInventoryTable(candidate, eggs, 0, visited)
-    end
-
-    return found > 0
-end
-
-local function countPetsAndEggsFromTools(eggs)
-    local petsSeen = {}
-
-    for _, container in ipairs(getContainers()) do
-        local children = {}
-
-        pcall(function()
-            children = container:GetChildren()
-        end)
-
-        for _, inst in ipairs(children) do
-            if looksLikePet(inst) then
-                petsSeen[getUniqueId(inst)] = true
-            elseif looksLikeEgg(inst) then
-                local eggName = getEggName(inst)
-                addEggCatalogName(eggName)
-                eggs[eggName] = (eggs[eggName] or 0) + 1
+local function countEggsFromData(data)
+    if type(data) ~= "table" then return nil end
+    local petsData = type(data.PetsData) == "table" and data.PetsData or {}
+    local inventoryData = type(data.InventoryData) == "table" and data.InventoryData or {}
+    local seen, empty = {}, false
+    -- Enumerate roots and fields separately so nil early candidates cannot
+    -- terminate ipairs. Mirrors are alternatives, not additive inventories.
+    for _, root in ipairs({petsData, data, inventoryData}) do
+        for _, field in ipairs({"PetEggInventory","EggInventory","PetEggs","Eggs","EggsData","EggData"}) do
+            local candidate = root[field]
+            if type(candidate) == "table" and not seen[candidate] then
+                seen[candidate] = true
+                local counts = {}
+                local found = scanEggInventoryTable(candidate, counts, 0, {})
+                if next(counts) ~= nil then return counts end
+                if found > 0 or next(candidate) == nil then empty = true end
+                for _, wrapper in ipairs({"Data","Inventory","Items"}) do
+                    local inner = candidate[wrapper]
+                    if type(inner) == "table" and next(inner) == nil then empty = true end
+                end
             end
         end
     end
+    if empty then return {} end
+    return nil
+end
 
+local function countPetsAndEggsFromTools(eggs)
+    local petsSeen, eggsSeen = {}, {}
+    for _, container in ipairs(getContainers()) do
+        local children = {}
+        pcall(function() children = container:GetChildren() end)
+        for _, inst in ipairs(children) do
+            if looksLikePet(inst) then
+                petsSeen[getUniqueId(inst)] = true
+            elseif eggs and inst:IsA("Tool") and looksLikeEgg(inst) and not eggsSeen[inst] then
+                eggsSeen[inst] = true
+                local eggName = cleanInventoryEggName(getEggName(inst))
+                local amount = getAttr(inst, {"Quantity","quantity","Amount","amount","Count","count","Stack","StackAmount"})
+                if amount == nil then
+                    amount = tostring(inst.Name):match("%[x(%d+)%]")
+                end
+                if amount == nil then amount = 1 end
+                addEggCount(eggs, eggName, getStackAmount(amount))
+            end
+        end
+    end
     return countTable(petsSeen)
+end
+
+local function readOwnEggInventory(data)
+    local counts = countEggsFromData(data)
+    if counts and next(counts) ~= nil then return counts, "data" end
+    -- The original Hatcher sees egg Tools even when DataService omits eggs.
+    -- Never combine these counts with a non-empty data snapshot.
+    local toolEggs = {}
+    local petCount = countPetsAndEggsFromTools(toolEggs)
+    if next(toolEggs) ~= nil then return toolEggs, "tools", petCount end
+    if counts then return counts, "data", petCount end
+    return nil, "unknown", petCount
 end
 
 local resetSeconds, resetLookupAt = nil, nil
@@ -1053,13 +1067,12 @@ local function countPetsAndEggs()
 
     local data = getLiveData()
     local petCount, details = countPetsFromData(data)
-    local dataEggsOk = countEggsFromData(data, eggs)
-
-    if petCount == nil or not dataEggsOk then
-        local toolPetCount = countPetsAndEggsFromTools(eggs)
-        if petCount == nil then
-            petCount = toolPetCount
-        end
+    local ownEggs, _, toolPetCount = readOwnEggInventory(data)
+    if ownEggs then
+        for name, amount in pairs(ownEggs) do eggs[name] = amount end
+    end
+    if petCount == nil then
+        petCount = toolPetCount or countPetsAndEggsFromTools(nil)
     end
 
     local eggTotal = 0
@@ -1347,6 +1360,10 @@ end
 -- V3.22: start catalogue collection immediately in the normal Garden.
 -- Runs separately from the heartbeat, does not copy game assets/descriptions.
 local registryReady, registryVersion = false, nil
+local registryMutationNames = {}
+local registryKnownPets = {}
+local eggOddsReady = false
+local webApiRegistrySnapshot, webApiOddsSnapshot = nil, nil
 local function collectRegistry()
     if tonumber(game.PlaceId) ~= 126884695634066 then return false end
     local data = ReplicatedStorage:FindFirstChild("Data")
@@ -1374,6 +1391,7 @@ local function collectRegistry()
             local row = {name=name, rarity=entry.Rarity, eggs={}}
             table.insert(pets, row)
             byName[name] = row
+            registryKnownPets[name]=true
         end
     end
     -- Only use exact known pet names present inside the confirmed egg RarityData.
@@ -1400,8 +1418,80 @@ local function collectRegistry()
             for name in pairs(found) do table.insert(byName[name].eggs, eggName) end
         end
     end
+
+    -- Recognize only an explicit, complete distribution; never infer odds from
+    -- rarity names or arbitrary numbers. Unknown shapes are reported as unavailable.
+    local odds, missing, schema = {}, {}, {}
+    for _, eggName in ipairs(eggNames) do
+        local rarityData = eggs[eggName].RarityData
+        local rows, seen, totalChance, validOdds, scaleField = {}, {}, 0, true, nil
+        if eggName ~= "Fake Egg" then
+            local outcomeData=rarityData
+            -- A single explicit outcome wrapper is safe to unwrap; tiered distributions
+            -- with separate rarity chance are deliberately not guessed.
+            if countTable(rarityData)==1 and type(rarityData.Pets)=="table" then outcomeData=rarityData.Pets
+            elseif countTable(rarityData)==1 and type(rarityData.Outcomes)=="table" then outcomeData=rarityData.Outcomes end
+            for key, entry in pairs(outcomeData) do
+                local species = byName[key] and key or (type(entry)=="table" and (entry.PetType or entry.PetName or entry.Species or entry.Name))
+                local chance, field
+                if byName[key] and type(entry)=="number" then chance,field=entry,"RarityDataNumeric"
+                elseif type(entry)=="table" then
+                    for _, f in ipairs({"HatchChance","Chance","Probability","Percentage","HatchWeight"}) do
+                        if type(entry[f])=="number" then
+                            if field then validOdds=false; break end
+                            chance, field=entry[f],f
+                        end
+                    end
+                end
+                if not byName[species] or not chance or chance~=chance or chance<=0 or chance>1e9 or seen[species] or (scaleField and scaleField~=field) then
+                    validOdds=false; break
+                end
+                scaleField=field
+                seen[species]=true
+                totalChance+=chance
+                table.insert(rows,{pet=species,chance=chance})
+            end
+            local matched=0
+            for _, pet in ipairs(pets) do
+                for _, source in ipairs(pet.eggs) do if source==eggName then matched+=1;break end end
+            end
+            local normalized=scaleField=="HatchWeight" or math.abs(totalChance-100)<0.001 or math.abs(totalChance-1)<0.00001
+            if validOdds and normalized and #rows>0 and #rows==matched and totalChance>0 then
+                for _, row in ipairs(rows) do row.chance=row.chance*100/totalChance end
+                table.sort(rows,function(a,b)return a.pet<b.pet end)
+                table.insert(odds,{egg=eggName,outcomes=rows,field=scaleField})
+            else
+                table.insert(missing,eggName)
+                -- Schema-only diagnostic: known egg/species names, field names and types.
+                -- Excludes arbitrary values, raw module tables and all account data.
+                if #schema<30 then
+                    local samples={}
+                    for k,v in pairs(rarityData) do
+                        if #samples>=4 then break end
+                        local fields={}
+                        if type(v)=="table" then
+                            for field,item in pairs(v) do
+                                if type(field)=="string" and #field<=80 and #fields<20 then
+                                    table.insert(fields,field..":"..type(item))
+                                end
+                            end
+                            table.sort(fields)
+                        end
+                        table.insert(samples,{key=byName[k] and k or type(k),value_type=type(v),fields=fields})
+                    end
+                    table.insert(schema,{egg=eggName,samples=samples})
+                end
+            end
+        end
+    end
+    table.sort(odds,function(a,b)return a.egg<b.egg end)
+    table.sort(missing)
+    webApiOddsSnapshot={version=1,game_version=tonumber(game.PlaceVersion) or 0,eggs=odds,unavailable=missing}
+    local oddsOk=safeWrite(Config.WriteFile..".egg_odds.json",HttpService:JSONEncode(webApiOddsSnapshot))
+    if oddsOk then eggOddsReady=true end
+    safeWrite(Config.WriteFile..".egg_odds_schema.json",HttpService:JSONEncode({version=1,game_version=tonumber(game.PlaceVersion) or 0,unavailable=schema}))
     for name, code in pairs(mutations.PetMutationToEnum) do
-        if valid(name) and type(code) == "string" then table.insert(mutationNames, name) end
+        if valid(name) and type(code) == "string" then table.insert(mutationNames, name);registryMutationNames[code]=name end
     end
     if #pets < 100 or #eggNames == 0 or #mutationNames == 0 then return false end
     for _, row in ipairs(pets) do
@@ -1414,12 +1504,365 @@ local function collectRegistry()
     local version = tonumber(game.PlaceVersion) or 0
     local snapshot = {version=2, game_version=version, pets=pets, eggs=eggNames,
         mutations=mutationNames, total_pet_entries=total, mapped_pets=mapped}
+    webApiRegistrySnapshot=snapshot
     safeMakeFolder(Config.WriteFolder)
     local ok = safeWrite(Config.WriteFile .. ".pet_registry.json", HttpService:JSONEncode(snapshot))
     if ok then registryReady, registryVersion = true, version end
-    return ok
+    return ok or webApiRegistrySnapshot~=nil
 end
 
+
+-- ===== INVENTORY SNAPSHOT V3.23 =====
+-- Own local account only. No raw data, IDs of individual pets, secrets or configs.
+local inventorySnapshotTs = 0
+local inventoryCollectStatus = "starting"
+local function invName(v)
+    if type(v) ~= "string" or #v < 1 or #v > 100 or v:find("[%c]") then return nil end
+    return v
+end
+local function invNum(v, max, integer)
+    if type(v) ~= "number" or v ~= v or v < 0 or v > max or (integer and v % 1 ~= 0) then return nil end
+    return v
+end
+local function invTable(...)
+    for i=1,select("#",...) do
+        local v=select(i,...)
+        if type(v)=="table" then return v end
+    end
+end
+local function invField(entry, fields)
+    if type(entry)~="table" then return nil end
+    for _, field in ipairs(fields) do
+        if entry[field]~=nil then return entry[field] end
+        for _, container in ipairs({"PetData","Data","Properties","Info"}) do
+            if type(entry[container])=="table" and entry[container][field]~=nil then
+                return entry[container][field]
+            end
+        end
+    end
+end
+local function invUnwrap(t)
+    if type(t)~="table" then return nil end
+    return invTable(t.Data,t.Inventory,t.Items,t)
+end
+local function invOwnPets(data)
+    local pd=type(data.PetsData)=="table" and data.PetsData or {}
+    local petInv=type(pd.PetInventory)=="table" and pd.PetInventory or {}
+    local raw=invTable(petInv.Data,petInv.PetData,petInv.Inventory)
+    if not raw then return nil end
+    local rows={}
+    local active=invTable(pd.EquippedPets,pd.ActivePets)
+    local activeIDs,activeRecognized={},false
+    if active then
+        activeRecognized=true
+        for k,v in pairs(active) do
+            local id
+            if type(k)=="string" and raw[k]~=nil and v==true then id=k
+            elseif type(v)=="string" and raw[v]~=nil then id=v
+            elseif type(v)=="table" then
+                local u=v.UUID or v.PetUUID or v.Uuid
+                if type(u)=="string" and raw[u]~=nil then id=u end
+            end
+            if not id then activeRecognized=false;break end
+            activeIDs[id]=true
+        end
+    end
+    for id, entry in pairs(raw) do
+        if entry~=false then
+            if #rows>=5000 or type(entry)~="table" then return nil end
+            local species=invName(invField(entry,{"PetType","Species"}))
+            local fallback=invName(invField(entry,{"PetName","Name","Type"}))
+            if not species and fallback and registryKnownPets[fallback] then species=fallback end
+            if not species then return nil end
+            local rawWeight=invNum(invField(entry,{"BaseWeight","BaseWeightKg","BaseWeightKG","BaseWeight_kg","BaseWeightInKg"}),1000000,false)
+            local mutation=invName(invField(entry,{"MutationType","Mutation"}))
+            -- Some editions use an enum; only map it through the registry when known.
+            if mutation and registryMutationNames and registryMutationNames[mutation] then mutation=registryMutationNames[mutation] end
+            local equipped=invField(entry,{"IsEquipped","Equipped","IsActive"})
+            local favorite=invField(entry,{"IsFavorite","Favorite","Favorited"})
+            local row={pet=species,age=invNum(invField(entry,{"Level","Age","PetAge"}),100000,true),
+                kg=rawWeight and math.floor(rawWeight*110+1e-7)/100 or nil,mutation=mutation,
+                source_egg=invName(invField(entry,{"HatchedFrom","EggType","SourceEgg"}))}
+            if type(equipped)=="boolean" then row.equipped=equipped elseif activeRecognized then row.equipped=activeIDs[id]==true end
+            if type(favorite)=="boolean" then row.favorite=favorite end
+            table.insert(rows,row)
+        end
+    end
+    return rows
+end
+local function invQuantity(v)
+    if type(v)=="number" then return invNum(v,1000000000000,true) end
+    if type(v)~="table" then return nil end
+    return invNum(tonumber(v.Quantity or v.quantity or v.Amount or v.amount or v.Count or v.count or v.Stack or v.Uses or v.StackAmount),1000000000000,true)
+end
+local function invStacks(raw,kind)
+    if type(raw)~="table" then return nil end
+    local out={}
+    for key,value in pairs(raw) do
+        local name,amount
+        if type(value)=="table" then
+            if kind=="eggs" then name=normalizeEggCatalogName(value.EggName or value.EggType or value.PetEggName or value.ItemName or value.Name or value.Type or value.eggName or value.eggType or value.name)
+            else name=invName(value.GearName or value.GearType or value.ItemName or value.Name or value.gearName or value.name) end
+            amount=invQuantity(value)
+            if name and amount==nil then amount=1 end
+        end
+        if not name and type(key)=="string" then
+            if kind=="eggs" then name=normalizeEggCatalogName(key)
+            elseif type(value)=="number" or (type(value)=="table" and invQuantity(value)~=nil) then name=invName(key) end
+            amount=invQuantity(value)
+        end
+        if not name or amount==nil then return nil end
+        if kind=="eggs" and not normalizeEggCatalogName(name) then return nil end
+        if amount>0 then out[name]=(out[name] or 0)+amount end
+    end
+    return out
+end
+local function invCurrency(data)
+    local out={}
+    local function add(key,v)
+        if type(key)~="string" or not key:match("^[%a][%w _-]*$") or #key>80 then return end
+        local low=lower(key)
+        if not (low=="sheckles" or low=="tokens" or low=="chi" or low=="fairypoints" or low:find("coin",1,true) or low:find("token",1,true) or low:find("currency",1,true) or low:find("points",1,true)) then return end
+        if type(v)=="table" then v=v.Balance or v.Amount or v.Value or v.Count end
+        local n=invNum(v,1e100,false)
+        if n~=nil and out[key]==nil then out[key]=n end
+    end
+    for _,key in ipairs({"Sheckles","Tokens","Chi","FairyPoints","GardenCoins"}) do add(key,data[key]) end
+    for _,root in ipairs({"CurrencyData","Currencies","EventCurrencies","SpecialCurrency","Wallet","GardenCoinData"}) do
+        local t=data[root]
+        if type(t)=="table" then for k,v in pairs(t) do add(k,v) end end
+    end
+    for k,v in pairs(data) do if type(v)=="number" then add(k,v) end end
+    if next(out)==nil then return nil end
+    return out
+end
+-- ===== NOMO WEB API V3.24 =====
+-- Restricted uploader; only an account-specific upload token is accepted.
+local webApiAckStamp, webApiOrigin, webApiRegistryVersion, webApiOddsVersion = 0, "", nil, nil
+local webApiStatus, webApiNextTry, webApiFailures = "not_configured", 0, 0
+local webApiLastSig, webApiPreviousTs, webApiIdentity = nil, nil, nil
+local webApiCatalogueChecked, webApiCatalogueCheckAt = nil, 0
+local webApiAutoSession, webApiAutoIdentity, webApiAutoNext, webApiAutoGardenChecked = nil, nil, 0, false
+local function webApiReadConfig(filename)
+    if type(readfile)~="function" then return nil end
+    local ok,raw=pcall(readfile,Config.WriteFolder.."/"..filename)
+    if not ok or type(raw)~="string" or #raw>8192 then return nil end
+    local decoded,value=pcall(function()return HttpService:JSONDecode(raw)end)
+    return decoded and type(value)=="table" and value or nil
+end
+local function webApiHostValid(host)
+    return type(host)=="string" and #host<=200 and host:match("^https://[%w%.%-]+$") and host:find("%.")
+end
+local function webApiManualConfig(cfg)
+    local uid=tostring(LocalPlayer.UserId)
+    if type(cfg)~="table" or cfg.enabled==false or cfg.version~=1 or tostring(cfg.uid)~=uid then return nil end
+    if not webApiHostValid(cfg.origin) or type(cfg.key)~="string" or #cfg.key~=72 or not cfg.key:match("^nomo_up_[0-9a-f]+$") then return nil end
+    return {origin=cfg.origin,key=cfg.key,uid=uid,catalogue=cfg.catalogue==true,automatic=cfg.automatic==true}
+end
+local function webApiRequest(cfg,route,body)
+    local http
+    if type(request)=="function" then http=request
+    elseif type(http_request)=="function" then http=http_request
+    elseif type(syn)=="table" and type(syn.request)=="function" then http=syn.request
+    end
+    -- Use namespaced executor adapters without making the upload key a query parameter.
+    if not http then
+        local env=getgenv()
+        if type(env.http)=="table" and type(env.http.request)=="function" then http=env.http.request
+        elseif type(env.fluxus)=="table" and type(env.fluxus.request)=="function" then http=env.fluxus.request end
+    end
+    if not http then return nil,"request_unavailable" end
+    local encoded=HttpService:JSONEncode(body)
+    if #encoded>1000000 then return nil,"payload_too_large" end
+    local ok,result=pcall(http,{Url=cfg.origin..route,Method="POST",Headers={
+        ["Content-Type"]="application/json",[route=="/web-api/enroll" and "X-Nomo-Enroll-Key" or "X-Nomo-Upload-Key"]=cfg.key},Body=encoded,Redirect=false})
+    if not ok or type(result)~="table" then return nil,"network_error" end
+    local code=tonumber(result.StatusCode or result.Status) or 0
+    local raw=result.Body or result.body
+    if type(raw)~="string" or #raw>100000 then return nil,"http_"..tostring(code) end
+    local parsed,value=pcall(function()return HttpService:JSONDecode(raw)end)
+    if not parsed or type(value)~="table" then return nil,"http_"..tostring(code) end
+    if code<200 or code>=300 or value.ok~=true then
+        local err=type(value.error)=="string" and value.error:match("^[%w_%-]+$") and value.error or "http_"..tostring(code)
+        return nil,err,tonumber(value.retry_after)
+    end
+    return value
+end
+local function webApiConfig()
+    local uid=tostring(LocalPlayer.UserId)
+    -- Paste-only setup: private global override or the key at the top of this file.
+    -- All accounts use the same enrollment key; the Worker issues scoped tokens silently.
+    local pasted=getgenv().NOMO_WEB_API_KEY
+    if type(pasted)~="string" or pasted=="" then pasted=NOMO_WEB_API_KEY end
+    local cfg
+    if type(pasted)=="string" and pasted~="" then
+        cfg={version=2,enabled=true,origin=getgenv().NOMO_WEB_API_WORKER or NOMO_WEB_API_WORKER,enrollment_key=pasted}
+    else
+        -- Backward compatibility only; no JSON setup is required in paste mode.
+        if type(Config.WebAPI)=="table" then return webApiManualConfig(Config.WebAPI),"invalid_manual_config" end
+        local manual=webApiReadConfig("web_api_"..uid..".json")
+        if manual then return webApiManualConfig(manual),"invalid_manual_config" end
+        cfg=Config.WebAPIAuto
+        if type(cfg)~="table" then cfg=webApiReadConfig("web_api_auto.json") end
+    end
+    if not cfg then return nil,"not_configured" end
+    if cfg.enabled==false or cfg.version~=2 or not webApiHostValid(cfg.origin)
+        or type(cfg.enrollment_key)~="string" or #cfg.enrollment_key~=76
+        or not cfg.enrollment_key:match("^nomo_enroll_[0-9a-f]+$") then return nil,"invalid_auto_config" end
+    local identity=cfg.origin.."|"..cfg.enrollment_key
+    if identity~=webApiAutoIdentity then
+        webApiAutoIdentity=identity;webApiAutoSession=nil;webApiAutoNext=0;webApiAutoGardenChecked=false
+    end
+    if not webApiAutoSession then
+        local cached=webApiManualConfig(webApiReadConfig("web_api_auto_"..uid..".json"))
+        if cached and cached.origin==cfg.origin and cached.automatic then webApiAutoSession=cached end
+    end
+    -- A Trade World enrolment may later enter Garden and become the publisher.
+    -- One check per Garden session; cache the account token for all normal reports.
+    local gardenCheck=game.PlaceId==126884695634066 and not webApiAutoGardenChecked
+    if webApiAutoSession and (not gardenCheck or os.time()<webApiAutoNext) then return webApiAutoSession end
+    if os.time()<webApiAutoNext then return nil,webApiStatus end
+    local res,err,retry=webApiRequest({origin=cfg.origin,key=cfg.enrollment_key},"/web-api/enroll",{
+        version=1,uid=uid,username=LocalPlayer.Name,place_id=tostring(game.PlaceId)})
+    if not res then
+        webApiAutoNext=os.time()+math.max(300,math.min(3600,tonumber(retry) or 900))
+        -- A previously enrolled credential can continue reporting. A revoked key
+        -- remains rejected by the report endpoint; enrollment cannot resurrect it.
+        if webApiAutoSession then return webApiAutoSession end
+        return nil,err or "enroll_failed"
+    end
+    local raw={version=1,enabled=true,uid=uid,origin=cfg.origin,key=res.key,catalogue=res.catalogue==true,automatic=true}
+    local linked=webApiManualConfig(raw)
+    if res.uid~=uid or not linked then return nil,"invalid_enroll_ack" end
+    webApiAutoSession=linked;webApiAutoGardenChecked=game.PlaceId==126884695634066;webApiAutoNext=0
+    safeMakeFolder(Config.WriteFolder)
+    safeWrite(Config.WriteFolder.."/web_api_auto_"..uid..".json",HttpService:JSONEncode(raw))
+    return linked
+end
+local function webApiCanonical(v)
+    if type(v)~="table" then return HttpService:JSONEncode(v) end
+    local keys={}
+    for k in pairs(v) do table.insert(keys,k) end
+    table.sort(keys,function(a,b)return tostring(a)<tostring(b) end)
+    local out={}
+    for _,k in ipairs(keys) do table.insert(out,HttpService:JSONEncode(tostring(k))..":"..webApiCanonical(v[k])) end
+    return "{"..table.concat(out,",").."}"
+end
+local function webApiSignature(snapshot)
+    local rows={}
+    if type(snapshot.pets)=="table" then
+        for _,r in ipairs(snapshot.pets) do table.insert(rows,webApiCanonical(r)) end
+        table.sort(rows)
+    end
+    return webApiCanonical({username=snapshot.username,place_id=snapshot.place_id,pets_known=snapshot.pets~=nil,
+        pets=rows,eggs=snapshot.eggs,gear=snapshot.gear,currency=snapshot.currency})
+end
+local function webApiMeta()
+    local r,o=webApiRegistrySnapshot,webApiOddsSnapshot
+    if not r then return nil end
+    return {game_version=r.game_version,pet_count=#r.pets,mapped_count=r.mapped_pets,egg_count=#r.eggs,
+        mutation_count=#r.mutations,odds_count=o and o.game_version==r.game_version and #o.eggs or nil}
+end
+local function webApiUpload(snapshot)
+    local cfg,configError=webApiConfig()
+    if not cfg then webApiStatus=configError or "not_configured";webApiOrigin="";return end
+    local identity=cfg.origin.."|"..cfg.key
+    if identity~=webApiIdentity then
+        webApiIdentity=identity;webApiLastSig=nil;webApiPreviousTs=nil;webApiNextTry=0;webApiFailures=0
+        webApiCatalogueChecked=nil;webApiCatalogueCheckAt=0;webApiAckStamp=0;webApiRegistryVersion=nil;webApiOddsVersion=nil
+    end
+    webApiOrigin=cfg.origin
+    if os.time()<webApiNextTry then return end
+    local sig=webApiSignature(snapshot)
+    local body={version=1,uid=cfg.uid}
+    if sig==webApiLastSig and webApiPreviousTs then body.previous_ts=webApiPreviousTs else body.inventory=snapshot end
+    local meta=(cfg.catalogue or cfg.automatic) and webApiMeta() or nil
+    local metaKey=meta and webApiCanonical(meta) or nil
+    if meta and (metaKey~=webApiCatalogueChecked or os.time()-webApiCatalogueCheckAt>=21600) then body.catalogue_meta=meta end
+    local result,err,retry=webApiRequest(cfg,"/web-api/report",body)
+    if not result then
+        if err=="need_snapshot" then webApiLastSig=nil;webApiPreviousTs=nil end
+        webApiFailures=math.min(webApiFailures+1,5)
+        webApiNextTry=os.time()+math.max(math.min(tonumber(retry) or 0,3600),math.min(300*2^(webApiFailures-1),3600))
+        if err=="unauthorized" or err=="account_mismatch" then webApiNextTry=os.time()+3600 end
+        webApiStatus=err or "report_failed";return
+    end
+    if type(result.accepted_ts)~="number" then webApiStatus="invalid_ack";return end
+    webApiAckStamp=snapshot.ts;webApiPreviousTs=result.accepted_ts;webApiLastSig=sig
+    webApiFailures=0;webApiNextTry=0;webApiStatus="synced"
+    local needs=result.catalogue_needed
+    if cfg.automatic and type(result.catalogue_scope)=="boolean" then
+        cfg.catalogue=result.catalogue_scope
+        if meta and not cfg.catalogue then webApiCatalogueChecked=metaKey;webApiCatalogueCheckAt=os.time()
+        elseif cfg.catalogue and type(needs)~="table" then webApiCatalogueChecked=nil end
+    end
+    if meta and type(needs)=="table" then
+        local publish={version=1,uid=cfg.uid}
+        if needs.registry then publish.registry=webApiRegistrySnapshot else webApiRegistryVersion=meta.game_version end
+        if needs.odds then publish.odds=webApiOddsSnapshot elseif meta.odds_count~=nil then webApiOddsVersion=meta.game_version end
+        if publish.registry or publish.odds then
+            local ack,why=webApiRequest(cfg,"/web-api/catalogue",publish)
+            if ack then
+                if ack.registry then webApiRegistryVersion=meta.game_version end
+                if ack.odds then webApiOddsVersion=meta.game_version end
+                webApiCatalogueChecked=metaKey;webApiCatalogueCheckAt=os.time()
+            else webApiStatus="catalogue_"..tostring(why or "failed") end
+        else webApiCatalogueChecked=metaKey;webApiCatalogueCheckAt=os.time() end
+    end
+end
+getgenv().NOMO_WEB_API_LINK=function(key,origin)
+    if type(key)~="string" or #key~=76 or not key:match("^nomo_enroll_[0-9a-f]+$") then return false,"invalid_api_key" end
+    if origin~=nil and not webApiHostValid(origin) then return false,"invalid_worker_origin" end
+    getgenv().NOMO_WEB_API_KEY=key
+    if origin then getgenv().NOMO_WEB_API_WORKER=origin end
+    webApiStatus="link_pending"
+    -- Next regular inventory scan links automatically; no parallel uploads.
+    return true,"Will link on the next inventory scan"
+end
+getgenv().NOMO_WEB_API_STATUS=function()
+    local status={status=webApiStatus,origin=webApiOrigin,uid=tostring(LocalPlayer.UserId),
+        last_ack_ts=webApiAckStamp,next_retry_ts=webApiNextTry,registry_version=webApiRegistryVersion,odds_version=webApiOddsVersion}
+    print("[NOMO WEB API] "..HttpService:JSONEncode(status))
+    return status
+end
+-- ===== END NOMO WEB API =====
+
+local function collectOwnInventory()
+    if game.PlaceId~=126884695634066 and game.PlaceId~=129954712878723 then inventoryCollectStatus="wrong_place";return false end
+    local signal=gameSessionSignal()
+    -- Current connection/session evidence is authoritative. A service message may
+    -- be left over from an earlier event and must not suppress all inventory.
+    if signal=="no_game" or signal=="loading" then inventoryCollectStatus=signal;return false end
+    local data=getLiveData()
+    if type(data)~="table" then inventoryCollectStatus="data_unavailable";return false end
+    local pd=type(data.PetsData)=="table" and data.PetsData or {}
+    -- Each category is independent: a changed gear schema cannot block pets,
+    -- egg odds, or any other readable category.
+    local function readCategory(fn)
+        local ok,value=pcall(fn)
+        return ok and type(value)=="table" and value or nil
+    end
+    local pets=readCategory(function()return invOwnPets(data)end)
+    local eggSource = "unknown"
+    local eggs=readCategory(function()
+        local counts, source = readOwnEggInventory(data)
+        eggSource = source or "unknown"
+        return counts
+    end)
+    local gear=readCategory(function()return invStacks(invUnwrap(invTable(data.GearInventory,type(data.GearData)=="table" and data.GearData.GearInventory or nil,type(data.InventoryData)=="table" and data.InventoryData.GearInventory or nil)),"gear")end)
+    local currency=readCategory(function()return invCurrency(data)end)
+    inventoryCollectStatus=("pets:%s eggs:%s gear:%s currency:%s"):format(pets and "ok" or "unknown",eggs and eggSource or "unknown",gear and "ok" or "unknown",currency and "ok" or "unknown")
+    if pets==nil and eggs==nil and gear==nil and currency==nil then return false end
+    local stamp=os.time()
+    local snapshot={version=1,uid=tostring(LocalPlayer.UserId),username=LocalPlayer.Name,ts=stamp,place_id=tostring(game.PlaceId),
+        weight_mode="age1_base",pets=pets,eggs=eggs,gear=gear,currency=currency}
+    local ok=safeWrite(Config.WriteFile..".inventory.json",HttpService:JSONEncode(snapshot))
+    if ok then inventorySnapshotTs=stamp else inventoryCollectStatus=inventoryCollectStatus.." file_error" end
+    local sent=pcall(webApiUpload,snapshot)
+    if not sent then webApiStatus="client_error" end
+    return ok or webApiAckStamp==stamp
+end
+-- ===== END INVENTORY SNAPSHOT =====
 
 local function buildState()
     local petCount, eggTotal, eggs = 0, 0, {}
@@ -1491,6 +1934,18 @@ local function buildState()
         display_name = LocalPlayer.DisplayName,
 
         pet_count = petCount,
+        inventory_snapshot_ts = inventorySnapshotTs,
+        inventory_collect_status = inventoryCollectStatus,
+        inventory_shared_egg_reader = true,
+        web_api_auto_link = true,
+        web_api_paste_key = true,
+        web_api_ack_ts = webApiAckStamp,
+        web_api_origin = webApiOrigin,
+        web_api_registry_version = webApiRegistryVersion,
+        web_api_odds_version = webApiOddsVersion,
+        web_api_status = webApiStatus,
+        egg_odds_ready = eggOddsReady,
+        egg_odds_game_version = webApiOddsSnapshot and webApiOddsSnapshot.game_version or nil,
         pet_registry_fast_start = true, -- V4.81.280 loader capability
         pet_registry_ready = registryReady,
         pet_registry_game_version = registryVersion,
@@ -1654,6 +2109,16 @@ task.spawn(function()
         if not Config.Enabled or Config.Stop then return end
         local ok, ready = pcall(collectRegistry)
         if ok and ready then return end
+    end
+end)
+
+-- Inventory runs outside the two-second heartbeat; retry only when data is missing.
+task.spawn(function()
+    task.wait(math.random(1,12))
+    while Config.Enabled and not Config.Stop do
+        local ok, ready=pcall(collectOwnInventory)
+        if not ok then inventoryCollectStatus="collection_error" end
+        task.wait(ok and ready and 300 or 30)
     end
 end)
 
