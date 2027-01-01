@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
+# V4.81.287 — inventory collection and visible sync diagnostics.
 # V4.81.286 — Option 13 installs the shared Web API key directly into local Lua.
 # V4.81.285 — paste-only Web API linking.
 # V4.81.280 — early Garden catalogue, updater header, Face Lock polling crash fix.
@@ -2418,7 +2419,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.286"
+__version__ = "V4.81.287"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -8676,6 +8677,9 @@ def read_state(tab):
         try:
             _pet_catalog_observe(data, age)
             _pet_registry_queue(path, data, age)
+        except Exception:
+            pass
+        try:
             _inventory_queue(path, data, age)
         except Exception:
             pass
@@ -28053,6 +28057,8 @@ def _pet_registry_sync_step(cfg, base, usable, state):
 _INVENTORY_JOBS = {}
 _INVENTORY_SENT = {}
 _INVENTORY_RETRY = {}
+_INVENTORY_DIAGNOSTICS = {}
+_INVENTORY_UPLOAD_STATUS = {}
 _EGG_ODDS_JOBS = {}
 _EGG_ODDS_SENT = set()
 
@@ -28066,12 +28072,20 @@ def _inventory_queue(path, data, age):
         return
     stamp=data.get("inventory_snapshot_ts")
     with _PET_CATALOG_LOCK:
+        _INVENTORY_DIAGNOSTICS[uid] = {
+            "username": str(data.get("username") or "")[:30],
+            "seen": now(), "counter": str(data.get("counter_version") or "unknown")[:40],
+            "collection": str(data.get("inventory_collect_status") or "no collection status")[:100],
+            "direct": str(data.get("web_api_status") or "counter missing Web API")[:48],
+            "stamp": stamp if type(stamp) is int else 0,
+            "odds": data.get("egg_odds_ready") is True,
+        }
         if type(stamp) is int and 0 <= now()-stamp <= 900 and len(_INVENTORY_JOBS)<256:
             previous=_INVENTORY_JOBS.get(uid)
             if previous is None or stamp>=previous[0]:
                 _INVENTORY_JOBS[uid]=(stamp,Path(str(path)+".inventory.json"),str(data.get("username") or ""))
         if data.get("egg_odds_ready") is True and str(data.get("place_id"))=="126884695634066":
-            version=data.get("pet_registry_game_version")
+            version=data.get("egg_odds_game_version",data.get("pet_registry_game_version"))
             if type(version) is int and version>=0 and len(_EGG_ODDS_JOBS)<128:
                 _EGG_ODDS_JOBS[(str(path),version)]=Path(str(path)+".egg_odds.json")
 
@@ -28090,7 +28104,13 @@ def _inventory_sync_step(cfg, base, usable):
         if uploads>=8:
             break
         try:
-            if not 0 <= now()-stamp <= 900 or path.stat().st_size>1_000_000:
+            if not 0 <= now()-stamp <= 900:
+                continue
+            if not path.is_file():
+                _INVENTORY_UPLOAD_STATUS[uid]="snapshot file missing"
+                continue
+            if path.stat().st_size>1_000_000:
+                _INVENTORY_UPLOAD_STATUS[uid]="snapshot too large"
                 continue
             if now()-stamp<60:
                 continue
@@ -28100,12 +28120,14 @@ def _inventory_sync_step(cfg, base, usable):
                     and heartbeat.get("web_api_ack_ts")==stamp
                     and str(heartbeat.get("web_api_origin") or "").rstrip("/")==base.rstrip("/")):
                     _INVENTORY_SENT[key]=stamp
+                    _INVENTORY_UPLOAD_STATUS[uid]="direct accepted"
                     continue
             except Exception:
                 pass
             payload=_read_state_json_stable(path)
             if (not isinstance(payload,dict) or payload.get("version")!=1 or str(payload.get("uid"))!=uid
                 or payload.get("ts")!=stamp or str(payload.get("username","")).casefold()!=username.casefold()):
+                _INVENTORY_UPLOAD_STATUS[uid]="snapshot mismatch; retrying"
                 continue
             # Only explicitly collected categories, never send state.json or other raw data.
             allowed=("version","uid","username","ts","place_id","weight_mode","pets","eggs","gear","currency")
@@ -28115,9 +28137,16 @@ def _inventory_sync_step(cfg, base, usable):
             if not err and isinstance(result,dict) and result.get("ok") is True:
                 _INVENTORY_SENT[key]=stamp
                 _INVENTORY_RETRY.pop(key,None)
+                _INVENTORY_UPLOAD_STATUS[uid]="Termux accepted"
             else:
+                # Report only known safe codes; never print credentials or payloads.
+                code=re.search(r'http (\d{3})',str(err or ""),re.I)
+                reason=result.get("error") if isinstance(result,dict) else None
+                safe_reason=reason if reason in ("invalid_inventory","inventory_database_unavailable","unauthorized","not_found") else ""
+                _INVENTORY_UPLOAD_STATUS[uid]="fallback "+("HTTP "+code.group(1) if code else safe_reason or "request failed")
                 _INVENTORY_RETRY[key]=time.monotonic()+300
         except Exception:
+            _INVENTORY_UPLOAD_STATUS[uid]="snapshot read failed"
             _INVENTORY_RETRY[key]=time.monotonic()+60
     with _PET_CATALOG_LOCK:
         for uid,(stamp,_,_) in list(_INVENTORY_JOBS.items()):
@@ -28190,8 +28219,11 @@ def _pet_catalog_sync_loop():
             def persist():
                 save_json(_PET_CATALOG_FILE, {"names": sorted(all_names), "sent": sorted(sent), "destination": dest})
             try:
-                _pet_registry_sync_step(cfg,base,usable,registry_state)
                 _inventory_sync_step(cfg,base,usable)
+            except Exception:
+                pass
+            try:
+                _pet_registry_sync_step(cfg,base,usable,registry_state)
             except Exception:
                 pass
             pending = sorted(all_names - sent)
@@ -29658,6 +29690,18 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
     if last_msg:
         print("")
         print(f"  Last upload: {cut(last_msg, max(30, w - 15))}")
+    # Summarize direct and fallback reporting without exposing credentials.
+    with _PET_CATALOG_LOCK:
+        inventory_rows = list(_INVENTORY_DIAGNOSTICS.items())
+    active_users = {str(r.get("user") or "").casefold() for r in rows}
+    for uid, info in inventory_rows:
+        if info["username"].casefold() not in active_users or now()-info["seen"]>180:
+            continue
+        result = _INVENTORY_UPLOAD_STATUS.get(uid, "pending" if info["stamp"] else "no snapshot")
+        line = f"  Inv {info['username']}: {info['direct']} | {result} | odds {'ready' if info['odds'] else 'waiting'}"
+        print(col(cut(line, max(30, w-2)), DIM))
+        if not info["stamp"]:
+            print(col(cut(f"    {info['counter']} | {info['collection']}", max(30, w-2)), YELLOW))
 
     print("")
     print(col("  Hatcher mode only keeps packages alive on their own server_link and uploads all pets/eggs.", DIM))
@@ -37048,7 +37092,7 @@ local NOMO_WEB_API_WORKER = "https://nomo-rejoin.atmincosplay.workers.dev"
 
 Config.Enabled = true
 Config.Stop = false
-Config.Version = "v3.26-paste-api"
+Config.Version = "v3.27-inventory-diagnostics"
 
 Config.WriteFolder = Config.WriteFolder or "nomo_rejoiner"
 
@@ -38474,6 +38518,7 @@ end
 -- ===== INVENTORY SNAPSHOT V3.23 =====
 -- Own local account only. No raw data, IDs of individual pets, secrets or configs.
 local inventorySnapshotTs = 0
+local inventoryCollectStatus = "starting"
 local function invName(v)
     if type(v) ~= "string" or #v < 1 or #v > 100 or v:find("[%c]") then return nil end
     return v
@@ -38492,7 +38537,11 @@ local function invField(entry, fields)
     if type(entry)~="table" then return nil end
     for _, field in ipairs(fields) do
         if entry[field]~=nil then return entry[field] end
-        if type(entry.PetData)=="table" and entry.PetData[field]~=nil then return entry.PetData[field] end
+        for _, container in ipairs({"PetData","Data","Properties","Info"}) do
+            if type(entry[container])=="table" and entry[container][field]~=nil then
+                return entry[container][field]
+            end
+        end
     end
 end
 local function invUnwrap(t)
@@ -38525,7 +38574,7 @@ local function invOwnPets(data)
         if entry~=false then
             if #rows>=5000 or type(entry)~="table" then return nil end
             local species=invName(invField(entry,{"PetType","Species"}))
-            local fallback=invName(invField(entry,{"PetName"}))
+            local fallback=invName(invField(entry,{"PetName","Name","Type"}))
             if not species and fallback and registryKnownPets[fallback] then species=fallback end
             if not species then return nil end
             local rawWeight=invNum(invField(entry,{"BaseWeight","BaseWeightKg","BaseWeightKG","BaseWeight_kg","BaseWeightInKg"}),1000000,false)
@@ -38547,7 +38596,7 @@ end
 local function invQuantity(v)
     if type(v)=="number" then return invNum(v,1000000000000,true) end
     if type(v)~="table" then return nil end
-    return invNum(v.Quantity or v.Amount or v.Count or v.Stack or v.Uses,1000000000000,true)
+    return invNum(tonumber(v.Quantity or v.quantity or v.Amount or v.amount or v.Count or v.count or v.Stack or v.Uses or v.StackAmount),1000000000000,true)
 end
 local function invStacks(raw,kind)
     if type(raw)~="table" then return nil end
@@ -38555,8 +38604,8 @@ local function invStacks(raw,kind)
     for key,value in pairs(raw) do
         local name,amount
         if type(value)=="table" then
-            if kind=="eggs" then name=invName(value.EggName or value.EggType or value.PetEggName)
-            else name=invName(value.GearName or value.GearType or value.ItemName) end
+            if kind=="eggs" then name=normalizeEggCatalogName(value.EggName or value.EggType or value.PetEggName or value.ItemName or value.Name or value.Type or value.eggName or value.eggType or value.name)
+            else name=invName(value.GearName or value.GearType or value.ItemName or value.Name or value.gearName or value.name) end
             amount=invQuantity(value)
             if name and amount==nil then amount=1 end
         end
@@ -38782,23 +38831,40 @@ end
 -- ===== END NOMO WEB API =====
 
 local function collectOwnInventory()
-    if game.PlaceId~=126884695634066 and game.PlaceId~=129954712878723 then return false end
+    if game.PlaceId~=126884695634066 and game.PlaceId~=129954712878723 then inventoryCollectStatus="wrong_place";return false end
     local signal=gameSessionSignal()
-    if signal=="no_game" or signal=="loading" or #serviceTexts>0 then return false end
+    -- Current connection/session evidence is authoritative. A service message may
+    -- be left over from an earlier event and must not suppress all inventory.
+    if signal=="no_game" or signal=="loading" then inventoryCollectStatus=signal;return false end
     local data=getLiveData()
-    if type(data)~="table" then return false end
+    if type(data)~="table" then inventoryCollectStatus="data_unavailable";return false end
     local pd=type(data.PetsData)=="table" and data.PetsData or {}
-    local pets=invOwnPets(data)
-    local eggs=invStacks(invUnwrap(invTable(pd.PetEggInventory,pd.EggInventory,data.PetEggInventory,data.EggInventory,pd.PetEggs,pd.Eggs,data.PetEggs,data.Eggs)),"eggs")
-    local gear=invStacks(invUnwrap(invTable(data.GearInventory,type(data.GearData)=="table" and data.GearData.GearInventory or nil,type(data.InventoryData)=="table" and data.InventoryData.GearInventory or nil)),"gear")
-    local currency=invCurrency(data)
+    -- Each category is independent: a changed gear schema cannot block pets,
+    -- egg odds, or any other readable category.
+    local function readCategory(fn)
+        local ok,value=pcall(fn)
+        return ok and type(value)=="table" and value or nil
+    end
+    local pets=readCategory(function()return invOwnPets(data)end)
+    local eggs=readCategory(function()
+        local raw=invUnwrap(invTable(pd.PetEggInventory,pd.EggInventory,data.PetEggInventory,data.EggInventory,pd.PetEggs,pd.Eggs,data.PetEggs,data.Eggs,data.EggsData,data.EggData))
+        local result=invStacks(raw,"eggs")
+        if result then return result end
+        -- Reuse the normal counter's recursive egg reader for nested inventories.
+        -- Positive recognized stacks are required; don't invent an empty inventory.
+        local recovered={}
+        if scanEggInventoryTable(raw,recovered,0,{})>0 then return recovered end
+        return nil
+    end)
+    local gear=readCategory(function()return invStacks(invUnwrap(invTable(data.GearInventory,type(data.GearData)=="table" and data.GearData.GearInventory or nil,type(data.InventoryData)=="table" and data.InventoryData.GearInventory or nil)),"gear")end)
+    local currency=readCategory(function()return invCurrency(data)end)
+    inventoryCollectStatus=("pets:%s eggs:%s gear:%s currency:%s"):format(pets and "ok" or "unknown",eggs and "ok" or "unknown",gear and "ok" or "unknown",currency and "ok" or "unknown")
     if pets==nil and eggs==nil and gear==nil and currency==nil then return false end
     local stamp=os.time()
     local snapshot={version=1,uid=tostring(LocalPlayer.UserId),username=LocalPlayer.Name,ts=stamp,place_id=tostring(game.PlaceId),
         weight_mode="age1_base",pets=pets,eggs=eggs,gear=gear,currency=currency}
     local ok=safeWrite(Config.WriteFile..".inventory.json",HttpService:JSONEncode(snapshot))
-    if ok then inventorySnapshotTs=stamp end
-    -- Direct reporting runs from the collected snapshot even without filesystem support.
+    if ok then inventorySnapshotTs=stamp else inventoryCollectStatus=inventoryCollectStatus.." file_error" end
     local sent=pcall(webApiUpload,snapshot)
     if not sent then webApiStatus="client_error" end
     return ok or webApiAckStamp==stamp
@@ -38876,6 +38942,7 @@ local function buildState()
 
         pet_count = petCount,
         inventory_snapshot_ts = inventorySnapshotTs,
+        inventory_collect_status = inventoryCollectStatus,
         web_api_auto_link = true,
         web_api_paste_key = true,
         web_api_ack_ts = webApiAckStamp,
@@ -38884,6 +38951,7 @@ local function buildState()
         web_api_odds_version = webApiOddsVersion,
         web_api_status = webApiStatus,
         egg_odds_ready = eggOddsReady,
+        egg_odds_game_version = webApiOddsSnapshot and webApiOddsSnapshot.game_version or nil,
         pet_registry_fast_start = true, -- V4.81.280 loader capability
         pet_registry_ready = registryReady,
         pet_registry_game_version = registryVersion,
@@ -39055,7 +39123,8 @@ task.spawn(function()
     task.wait(math.random(1,12))
     while Config.Enabled and not Config.Stop do
         local ok, ready=pcall(collectOwnInventory)
-        task.wait(ok and ready and 300 or (webApiStatus~="not_configured" and 300 or 15))
+        if not ok then inventoryCollectStatus="collection_error" end
+        task.wait(ok and ready and 300 or 30)
     end
 end)
 
@@ -40644,7 +40713,7 @@ def upgrade_known_nomo_aux_loaders_once(cfg):
             AUTOEXEC_PET_COUNTER_FILE,
             "-- NOMO Pet Counter updater/loader",
             r"-- NOMO Pet Counter loader revision (\d+)",
-            11,
+            12,
             pet_counter_autoexec_source,
             "pet-counter",
         ),
@@ -41489,8 +41558,8 @@ def pet_counter_autoexec_source(web_api=None):
                 f"getgenv().NOMO_WEB_API_KEY = {json.dumps(key)}\n"
             )
     return f'''-- NOMO Pet Counter updater/loader
--- NOMO Pet Counter loader revision 11
--- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.26
+-- NOMO Pet Counter loader revision 12
+-- Priority: upgrade-aware GitHub -> upgrade-aware cache -> embedded v3.27
 {provision}
 local Players = game:GetService(\"Players\")
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -41512,6 +41581,7 @@ local function validCounterSource(text)
         and string.find(text, \"web_api_ack_ts\", 1, true) ~= nil -- V4.81.283
         and string.find(text, \"web_api_auto_link\", 1, true) ~= nil -- V4.81.284
         and string.find(text, \"web_api_paste_key\", 1, true) ~= nil -- V4.81.285
+        and string.find(text, \"inventory_collect_status\", 1, true) ~= nil -- V4.81.287
 end
 
 local function ensureCacheFolder()
@@ -41587,7 +41657,7 @@ if legacy then
     warn(\"[NOMO COUNTER LOADER] legacy cache failed:\", tostring(err))
 end
 
-local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.26\")
+local ok, err = runSource(EMBEDDED_FALLBACK, \"embedded-v3.27\")
 if not ok then
     warn(\"[NOMO COUNTER LOADER] embedded fallback failed:\", tostring(err))
 end
