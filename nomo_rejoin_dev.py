@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
+# V4.81.296 — display non-shop egg counts in Termux; full reports unchanged.
 # V4.81.295 — preserve cloud-managed EXO gifting on Option 17 uploads; atomic version guard.
 # V4.81.294 — manual Option 17 EXO/Pandora settings publishing from a selected account.
 # V4.81.293 — sync verified pet/egg Icon IDs; previous odds and inventory preserved.
@@ -2422,7 +2423,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.295"
+__version__ = "V4.81.296"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -11474,11 +11475,12 @@ def status_screen(rows, cfg, session_start, loops):
         ])
 
     draw_table(
-        ["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
+        ["No", "Username", "Package", "Pet", "Egg*", "Status", "StateAge", "RunTime", "Note"],
         table_rows,
         widths,
         cfg, identities=[{"package": r["pkg"]} for r in rows],
     )
+    print(col("  Egg* = non-shop eggs ( - = breakdown unavailable)", DIM))
     render_verification_coordinate_summary(rows, cfg)
 
     render_activity_log(cfg, lines=int(cfg.get("activity_log_lines", 6) or 6))
@@ -12403,7 +12405,7 @@ def get_all_usernames_from_state(cfg=None):
                 tab["user_name"] = username
                 changed_market = True
             pets = str(state.get("pet_count", 0))
-            eggs = str(state.get("egg_total", 0))
+            eggs = str(display_egg_total(state))
         else:
             username = "no state"
             pets = "-"
@@ -12421,7 +12423,7 @@ def get_all_usernames_from_state(cfg=None):
             (eggs, WHITE, True),
         ])
 
-    draw_table(["Package", "Username", "Pets", "Eggs"], rows, [8, 16, 6, 16], cfg)
+    draw_table(["Package", "Username", "Pets", "Eggs*"], rows, [8, 16, 6, 16], cfg)
 
     if changed_market:
         save_config(cfg)
@@ -25371,7 +25373,7 @@ def _nomo_start_market_rejoin_original(cfg):
 
             if state:
                 pets = int(state.get("pet_count", 0) or 0)
-                eggs = int(state.get("egg_total", 0) or 0)
+                eggs = display_egg_total(state)
                 age = state_age_seconds(state)
                 if health.get("clean_fresh"):
                     clear_manual_login_block(rt_tab)
@@ -28638,6 +28640,44 @@ def norm_egg_name(name):
     return str(name or "").strip().lower()
 
 
+# ===== SHOP EGG DISPLAY FILTER (V4.81.296) =====
+# Match GAG Workspace's regular shop egg list. Exact names only.
+DISPLAY_SHOP_EGGS = frozenset({
+    "common egg", "uncommon egg", "rare egg", "legendary egg",
+    "mythical egg", "bug egg", "jungle egg",
+})
+
+
+def display_non_shop_eggs(state):
+    """Return the display-only egg breakdown, or None if incomplete."""
+    if not isinstance(state, dict) or not isinstance(state.get("eggs"), dict):
+        return None
+    def count(value):
+        if isinstance(value, bool):
+            raise ValueError("boolean count")
+        number = int(value)
+        if number < 0 or (isinstance(value, float) and value != number):
+            raise ValueError("invalid count")
+        return number
+    try:
+        entries = {k: count(v) for k, v in state["eggs"].items()}
+        total = count(state["egg_total"])
+        if sum(entries.values()) != total:
+            return None
+        return {k: v for k, v in entries.items()
+                if norm_egg_name(k) not in DISPLAY_SHOP_EGGS}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def display_egg_total(state):
+    eggs = display_non_shop_eggs(state)
+    return sum(eggs.values()) if eggs is not None else "-"
+
+
+# ===== END SHOP EGG DISPLAY FILTER (V4.81.296) =====
+
+
 def hatcher_required_eggs_ok(hcfg, state):
     required = hcfg.get("required_eggs", {})
     if not isinstance(required, dict) or not required:
@@ -29375,7 +29415,7 @@ def hatcher_test_upload_screen(main_cfg=None):
                 (short_pkg(eff.get("package", "")), WHITE),
                 ("YES" if eff.get("server_link") else "NO", GREEN if eff.get("server_link") else RED),
                 (str(state.get("pet_count", 0)), GREEN, True),
-                (str(state.get("egg_total", 0)), GREEN, True),
+                (str(display_egg_total(state)), GREEN, True),
                 (format_age(state.get("age", 0)), DIM),
             ])
         else:
@@ -29388,7 +29428,7 @@ def hatcher_test_upload_screen(main_cfg=None):
                 (cut(str(err), 12), RED),
             ])
 
-    draw_table(["Name", "Pkg", "Server", "Pet", "Egg", "Age/Err"], rows, [13, 8, 6, 5, 5, 12], main_cfg or {"ui_width": 80, "use_color": True}, border=CYAN)
+    draw_table(["Name", "Pkg", "Server", "Pet", "Egg*", "Age/Err"], rows, [13, 8, 6, 5, 5, 12], main_cfg or {"ui_width": 80, "use_color": True}, border=CYAN)
     print("")
     print(col(f"Sending FORCE update to {backend_provider(hcfg)}...", YELLOW))
 
@@ -29444,7 +29484,7 @@ def hatcher_profile_status_row(hcfg, prof):
     last_ts = int(rt.get("last_update_ts", {}).get(name, 0) or 0)
     last = format_age(now() - last_ts) if last_ts else "never"
     age = format_age(state.get("age")) if state else "no state"
-    eggs = short_eggs_text(entry.get("eggs", {}), limit=2)
+    eggs = short_eggs_text(display_non_shop_eggs(entry), limit=2)
     status = entry.get("status", "?")
     status_color = GREEN if status == "ready" else (RED if status in ["disabled", "no_server"] else YELLOW)
 
@@ -29452,7 +29492,7 @@ def hatcher_profile_status_row(hcfg, prof):
         (name, CYAN),
         (cut(eff.get("package", ""), 12), WHITE),
         (str(entry.get("pet_count", 0)), GREEN if entry.get("ready_by_pet") else WHITE, True),
-        (str(entry.get("egg_total", 0)), GREEN if entry.get("ready_by_egg") else WHITE, True),
+        (str(display_egg_total(entry)), GREEN if entry.get("ready_by_egg") else WHITE, True),
         (cut(status, 10), status_color),
         (age, DIM),
         (last, DIM),
@@ -29483,7 +29523,7 @@ def hatcher_status_screen(hcfg, last_msg=""):
         if eggs != "{}":
             egg_notes.append(f"{prof.get('hatcher_name')}: {eggs}")
 
-    draw_table(["Name", "Package", "Pet", "Egg", "Status", "Age", "LastUp"], rows, [12, 12, 4, 4, 10, 8, 8], {"ui_width": 80, "use_color": True}, border=CYAN)
+    draw_table(["Name", "Package", "Pet", "Egg*", "Status", "Age", "LastUp"], rows, [12, 12, 4, 4, 10, 8, 8], {"ui_width": 80, "use_color": True}, border=CYAN)
 
     if egg_notes:
         print(col("Eggs: " + " | ".join(egg_notes[:3]), DIM))
@@ -29692,8 +29732,9 @@ def hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg
             (cut(r.get("note", ""), widths[-1]), note_color(r.get("note", ""))),
         ])
 
-    draw_table(["No", "Username", "Package", "Pet", "Egg", "Status", "StateAge", "RunTime", "Note"],
+    draw_table(["No", "Username", "Package", "Pet", "Egg*", "Status", "StateAge", "RunTime", "Note"],
                table_rows, widths, cfg, identities=[{"package": r.get("pkg")} for r in rows])
+    print(col("  Egg* = non-shop eggs ( - = breakdown unavailable)", DIM))
     render_verification_coordinate_summary(rows, cfg)
 
     render_activity_log(cfg, lines=int(cfg.get("activity_log_lines", 6) or 6))
@@ -29839,7 +29880,7 @@ def start_hatcher_reporter(main_cfg=None):
                     )
                 rt_tab["hatcher_no_state_since"] = 0
                 pets = int(state.get("pet_count", 0) or 0)
-                eggs = int(state.get("egg_total", 0) or 0)
+                eggs = display_egg_total(state)
                 age = state_age_seconds(state)
                 if age <= int(cfg.get("state_stale_seconds", 180)):
                     clear_manual_login_block(rt_tab)
@@ -30636,7 +30677,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             if detected:
                 username = detected
             pets = str(int(state.get("pet_count", 0) or 0))
-            eggs = str(int(state.get("egg_total", 0) or 0))
+            eggs = str(display_egg_total(state))
             age_value = state_age_seconds(state)
             age_text = format_age(age_value) if age_value < 999999 else "bad ts"
         rt_tab["note"] = "startup live scan pending"
@@ -30726,7 +30767,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
                         synced_names[pkg] = (display_user, time.monotonic())
 
                 pets = int(state.get("pet_count", 0) or 0)
-                eggs = int(state.get("egg_total", 0) or 0)
+                eggs = display_egg_total(state)
                 age = state_age_seconds(state)
                 ready_pet = pets >= int((prof or {}).get("ready_pet_count", 200))
 
@@ -31175,8 +31216,8 @@ def manual_restock_menu(cfg):
                 for i, (total, name, row) in enumerate(rows, 1):
                     age = format_age(max(0, now() - _int_cfg(row.get("updated_at"), 0)))
                     cells.append([(i, CYAN), (name, WHITE), (total if total >= 0 else "-", GREEN, True),
-                                  (row.get("egg_total", "-"), WHITE, True), (row.get("status", "-"), CYAN), (age, DIM)])
-                draw_table(["No", "Hatcher", "Divine", "Eggs", "Status", "Age"], cells, [3, 20, 6, 5, 10, 5], cfg)
+                                  (display_egg_total(row), WHITE, True), (row.get("status", "-"), CYAN), (age, DIM)])
+                draw_table(["No", "Hatcher", "Divine", "Eggs*", "Status", "Age"], cells, [3, 20, 6, 5, 10, 5], cfg)
             else:
                 print("No recent Hatcher reports. Press R to refresh.")
             choice = input("Hatcher number, R refresh, 0 back: ").strip().lower()
@@ -37148,7 +37189,7 @@ def quick_list_menu(cfg, pause_at_end=False):
 
         if state:
             pets = int(state.get("pet_count", 0) or 0)
-            eggs = int(state.get("egg_total", 0) or 0)
+            eggs = display_egg_total(state)
             age = state_age_seconds(state)
             age_text = format_age(age)
             if age <= 20:
@@ -37180,7 +37221,7 @@ def quick_list_menu(cfg, pause_at_end=False):
         ])
 
     draw_table(
-        ["Pkg", "User", "Mode", "Proc", "Pet", "Egg", "Age", "State"],
+        ["Pkg", "User", "Mode", "Proc", "Pet", "Egg*", "Age", "State"],
         rows,
         [8, 12, 8, 6, 5, 5, 7, 12],
         cfg,
