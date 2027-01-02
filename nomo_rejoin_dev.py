@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # NOMO REJOIN
+# V4.81.298 — separate ordinary Hatcher rejoin and stale PID retry budgets.
 # V4.81.297 — one guarded PID restart after five minutes without fresh state following a soft rejoin.
 # V4.81.296 — display non-shop egg counts in Termux; full reports unchanged.
 # V4.81.295 — preserve cloud-managed EXO gifting on Option 17 uploads; atomic version guard.
@@ -2424,7 +2425,7 @@ from datetime import datetime
 # stamped into the Termux banner so each Redfinger instance shows which build it
 # runs. If two RF instances behave differently (one 11h session, one rejoin loop)
 # this line tells you at a glance whether they're even on the same code.
-__version__ = "V4.81.297"
+__version__ = "V4.81.298"
 
 LEGACY_BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin")
 BASE_DIR = Path("/storage/emulated/0/Download/nomo_rejoin_dev_source")
@@ -12965,7 +12966,7 @@ def manual_restart_tabs_via_queue(
             continue
 
         rt_tab["last_option6_force_request_at"] = request_at
-        rt_tab.pop("automatic_open_attempts", None)
+        _reset_hatcher_retry_budget(rt_tab)
         target = (
             target_for_tab(tab, rt)
             if callable(target_for_tab)
@@ -16869,6 +16870,72 @@ def _automatic_open_blocked(rt_tab):
     return int(rt_tab.get("automatic_open_attempts", 0)) >= MAX_AUTOMATIC_OPENS
 
 
+# ===== SEPARATE HATCHER RECOVERY BUDGETS (V4.81.298) =====
+HATCHER_PID_RESTART_LIMIT = 1
+
+
+def _hatcher_migrate_retry_budget(runtime):
+    """One-time split; old regular attempts cannot consume the PID reserve."""
+    if runtime.get("hatcher_retry_budget_version") == 1:
+        return
+    legacy = max(0, int(runtime.pop("automatic_open_attempts", 0) or 0))
+    # A V4.81.297 recorded PID escalation is not granted a second restart.
+    pid_used = int(bool(legacy and runtime.get("hatcher_stale_pid_restart_ts")))
+    runtime["hatcher_regular_open_attempts"] = max(0, legacy - pid_used)
+    runtime["hatcher_pid_restart_attempts"] = pid_used
+    runtime["hatcher_retry_budget_version"] = 1
+    runtime.pop("healthy_since", None)
+
+
+def _hatcher_budget_blocked(runtime, pid_restart=False):
+    _hatcher_migrate_retry_budget(runtime)
+    key = "hatcher_pid_restart_attempts" if pid_restart else "hatcher_regular_open_attempts"
+    limit = HATCHER_PID_RESTART_LIMIT if pid_restart else MAX_AUTOMATIC_OPENS
+    return int(runtime.get(key, 0) or 0) >= limit
+
+
+def _hatcher_count_open(runtime, pid_restart=False):
+    _hatcher_migrate_retry_budget(runtime)
+    key = "hatcher_pid_restart_attempts" if pid_restart else "hatcher_regular_open_attempts"
+    runtime[key] = int(runtime.get(key, 0) or 0) + 1
+    runtime.pop("hatcher_retry_healthy_since", None)
+    runtime.pop("hatcher_retry_healthy_report", None)
+
+
+def _reset_hatcher_retry_budget(runtime):
+    # Explicit manual Option 6 request, or five minutes of observed healthy game.
+    # Does not clear auth holds or the same-heartbeat PID one-shot marker.
+    for key in ("automatic_open_attempts", "hatcher_regular_open_attempts",
+                "hatcher_pid_restart_attempts", "healthy_since",
+                "hatcher_retry_healthy_since", "hatcher_retry_healthy_report"):
+        runtime.pop(key, None)
+    runtime["hatcher_retry_budget_version"] = 1
+
+
+def _observe_hatcher_retry_stability(runtime, healthy, report_ts):
+    _hatcher_migrate_retry_budget(runtime)
+    if (not healthy or not (runtime.get("hatcher_regular_open_attempts")
+                            or runtime.get("hatcher_pid_restart_attempts"))):
+        runtime.pop("hatcher_retry_healthy_since", None)
+        runtime.pop("hatcher_retry_healthy_report", None)
+        return
+    current = now()
+    previous = int(runtime.get("hatcher_retry_healthy_report") or 0)
+    if not (0 < previous <= report_ts <= current and report_ts - previous <= 90):
+        runtime["hatcher_retry_healthy_since"] = current
+    runtime["hatcher_retry_healthy_report"] = report_ts
+    since = runtime.setdefault("hatcher_retry_healthy_since", current)
+    if since + RECOVERY_STABLE_SECONDS <= report_ts <= current:
+        _reset_hatcher_retry_budget(runtime)
+
+
+def _hatcher_precheck_cooldown(runtime):
+    return max(0, int(runtime.get("hatcher_precheck_hold_until") or 0) - now())
+
+
+# ===== END SEPARATE HATCHER RECOVERY BUDGETS (V4.81.298) =====
+
+
 def _hatcher_activity_packages(cfg):
     """Require a readable Android activity stack, including background tasks."""
     code, output = shell_timeout("dumpsys activity activities", cfg, capture=True, timeout=6)
@@ -16991,7 +17058,7 @@ def _scheduled_due(core, pkg, runtime):
         return False
     return (current >= core.rt.get("timer_next_allowed", 0)
             and core.cfg.get("rejoin_if_crash", True)
-            and not _automatic_open_blocked(runtime) and not is_on_hold(pkg)
+            and not _hatcher_budget_blocked(runtime) and not _hatcher_precheck_cooldown(runtime) and not is_on_hold(pkg)
             and not recovery_manual_hold_active(runtime, core.cfg, pkg)[0]
             and can_open(runtime, core.cfg))
 
@@ -17011,7 +17078,7 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         rt_tab.pop("stalled_attempt_at", None)
     session = _hatcher_session_status(state, tab.get("expected_place_id"), rt_tab)
     usable = session[0] in ("Linked", "Reported") and not health.get("bad")
-    _observe_recovery_stability(
+    _observe_hatcher_retry_stability(
         rt_tab, process == "ALIVE" and fresh and usable and state_is_clean(state)
         and state_timestamp_valid(state) and bool(state.get("job_id")) and not health.get("bad"),
         int(state["ts"]) if state_timestamp_valid(state) else 0,
@@ -17041,6 +17108,9 @@ def _hatcher_recovery_status(core, tab, process, state, health):
         core.cancel(pkg)
         rt_tab.pop("no_game_since", None)
         return "Manual", "account needs review; automatic open blocked"
+    if _hatcher_precheck_cooldown(rt_tab):
+        core.cancel(pkg)
+        return "Manual", f"auth precheck cooldown {_hatcher_precheck_cooldown(rt_tab)}s"
     if (process == "ALIVE" and tab.get("server_link") and _scheduled_due(core, pkg, rt_tab)
             and not health.get("bad") and not core.open_queue):
         core.queue(tab, "hatcher", "scheduled restart", mode="hard",
@@ -17057,6 +17127,9 @@ def _hatcher_recovery_status(core, tab, process, state, health):
             rt_tab.pop("no_game_since", None)
         rt_tab["no_game_last"] = stamp
         since = rt_tab.setdefault("no_game_since", stamp)
+        if _hatcher_budget_blocked(rt_tab):
+            core.cancel(pkg)
+            return "Paused", "ordinary retry limit 3/3"
         if (int(state["ts"]) - since < 60 or rt_tab.get("no_game_attempted")
                 or not can_open(rt_tab, cfg) or recovery_manual_hold_active(rt_tab, cfg, pkg)[0]):
             core.cancel(pkg)
@@ -17121,9 +17194,11 @@ def _hatcher_recovery_status(core, tab, process, state, health):
     if held or is_on_hold(pkg) or not cfg.get("rejoin_if_crash", True) or not tab.get("server_link"):
         core.cancel(pkg)
         return "Manual", note or "missing link or recovery disabled"
-    if _automatic_open_blocked(rt_tab):
+    if _hatcher_budget_blocked(rt_tab, stale_pid_restart):
         core.cancel(pkg)
-        return "Paused", "retry limit or account hold; review manually"
+        if stale_pid_restart:
+            return "Paused", "PID retry limit 1/1; review"
+        return "Paused", "ordinary retry limit 3/3"
     if not can_open(rt_tab, cfg):
         core.cancel(pkg)
         return "Waiting", "reopen cooldown"
@@ -17150,7 +17225,8 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
     pkg = tab["package"]
     cfg = core.cfg
     link = core.target_link(tab, "hatcher", rt_tab)
-    if not link or _automatic_open_blocked(rt_tab) or not can_open(rt_tab, cfg):
+    if (not link or _hatcher_budget_blocked(rt_tab, stale_pid_restart)
+            or _hatcher_precheck_cooldown(rt_tab) or not can_open(rt_tab, cfg)):
         return False, "automatic open blocked"
     process, _ = package_alive_status(pkg, cfg, fresh=True)
     confirmed = (process == "ALIVE" and _missing_activity_ready(core, pkg, final=True)[0]
@@ -17228,6 +17304,7 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
                         and not is_on_hold(pkg)
                         and not recovery_manual_hold_active(rt_tab, cfg, pkg)[0]
                         and not manual_login_blocked(rt_tab, cfg, pkg)
+                        and not _hatcher_precheck_cooldown(rt_tab)
                         and now() >= int(core.rt.get("_peer_task_safety_hold_until") or 0))
 
         if not stale_stop_guard():
@@ -17248,7 +17325,7 @@ def _open_closed_hatcher(core, tab, rt_tab, shell=False, no_game=False, stalled_
     opened_at = now()
     core.rt["_last_pool_hard_open"] = opened_at
     rt_tab["last_open"] = opened_at
-    rt_tab["automatic_open_attempts"] = int(rt_tab.get("automatic_open_attempts", 0)) + 1
+    _hatcher_count_open(rt_tab, stale_pid_restart)
     hard_restart = bool(scheduled or stale_pid_restart)
     if stale_pid_restart:
         rt_tab["hatcher_stale_pid_restart_ts"] = stalled_ts
@@ -23589,7 +23666,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
     )
     if moderation_blocked:
         if core.closed_only:
-            rt_tab["automatic_open_attempts"] = MAX_AUTOMATIC_OPENS
+            rt_tab["hatcher_precheck_hold_until"] = now() + 60
         removed = core.cancel(pkg)
         rt_tab["note"] = moderation_note or rt_tab.get("note") or "moderation hold"
         if removed:
@@ -23987,7 +24064,7 @@ def process_open_queue(open_queue, cfg, rt, session_start=None, loops=0, core=No
         )
         if api_blocked:
             if core.closed_only:
-                rt_tab["automatic_open_attempts"] = MAX_AUTOMATIC_OPENS
+                rt_tab["hatcher_precheck_hold_until"] = now() + 60
             rt_tab["note"] = api_note or rt_tab.get("note") or "api hold before rejoin"
             core.save()
             return True
@@ -30895,7 +30972,7 @@ def start_hatcher_safe_rejoiner(main_cfg=None):
             hatcher_rejoin_status_screen(rows, hcfg, cfg, session_start, loops, last_msg)
             if core.waiting_package and core.has_work():
                 print(col(f"  Waiting for {core.waiting_package} to report in-game before opening the next tab.", YELLOW))
-            print(col("  Missing activity 60s / frozen state 5m: soft reopen. Still unconfirmed 5m later: one guarded PID restart.", GREEN))
+            print(col("  Missing activity 60s / frozen state 5m: soft reopen. Still unconfirmed 5m later: one guarded PID restart (separate retry budget).", GREEN))
 
         try:
             exotic_key_manager_tick(cfg)
